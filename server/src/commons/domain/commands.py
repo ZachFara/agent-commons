@@ -205,7 +205,7 @@ def planned_install(command: str, project_dir: str | None = None) -> PlannedInst
     for raw in reversed(simple_commands(command_tail(command))):
         # Unkeyed digests, like the entry anchors this key is matched against.
         words = _normalized(list(past_launchers(raw)), root, b"")
-        key = " ".join(words)[:MAX_KEY_LENGTH]
+        key = " ".join(words)  # uncut: callers scrub it whole, then cut (MIT-983)
         if not words or is_test_command(key):
             continue
         program = words[0]
