@@ -15,6 +15,7 @@ from commons.privacy.redaction import scrub
 from commons.service import agent_text
 from commons.service.environments import shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
+from commons.service.rates import limit
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.retrievals import (
@@ -79,6 +80,7 @@ def decide_injection(
     if not config.paths[cue.path].enabled:
         return None
     with conn.transaction():
+        limit(conn, "search")  # a push searches like `search`, so a key's pushes count too
         found = _still_failing_cue(conn, task_id) if cue.path == "stop" else cue
         has_cue = found is not None and (found.query.strip() or found.path == "compaction")
         pushes = _pushes(conn, task_id, found, config) if found and has_cue else []

@@ -28,7 +28,13 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
-from commons.domain.injection import Cue, injection_config, push_path
+from commons.domain.injection import (
+    Cue,
+    InjectionConfig,
+    injection_config,
+    push_path,
+    stricter,
+)
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -66,6 +72,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
 MAX_TEST_IDS = 1000
 MAX_TEST_ID_LENGTH = 1000
+# An inject cue: a 4,000-character output tail plus its command; Postgres parses it per push.
+MAX_QUERY_LENGTH = 8000
 _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
@@ -447,14 +455,19 @@ def _inject(conn: Connection, body: Body) -> Body:
     query, environment, check = body["query"], body.get("environment"), body.get("check")
     if not (
         isinstance(query, str)
+        and len(query) <= MAX_QUERY_LENGTH
         and (environment is None or isinstance(environment, dict))
         and (check is None or isinstance(check, str))
     ):
-        msg = "query must be a string, environment an object and check a string."
+        msg = (
+            f"query must be a string of at most {MAX_QUERY_LENGTH} characters, "
+            "environment an object and check a string."
+        )
         raise InvalidInputError(msg)
     check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
     cue = Cue(push_path(body["path"]), query, environment, check)
-    config = injection_config(body.get("injection"))
+    # The client's settings may only tighten the server's defaults, never loosen them.
+    config = stricter(injection_config(body.get("injection")), InjectionConfig())
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}
