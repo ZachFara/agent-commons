@@ -6,15 +6,17 @@ past `cd`, `VAR=value`, wrappers (`sudo`, `timeout 60`, `nice`), runners (`uv ru
 `python -m`) and pipes into `tail`, `grep` and the like. Output-only flags go; absolute paths
 become repo-relative under the project, else `<path>`; temp paths, ports, URLs' ports, hashes,
 UUIDs and timestamps become placeholders; quoted text with spaces becomes `<str:` and 8 hex
-characters of its sha256. Program, subcommand and targets (test files and node ids, package
-names, make targets, `-k` expressions) stay.
+characters of its HMAC under this install's secret. Credentials (`--password x`, `-u user:pass`,
+`mysql -p<value>`, `sshpass -p`, `PGPASSWORD=`, a URL's `user:pass@`) become placeholders before
+anything else reads them (MIT-983). Program, subcommand and targets (test files and node ids,
+package names, make targets, `-k` expressions) stay.
 
 `cd /Users/z/app && NODE_ENV=test npm run build 2>&1 | tail -50` gives `npm run build`.
 
 Every Bash hook runs this, so it stays linear in the command's length.
 """
 
-import hashlib
+import hmac
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -28,7 +30,7 @@ from commons.domain.retries import (
     simple_commands,
 )
 
-KEY_VERSION = 1  # bump when a change here gives an old command a different key
+KEY_VERSION = 2  # bump when a change here gives an old command a different key
 MAX_KEY_LENGTH = 500
 UNPARSED = "<unparsed>"  # an unbalanced quote: no key can be told apart safely
 
@@ -53,15 +55,29 @@ _PLACEHOLDERS = re.compile(
     r"|(?P<port>(?<=:)\d{2,5}\b|\b\d{2,5}(?=:\d{2,5}\b)|(?<=--port=)\d+)"
 )
 _URL_PORT = re.compile(r":\d{1,5}$")
+_URL_USER = re.compile(r"//[^/@]*@")
+
+_CREDENTIAL_NAME = r"[\w-]*(?:password|passwd|pass|pwd|token|secret|api[-_]?key|credentials?)"
+_SECRET_FLAG = re.compile(rf"(?i)--{_CREDENTIAL_NAME}")  # its value is the next word
+_SECRET_ASSIGNMENT = re.compile(rf"(?i)(?:--)?{_CREDENTIAL_NAME}=(?=.)")  # --token=x, PGPASSWORD=x
+_USER_FLAGS = frozenset({"-u", "--user"})  # curl's `-u user:pass`
+_ATTACHED_PASSWORD = frozenset({"mysql", "mysqldump", "mysqladmin", "mariadb", "sshpass"})
+_SHORTEST_ROOT = 2  # path parts: a project root shallower than `/Users/name` is no project
+_LAST_WORD = re.compile(r"\S*\Z")
 
 
 def command_key(
-    command: str, project_dir: str | None = None, extra_patterns: Sequence[str] = ()
+    command: str,
+    project_dir: str | None = None,
+    extra_patterns: Sequence[str] = (),
+    secret: bytes = b"",
 ) -> str:
     """Return the command's key; paths under `project_dir` become relative to it.
 
     `extra_patterns` are the configured test runners, so the key names the command whose
-    result `is_test` and the exit code describe.
+    result `is_test` and the exit code describe. `secret` keys the digests of quoted text, so
+    a guess at it can't be confirmed without the secret. The key is unbounded: scrub it, then
+    `cut_words` it.
     """
     segments = command_segments(command_tail(command))
     if not segments:
@@ -76,19 +92,35 @@ def command_key(
     tests = [words for words in working if is_test_command(" ".join(words), extra_patterns)]
     chosen = (tests or working or candidates or [[]])[-1]
     root = project_dir.rstrip("/") if project_dir else None
-    return " ".join(_normalized(chosen, root))[:MAX_KEY_LENGTH]
+    if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
+        root = None
+    return " ".join(_normalized(chosen, root, secret))
 
 
-def _normalized(words: list[str], root: str | None) -> list[str]:
+def cut_words(text: str, limit: int) -> str:
+    """Cut `text` to `limit` characters, dropping a word the cut splits.
+
+    Scrub before cutting: a secret cut in two no longer matches its redaction pattern.
+    """
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    return (head if text[limit].isspace() else _LAST_WORD.sub("", head)).rstrip()
+
+
+def _normalized(words: list[str], root: str | None, secret: bytes) -> list[str]:
     kept: list[str] = []
+    program = program_name(words[0]) if words else ""
     for index, word in enumerate(words):
         if word in _OUTPUT_FLAGS or word.startswith(_OUTPUT_OPTIONS):
             continue
         if index == 0:
-            kept.append(program_name(word))
+            kept.append(program)
+        elif (credential := _credential(program, kept[-1] if kept else "", word)) is not None:
+            kept.append(credential)
         elif any(space in word for space in " \t\n"):  # quoted text: a message or inline code
             # A digest keeps `-k 'a or b'` apart from `-k 'not slow'` without storing the text.
-            kept.append(f"<str:{hashlib.sha256(word.encode()).hexdigest()[:8]}>")
+            kept.append(f"<str:{hmac.new(secret, word.encode(), 'sha256').hexdigest()[:8]}>")
         elif kept and kept[-1] == _PORT_OPTION and word.isdigit():
             kept.append("<port>")
         else:
@@ -96,10 +128,27 @@ def _normalized(words: list[str], root: str | None) -> list[str]:
     return kept
 
 
+def _credential(program: str, previous: str, word: str) -> str | None:
+    """Return the placeholder for a word that is a credential, else None."""
+    is_value = previous.startswith("-") and not word.startswith("-")
+    found = None
+    if is_value and (_SECRET_FLAG.fullmatch(previous) or (program, previous) == ("sshpass", "-p")):
+        found = "<secret>"
+    elif is_value and previous in _USER_FLAGS and ":" in word:
+        found = "<credentials>"
+    elif word.startswith("--user=") and ":" in word:
+        found = "--user=<credentials>"
+    elif assignment := _SECRET_ASSIGNMENT.match(word):
+        found = assignment.group() + "<secret>"
+    elif program in _ATTACHED_PASSWORD and word.startswith("-p") and len(word) > len("-p"):
+        found = "-p<secret>"
+    return found
+
+
 def _placeholder(match: re.Match[str], root: str | None) -> str:
     kind, text = match.lastgroup, match.group()
     if kind == "url":
-        return _URL_PORT.sub(":<port>", text)
+        return _URL_PORT.sub(":<port>", _URL_USER.sub("//<credentials>@", text))
     if kind == "path":
         return _relative(text, root)
     return f"<{kind}>"
@@ -154,8 +203,9 @@ def planned_install(command: str, project_dir: str | None = None) -> PlannedInst
     """
     root = project_dir.rstrip("/") if project_dir else None
     for raw in reversed(simple_commands(command_tail(command))):
-        words = _normalized(list(past_launchers(raw)), root)
-        key = " ".join(words)[:MAX_KEY_LENGTH]
+        # Unkeyed digests, like the entry anchors this key is matched against.
+        words = _normalized(list(past_launchers(raw)), root, b"")
+        key = " ".join(words)  # uncut: callers scrub it whole, then cut (MIT-983)
         if not words or is_test_command(key):
             continue
         program = words[0]

@@ -32,6 +32,7 @@ from commons.domain.lifecycle import FixedIn
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewRequest
 from commons.domain.trust import REOPEN_WINDOW_DAYS, failures_to_reopen
 from commons.service import (
+    agreement,
     contributors,
     corrections,
     decay,
@@ -39,6 +40,7 @@ from commons.service import (
     duplicates,
     environments,
     events,
+    holdout,
     keys,
     lifecycle,
     purges,
@@ -49,6 +51,7 @@ from commons.service import (
 from commons.service.identity import current_key, current_pseudonym, serving_hosted
 from commons.store import insights
 from commons.store.connection import Connection, connect
+from commons.store.holdout import pushes_without_holdout
 from commons.store.recoveries import recovery_counts
 from commons.store.search import entry_hits
 from commons.web import charts
@@ -137,6 +140,9 @@ class Dashboard:
                 "lookups": insights.lookup_totals(conn),
                 "missed_lookups": insights.misses_with_lookups(conn),
                 "libraries": insights.libraries_looked_up(conn),
+                "holdout": holdout.path_comparisons(conn),
+                "holdout_off": pushes_without_holdout(conn),
+                "min_n": holdout.min_n(),
             }
         )
         return self._render(request, "searches.html", "searches", data)
@@ -155,6 +161,11 @@ class Dashboard:
         """Render per querying path what it fired, cost and earned over 30 days (MIT-955)."""
         data = await self._load(lambda conn: {"paths": insights.path_report(conn)})
         return self._render(request, "paths.html", "paths", data)
+
+    async def attribution(self, request: Request) -> Response:
+        """Render each attribution model's agreement with replay and the holdout (MIT-963)."""
+        data = await self._load(lambda conn: {"rows": agreement.attribution_report(conn)})
+        return self._render(request, "attribution.html", "attribution", data)
 
     async def mine(self, request: Request) -> Response:
         """Render the caller's own entries and what happened to them (decision 0035)."""
@@ -484,6 +495,7 @@ def _overview_data(conn: Connection) -> dict[str, Any]:
         "buckets": insights.FUNNEL_BUCKETS,
         "approved_use": insights.approved_use(conn),
         "recovered": recovery_counts(conn, ACTIVITY_DAYS),
+        "capture_configs": insights.capture_configs(conn, ACTIVITY_DAYS),
         "recoveries": charts.stacked_bars(
             days,
             {
@@ -517,6 +529,8 @@ def _entry_data(conn: Connection, entry_id: UUID, *, hosted: bool) -> dict[str, 
         "funnel": insights.entry_funnel(conn, entry_id),
         "retrievals": insights.entry_retrievals(conn, entry_id),
         "distinct": insights.distinct_entries(conn, entry_id),
+        "holdout": holdout.entry_comparison(conn, entry_id),
+        "min_n": holdout.min_n(),
     }
 
 
@@ -597,6 +611,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
         ("/searches", pages.searches, "GET", "admin"),
         ("/prompts", pages.prompts, "GET", "admin"),
         ("/paths", pages.paths, "GET", "admin"),
+        ("/attribution", pages.attribution, "GET", "admin"),
         ("/people", pages.people, "GET", "admin"),
         ("/entries/{entry_id:uuid}/review", pages.review, "POST", "review"),
         ("/keys", pages.create_key, "POST", "admin"),

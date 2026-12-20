@@ -48,3 +48,12 @@ def pseudonym_of(conn: Connection, reporter_id: UUID) -> str:
 def promote_to_admin(conn: Connection, pseudonym: str) -> None:
     """Give the reporter the admin role."""
     conn.execute("UPDATE reporters SET role = 'admin' WHERE pseudonym = %s", (pseudonym,))
+
+
+def hash_key(conn: Connection, reporter_id: UUID) -> bytes:
+    """Return the reporter's secret for the hashes the server keys itself (MIT-983)."""
+    row = conn.execute("SELECT hash_key FROM reporters WHERE id = %s", (reporter_id,)).fetchone()
+    if row is None:
+        msg = f"reporter {reporter_id} does not exist"
+        raise RuntimeError(msg)
+    return bytes(row[0])

@@ -5,6 +5,7 @@ from psycopg.rows import class_row
 from commons.domain.entries import EntryStatus
 from commons.domain.status import StoreStatus, TopEntry
 from commons.store.connection import Connection
+from commons.store.holdout import pushes_without_holdout
 from commons.store.outcome_stats import OUTCOME_STATS, OUTCOME_STATS_PARAMS
 from commons.store.recoveries import recovery_counts
 from commons.store.reviews import IN_QUEUE
@@ -46,5 +47,6 @@ def store_status(conn: Connection, top_limit: int) -> StoreStatus:
         tasks_30d=tasks,
         outcomes_30d=outcomes,
         top_entries=top,
+        pushes_without_holdout_30d=pushes_without_holdout(conn),
         recoveries_30d=recovery_counts(conn, 30),
     )

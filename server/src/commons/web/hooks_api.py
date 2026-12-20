@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
@@ -20,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from commons.domain.commands import MAX_KEY_LENGTH
+from commons.domain.commands import MAX_KEY_LENGTH, cut_words
 from commons.domain.entries import Proposal
 from commons.domain.errors import (
     InvalidInputError,
@@ -36,6 +37,7 @@ from commons.domain.injection import (
     stricter,
 )
 from commons.domain.keys import KeyHolder
+from commons.domain.matcher import MAX_DESCRIPTION_WORDS
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -63,6 +65,7 @@ from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
+from commons.store.environments import public_package_names
 from commons.store.searches import privacy_mode
 
 ConnectionFactory = Callable[[], AbstractContextManager[Connection]]
@@ -91,6 +94,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "stop": _stop,
         "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
+        "public-packages": lambda conn, _body: {"names": public_package_names(conn)},
         "similar": _similar,
         "inject": _inject,
         "prompt": _prompt,
@@ -232,6 +236,11 @@ def _session_start(conn: Connection, body: Body) -> Body:
 def _tool_use(conn: Connection, body: Body) -> Body:
     file_change = _file_change(body.get("file_change"))
     command_run = _command_run(body.get("command_run"))  # absent from hooks before MIT-942
+    if (words := body.get("description_words")) is not None and command_run is not None:
+        if not _are_word_hashes(words):  # beside command_run, for older servers (MIT-946)
+            msg = f"description_words must be up to {MAX_DESCRIPTION_WORDS} 12-hex-digit hashes."
+            raise InvalidInputError(msg)
+        command_run["description_words"] = words
     if (agent := body.get("agent_id")) is not None:  # a subagent's call (MIT-945)
         if not (isinstance(agent, str) and _AGENT_ID.fullmatch(agent)):
             msg = "agent_id must be up to 100 letters, digits, - and _."
@@ -297,12 +306,15 @@ def _error_signature(value: object) -> ErrorSignature:
         )
         raise InvalidInputError(msg)
     library = value["library"]
-    return signature(
+    found = signature(
         scrub(value["error_type"]),
         scrub(value["message_template"]),
         None if library is None else scrub(library),
         value["version"],
     )
+    if not (found.message_template or found.library):  # withheld outside full_trace (MIT-994)
+        return replace(found, hash=value["hash"])
+    return found
 
 
 def _short_text(value: object, limit: int) -> bool:
@@ -395,12 +407,14 @@ def _doc_lookup(value: object) -> DocLookup | None:
 
 _COMMAND_RUN = frozenset({"key", "key_version", "exit_code", "is_test", "at"})
 _COMMAND_RUN_OPTIONAL = frozenset({"description_sha256", "description"})
+_WORD_HASH = re.compile(r"[0-9a-f]{12}")
 
 
 def _command_run(value: object) -> dict[str, object] | None:
-    """Return the command run to store: its key and description redacted again, its time in UTC.
+    """Return the command run to store: key and description scrubbed then cut, time in UTC.
 
-    The description is dropped below unless the task is full_trace.
+    `record_tool_use` then keeps the key and description as the task's privacy mode allows
+    (MIT-983).
     """
     if value is None:
         return None
@@ -419,11 +433,19 @@ def _command_run(value: object) -> dict[str, object] | None:
             "is_test: bool, at: time, description_sha256?: SHA-256 hex, description?: str}."
         )
         raise InvalidInputError(msg)
-    run = {**value, "key": scrub(value["key"][:MAX_KEY_LENGTH])}
+    run = {**value, "key": cut_words(scrub(value["key"]), MAX_KEY_LENGTH)}
     run["at"] = _aware_time(value["at"], "command_run.at").isoformat()
     if "description" in run:
-        run["description"] = scrub(value["description"][:MAX_COMMAND_LENGTH])
+        run["description"] = cut_words(scrub(value["description"]), MAX_COMMAND_LENGTH)
     return run
+
+
+def _are_word_hashes(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= MAX_DESCRIPTION_WORDS
+        and all(isinstance(word, str) and _WORD_HASH.fullmatch(word) for word in value)
+    )
 
 
 def _is_sha256(value: object) -> bool:
@@ -453,6 +475,8 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "retrieved_at": item.retrieved_at.isoformat(),
                 "reported": item.reported,
                 "quoted_change": item.quoted_change,
+                "anchors": item.anchors,
+                "shown_at": item.shown_at.isoformat() if item.shown_at else None,
             }
             for item in items
         ]
@@ -481,7 +505,7 @@ def _inject(conn: Connection, body: Body) -> Body:
     if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
         msg = "signature must be an error signature hash, 16 hex digits."
         raise InvalidInputError(msg)
-    check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
+    check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
     # The client's settings may only tighten the server's defaults, never loosen them.
     config = stricter(injection_config(body.get("injection")), InjectionConfig())
@@ -580,6 +604,25 @@ def _quote_matches(value: object) -> dict[str, float]:
     return {str(k): float(v) for k, v in value.items()}
 
 
+def _times(value: object, name: str) -> dict[str, datetime | None]:
+    """Parse a map of retrieval ids to ISO times or null."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        v is None or isinstance(v, str) for v in value.values()
+    ):
+        msg = f"{name} must map retrieval ids to ISO times with a time zone, or null."
+        raise InvalidInputError(msg)
+    msg = f"{name} must map retrieval ids to ISO times with a time zone, or null."
+    try:
+        times = {str(k): datetime.fromisoformat(v) if v else None for k, v in value.items()}
+    except ValueError as error:
+        raise InvalidInputError(msg) from error
+    if any(t is not None and t.tzinfo is None for t in times.values()):
+        raise InvalidInputError(msg)
+    return times
+
+
 def _stop(conn: Connection, body: Body) -> Body:
     used_in = body.get("used", {})
     if not isinstance(used_in, dict) or not all(v in _USAGES for v in used_in.values()):
@@ -591,9 +634,14 @@ def _stop(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     matched = matched_in or {}
     quoted = _quote_matches(body.get("quote_match"))  # absent from hooks before MIT-962
+    touched = _times(body.get("anchors_at"), "anchors_at")  # absent from hooks before MIT-959
     used = {
         UUID(k): UseObservation(
-            v, datetime.fromisoformat(matched[k]) if matched.get(k) else None, quoted.get(k)
+            v,
+            datetime.fromisoformat(matched[k]) if matched.get(k) else None,
+            quoted.get(k),
+            anchors_at=touched.get(k),
+            anchors_checked=k in touched,
         )
         for k, v in used_in.items()
     }

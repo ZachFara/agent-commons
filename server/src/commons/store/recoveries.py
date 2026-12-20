@@ -4,7 +4,18 @@ import hashlib
 from collections.abc import Iterable
 from uuid import UUID
 
-from commons.domain.recoveries import CaptureStatus, Recovery, RecoveryCounts, TaskEvent
+from psycopg.types.json import Jsonb
+
+from commons.domain.errors import NotFoundError
+from commons.domain.recoveries import (
+    CaptureConfig,
+    CaptureStatus,
+    CaptureWindow,
+    Recovery,
+    RecoveryCounts,
+    TaskEvent,
+    capture_record_hash,
+)
 from commons.store.connection import Connection
 
 
@@ -30,8 +41,9 @@ def save_recoveries(
         conn.execute(
             "INSERT INTO recoveries (task_id, check_kind, check_key_hash, matched_by, attempts, "
             "first_failed_at, passed_at, error_signature_hashes, file_path_hashes, "
-            "command_length, flaky, searched, subagent, capture_status, excluded) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "command_length, flaky, searched, subagent, capture_status, excluded, "
+            "matcher_version) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
             "ON CONFLICT (task_id, check_key_hash, passed_at) DO NOTHING",
             (
                 task_id,
@@ -49,8 +61,19 @@ def save_recoveries(
                 found.subagent,
                 status,
                 excluded,
+                found.matcher_version,
             ),
         )
+
+
+def record_capture_config(conn: Connection, task_id: UUID, record: dict[str, object]) -> None:
+    """Record on the task the capture config its session ran under, and its hash (MIT-948)."""
+    digest = capture_record_hash(record)
+    conn.execute(
+        "UPDATE tasks SET capture_config = %s, capture_config_hash = %s "
+        "WHERE id = %s AND capture_config_hash IS DISTINCT FROM %s",
+        (Jsonb(record), digest, task_id, digest),
+    )
 
 
 def recovery_counts(conn: Connection, days: int) -> RecoveryCounts:
@@ -62,3 +85,92 @@ def recovery_counts(conn: Connection, days: int) -> RecoveryCounts:
         (days,),
     ).fetchone()
     return RecoveryCounts(*row) if row else RecoveryCounts(0, 0, 0)
+
+
+_WINDOW = (
+    "SELECT t.session_id, r.check_kind::text, r.attempts, r.first_failed_at, r.passed_at, "
+    "(SELECT e.data->>'key' FROM task_events e WHERE e.task_id = r.task_id "
+    " AND e.kind = 'command_run' AND e.created_at = r.passed_at LIMIT 1), "
+    "ARRAY(SELECT DISTINCT concat_ws(': ', e.data->'error_signature'->>'error_type', "
+    "  nullif(e.data->'error_signature'->>'message_template', '')) "
+    " FROM task_events e WHERE e.task_id = r.task_id AND e.kind = 'test_run' "
+    " AND e.data->'error_signature'->>'hash' = ANY(r.error_signature_hashes) ORDER BY 1), "
+    "nullif(m.name, 'unknown') "
+    "FROM recoveries r JOIN tasks t ON t.id = r.task_id LEFT JOIN models m ON m.id = t.model_id "
+    "WHERE r.id = %s"
+)
+
+
+def capture_window(conn: Connection, recovery_id: UUID) -> CaptureWindow | None:
+    """Return what the capture fork is told about a recovery, or None if there is none."""
+    row = conn.execute(_WINDOW, (recovery_id,)).fetchone()
+    if row is None:
+        return None
+    session_id, kind, attempts, first, passed, command, errors, model = row
+    return CaptureWindow(session_id, kind, attempts, first, passed, command, tuple(errors), model)
+
+
+def claim_forks(conn: Connection, task_id: UUID, config: CaptureConfig) -> list[UUID]:
+    """Mark the task's pending recoveries `forked`, as many as the day's budget has left.
+
+    Only the main agent's recoveries with `min_attempts` or more: the fork resumes the main
+    session, which sees a subagent's work only as its summary. Test traffic is never forked.
+    """
+    rows = conn.execute(
+        "WITH spent AS (SELECT count(*) AS n FROM recoveries "
+        " WHERE capture_status IN ('forked', 'captured', 'declined', 'failed') "
+        " AND updated_at > now() - interval '1 day'), "
+        "picked AS (SELECT id FROM recoveries WHERE task_id = %(t)s "
+        " AND capture_status = 'pending' AND NOT excluded AND NOT subagent "
+        " AND attempts >= %(min)s ORDER BY passed_at DESC "
+        " LIMIT greatest(%(max)s - (SELECT n FROM spent), 0) FOR UPDATE SKIP LOCKED) "
+        "UPDATE recoveries SET capture_status = 'forked' WHERE id IN (SELECT id FROM picked) "
+        "RETURNING id",
+        {"t": task_id, "min": config.min_attempts, "max": config.max_forks_per_day},
+    ).fetchall()
+    return [found for (found,) in rows]
+
+
+def start_capture(conn: Connection, recovery_id: UUID, prompt_version_id: UUID | None) -> None:
+    """Record that a fork was sent the capture prompt of this version."""
+    conn.execute(
+        "UPDATE recoveries SET capture_status = 'forked', capture_prompt_version_id = %s "
+        "WHERE id = %s",
+        (prompt_version_id, recovery_id),
+    )
+
+
+def finish_capture(
+    conn: Connection,
+    recovery_id: UUID,
+    capture_task_id: UUID,
+    cost: dict[str, object],
+    *,
+    failed: bool,
+) -> CaptureStatus:
+    """Record a fork's outcome from what it proposed under `capture_task_id`.
+
+    Entries it proposed are marked `fork`, with its cost, the recovery's difficulty and its
+    task's capture config (MIT-948), and the first is linked: `captured`. Otherwise `failed`
+    if the fork errored, else `declined`.
+    """
+    row = conn.execute(
+        "WITH proposed AS (UPDATE entries e SET trigger_type = 'fork', capture_cost = %(cost)s, "
+        " attempts = r.attempts, command_length = r.command_length, "
+        " time_to_fix_seconds = extract(epoch FROM r.passed_at - r.first_failed_at)::int, "
+        " capture_config = t.capture_config, capture_config_hash = t.capture_config_hash "
+        " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
+        " WHERE r.id = %(r)s AND e.task_id = %(t)s "
+        " RETURNING e.id, e.created_at) "
+        "UPDATE recoveries SET capture_cost = %(cost)s, "
+        " captured_entry_id = (SELECT id FROM proposed ORDER BY created_at, id LIMIT 1), "
+        " capture_status = CASE WHEN EXISTS (SELECT 1 FROM proposed) THEN 'captured' "
+        "  WHEN %(failed)s THEN 'failed' ELSE 'declined' END::capture_status "
+        "WHERE id = %(r)s RETURNING capture_status::text",
+        {"r": recovery_id, "t": capture_task_id, "cost": Jsonb(cost), "failed": failed},
+    ).fetchone()
+    if row is None:
+        msg = f"No recovery {recovery_id}."
+        raise NotFoundError(msg)
+    status: CaptureStatus = row[0]
+    return status

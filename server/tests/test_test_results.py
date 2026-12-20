@@ -14,6 +14,7 @@ import pytest
 from commons.domain.outcomes import ObservedRun
 from commons.domain.reporters import PrivacyDefault
 from commons.domain.test_results import TestStatus, parse_test_results
+from commons.privacy.keyed import keyed_hash
 from commons.privacy.test_ids import shared_test_run
 from commons.service.hooks import fixed_failing_tests, fixed_test_ids
 
@@ -167,16 +168,30 @@ def test_a_pass_before_the_failure_fixes_nothing() -> None:
     assert fixed_test_ids([run(0, passed=(x,)), run(1, failed=(x,))]) == frozenset()
 
 
+SECRET = b"install secret"
+
+
 @pytest.mark.parametrize("mode", ["local", "entry"])
 def test_outside_full_trace_test_ids_are_hashed(mode: PrivacyDefault) -> None:
     run: dict[str, object] = {"command": "pytest", "failed_tests": ["tests/test_acme.py::x"]}
-    shared = shared_test_run(run, mode)
-    digest = hashlib.sha256(b"tests/test_acme.py::x").hexdigest()
-    assert shared == {"command": "pytest", "failed_tests": [f"sha256:{digest}"]}
-    assert shared_test_run(shared, mode) == shared  # the client and the server both apply it
+    shared = shared_test_run(run, mode, SECRET)
+    digest = keyed_hash("tests/test_acme.py::x", SECRET)
+    assert shared == {"command": "pytest", "failed_tests": [f"hmac:{digest}"]}
+    assert shared_test_run(shared, mode, b"server secret") == shared  # client and server apply it
+
+
+def test_hashed_test_ids_cant_be_confirmed_without_the_secret() -> None:
+    """MIT-983: an unkeyed sha256 of an internal test name could be confirmed by a guess."""
+    test = "tests/test_acme_invoice.py::test_refund"
+    ours, theirs = (shared_test_run({"failed_tests": [test]}, "entry", s) for s in (b"a", b"b"))
+    assert ours != theirs
+    assert hashlib.sha256(test.encode()).hexdigest() not in str(ours)
+    # An older client's unkeyed hash is keyed again by the server.
+    old = "sha256:" + hashlib.sha256(test.encode()).hexdigest()
+    assert shared_test_run({"failed_tests": [old]}, "entry", b"a") != {"failed_tests": [old]}
 
 
 def test_full_trace_keeps_test_ids_redacted() -> None:
     secret = "ghp_" + "t" * 36
-    shared = shared_test_run({"passed_tests": [f"t.py::test_x[{secret}]"]}, "full_trace")
+    shared = shared_test_run({"passed_tests": [f"t.py::test_x[{secret}]"]}, "full_trace", SECRET)
     assert shared == {"passed_tests": ["t.py::test_x[[REDACTED:github_token]]"]}

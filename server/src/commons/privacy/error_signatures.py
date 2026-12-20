@@ -15,6 +15,7 @@ import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
+from commons.domain.reporters import PrivacyDefault
 from commons.privacy.redaction import scrub
 
 # Bump when a rule here changes, so old and new signatures never silently merge.
@@ -38,6 +39,16 @@ class ErrorSignature:
     def as_json(self) -> dict[str, object]:
         """Return the signature as stored in a task event."""
         return asdict(self)
+
+
+def shared_signature(found: dict[str, object], mode: PrivacyDefault) -> dict[str, object]:
+    """Return a signature (`as_json`) as this privacy mode lets it leave the machine (MIT-994).
+
+    Only full_trace keeps the template and library: quoted values, hosts and internal package
+    names survive into them. Every other mode keeps the type and the whole signature's hash, so
+    runs of the same error still match. Idempotent, so the client and the server both apply it.
+    """
+    return found if mode == "full_trace" else {**found, "message_template": "", "library": None}
 
 
 def signature(
