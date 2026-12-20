@@ -7,6 +7,8 @@ sends only derived data to a backend: the local database, or a hosted server.
 import hashlib
 import json
 import re
+import subprocess
+import sys
 import tomllib
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -53,12 +55,13 @@ from commons.domain.usage import (
     quote_match,
 )
 from commons.privacy.command_runs import program_words, shared_command_run
-from commons.privacy.environment import shared_libraries
+from commons.privacy.environment import public_names, shared_libraries
 from commons.privacy.error_signatures import error_signature, shared_signature
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, capture, contributors, hooks, survival
+from commons.service.environments import registry_packages
 from commons.service.hooks import StopResult
 from commons.service.identity import (
     configured_capture,
@@ -74,6 +77,7 @@ from commons.service.local_state import (
     cached_frequencies,
     cached_libraries,
     cached_public_packages,
+    claim_refresh,
     count_skipped_injection,
     install_key,
     prune_spools,
@@ -82,6 +86,7 @@ from commons.service.local_state import (
     save_libraries,
     save_public_packages,
     session_salt,
+    state_dir,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -467,15 +472,22 @@ class RemoteBackend:
         return replace(cue, query=query, environment=environment or None, check=check)
 
     def public_packages(self) -> frozenset[str]:
-        """Return the server's public package names, fetched once a day; none if it can't say."""
-        if (cached := cached_public_packages()) is not None:
-            return cached
-        try:
-            names = self._post("public-packages", {}, INJECT_TIMEOUT)["names"]
-        except httpx2.HTTPError:  # older servers, or slow: no library name leaves
-            return frozenset()
-        save_public_packages(names)
-        return frozenset(names)
+        """Return the names both this store and the registries call public, each fetched daily.
+
+        The store's list is cached under its own URL and can only narrow the client's own, so
+        no store can widen what leaves for itself or another (MIT-1003).
+        """
+        store = str(self._client.base_url)
+        names = cached_public_packages(store)
+        if names is None:
+            try:
+                sent = self._post("public-packages", {}, INJECT_TIMEOUT).get("names")
+            except httpx2.HTTPError:  # older servers, or slow: no library name leaves
+                return frozenset()
+            if (names := public_names(sent)) is None:
+                return frozenset()
+            save_public_packages(store, names)
+        return names & registry_names() if names else names
 
     def mine(self) -> list[dict[str, Any]]:
         """Return the key holder's entries, from the server (`commons mine`)."""
@@ -571,6 +583,44 @@ def remote_client(url: str, key: str) -> httpx2.Client:
 
 REMOTE_TIMEOUT = 10.0
 INJECT_TIMEOUT = 1.5  # seconds; a push arrives while the agent waits on its tool call
+REGISTRIES = "registries"  # the client's own public list's cache, beside each store's
+
+
+def registry_names() -> frozenset[str]:
+    """Return the registries' top lists as this client last fetched them; empty until it has.
+
+    The download (about 1.3 MB) never runs inside a hook, which the agent waits on: a missing
+    or day-old cache starts a detached refresh and this cue shares no library name (MIT-1003).
+    """
+    if (cached := cached_public_packages(REGISTRIES)) is not None:
+        return cached
+    if claim_refresh(REGISTRIES):
+        launch_registry_refresh()
+    return frozenset()
+
+
+def launch_registry_refresh() -> None:
+    """Run refresh_registries in the background; the hook doesn't wait for it.
+
+    Hooks run in the user's project, and `python -m` puts the working directory first on
+    sys.path, so a checkout with its own `commons/` package would run its code: hence `-I`
+    (isolated mode) and a working directory of our own.
+    """
+    here = state_dir()
+    here.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [sys.executable, "-I", "-m", "commons.service.hook_client"],
+        cwd=here,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def refresh_registries() -> None:
+    """Fetch the registries' top lists into this client's cache, for registry_names."""
+    save_public_packages(REGISTRIES, frozenset(registry_packages()))
 
 
 def on_session_start(
@@ -1056,3 +1106,7 @@ def _error_message(response: httpx2.Response) -> str | None:
     except (ValueError, KeyError, TypeError):
         return None
     return message if isinstance(message, str) else None
+
+
+if __name__ == "__main__":  # launch_registry_refresh's detached process
+    refresh_registries()
