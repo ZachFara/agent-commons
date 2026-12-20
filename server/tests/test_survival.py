@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -366,14 +367,14 @@ def test_a_repo_owned_by_someone_else_is_skipped(
     assert session.verdict() is None
 
 
-@pytest.mark.parametrize("config_check", [True, False])
+@pytest.mark.parametrize("guards", ["all", "environment", "protocol"])
 def test_a_promisor_remote_is_never_fetched_from(
     session: Session,
     repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    config_check: bool,
+    guards: str,
 ) -> None:
     """A partial clone's missing blob never makes git run its remote's transport (MIT-997)."""
     session.fix(repo)
@@ -386,9 +387,31 @@ def test_a_promisor_remote_is_never_fetched_from(
     git(repo, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack")
     blob = git(repo, "rev-parse", "main:requirements.txt").strip()
     (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
-    if not config_check:  # the environment alone must also stop the fetch
-        monkeypatch.setattr(survival, "_partial_clone", lambda _repo, _env: False)
+    if guards == "environment":  # the environment alone must also stop the fetch
+        monkeypatch.setattr(survival, "_partial_clone", lambda _repo, _env, _timeout: False)
+    if guards == "protocol":  # and the protocol overrides alone, though the repo allows file://
+        git(repo, "config", "protocol.file.allow", "always")
+
+        def lazy_fetch_allowed(_repo: Path, env: dict[str, str], _timeout: float) -> bool:
+            del env["GIT_NO_LAZY_FETCH"]
+            return False
+
+        monkeypatch.setattr(survival, "_partial_clone", lazy_fetch_allowed)
 
     assert session.check(datetime.now(UTC) + LATER) == []
     assert not marker.exists()
     assert session.verdict() is None
+
+
+def test_the_partial_clone_probe_keeps_to_the_budget(
+    session: Session, repo: Path, state: Path, tmp_path: Path
+) -> None:
+    """A config read that blocks times out within the check's budget; the record stays."""
+    session.fix(repo)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)  # nothing writes to it, so git blocks reading it
+    git(repo, "config", "include.path", str(fifo))
+    started = time.monotonic()
+    assert survival.check(session.backend.survival, now=datetime.now(UTC) + LATER, budget=1) == []
+    assert time.monotonic() - started < 5
+    assert len(records(state)) == 1

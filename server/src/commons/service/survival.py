@@ -43,6 +43,7 @@ Send = Callable[[str, UUID, SurvivalVerdict], None]
 # empty safe.directory resets a user's `safe.directory=*`, so git refuses a repo another
 # user owns even then. No transport may run either: a partial clone fetches missing objects
 # from its promisor remote, through the repo's own uploadpack, sshCommand or ext:: URL.
+# `protocol.allow` is only the default, so each protocol's own key is overridden too.
 _HARDENED = {
     "core.fsmonitor": "false",
     "diff.external": "",
@@ -50,6 +51,12 @@ _HARDENED = {
     "log.showSignature": "false",
     "safe.directory": "",
     "protocol.allow": "never",
+    "protocol.file.allow": "never",
+    "protocol.ext.allow": "never",
+    "protocol.ssh.allow": "never",
+    "protocol.git.allow": "never",
+    "protocol.http.allow": "never",
+    "protocol.https.allow": "never",
     "core.sshCommand": "false",
 }
 
@@ -204,12 +211,13 @@ def _git(
     run: Callable[[dict[str, str]], "subprocess.CompletedProcess[str]"],
     *,
     raise_timeout: bool = False,
+    timeout: float = GIT_TIMEOUT,
 ) -> str | None:
     """Run one git command in `repo`; its stdout, or None if it failed or can't run safely.
 
     A repo another user owns, or a partial clone, is skipped. The environment drops GIT_*
     variables (inside a git hook they point at another repo), reads no system config, fetches
-    no missing objects and sets `_HARDENED`.
+    no missing objects and sets `_HARDENED`. The partial-clone probe gets at most `timeout`.
     """
     if not _owned(repo):
         return None
@@ -222,7 +230,7 @@ def _git(
     for index, (key, value) in enumerate(_HARDENED.items()):
         env |= {f"GIT_CONFIG_KEY_{index}": key, f"GIT_CONFIG_VALUE_{index}": value}
     try:
-        done = None if _partial_clone(repo, env) else run(env)
+        done = None if _partial_clone(repo, env, timeout) else run(env)
     except subprocess.TimeoutExpired:
         if raise_timeout:
             raise
@@ -239,7 +247,7 @@ def _owned(repo: Path | str) -> bool:
         return False
 
 
-def _partial_clone(repo: Path | str, env: dict[str, str]) -> bool:
+def _partial_clone(repo: Path | str, env: dict[str, str], timeout: float) -> bool:
     """Say a repo is a partial clone unless git reads its config and finds no promisor."""
     done = subprocess.run(
         [
@@ -254,7 +262,7 @@ def _partial_clone(repo: Path | str, env: dict[str, str]) -> bool:
         capture_output=True,
         text=True,
         check=False,
-        timeout=GIT_TIMEOUT,
+        timeout=min(GIT_TIMEOUT, timeout),
     )
     return done.returncode != 1  # 1: no such key; 0: found one; anything else: unreadable
 
@@ -375,4 +383,5 @@ def _default_log(record: _Record, timeout: float) -> str | None:
             timeout=timeout,
         ),
         raise_timeout=True,
+        timeout=timeout,
     )
