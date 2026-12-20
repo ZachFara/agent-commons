@@ -97,6 +97,13 @@ outcomes
 - agent_assessment: text, nullable. The agent's own post-hoc grading, kept separately from the observed fields so the two can be compared.
 - tokens_in, tokens_out, wall_clock_seconds: nullable. Cost of the task after retrieval, filled by the Stop hook from the transcript: `tokens_in` is input + cache creation + cache read tokens, `tokens_out` is output, and the wall clock runs from the retrieval to the last assistant message. Each Stop overwrites them; one with no usage to read leaves them as they were. The token columns are int4, so sums are clamped at 2^31−1.
 
+attribution_verdicts (migration 0036, decision 2026-12-19-MIT-957-layered-attribution)
+- retrieval_id; attribution_model: enum event_rule, diff_check, holdout, replay, verifiable_self_report, self_report, llm_judge, survival; model_version: text, the version of the attribution code, prompt or judge. One row per retrieval, model and version, so models can be compared on the same retrievals.
+- result: enum helpful, harmful, ignored, unknown. confidence, anchors_touched, diff_match (0-1), check_passed, attempts_after, tokens_after, survived_days: each nullable, set by the models that measure it. evidence: jsonb.
+- used_for_credit: boolean. Only these verdicts feed ranking; `outcomes` stays the credited summary.
+- `diff_check` (credited) and `self_report` (never credited), version `outcomes-v1`, are copied from the outcome row by a trigger on every write to it, corrections included: diff_match from `used` (1, 0.5, 0), check_passed from whether the outcome is a success, the agent's claimed outcome for self_report. They keep the outcome's created_at.
+- Exclusion follows the retrieval and its outcome: counts read `counted_attribution_verdicts`, which leaves out verdicts whose retrieval or outcome is excluded.
+
 reporters
 - pseudonym: text, unique. No email, no real name.
 - reliability: float. Fraction of this reporter's past outcomes whose agent_assessment matched the observed outcome, recomputed nightly.
@@ -203,7 +210,7 @@ Rules that apply in every mode:
 
 ## 7. Ranking and attribution
 
-v0 (exact formula in decision 0017): score = Bayesian success rate over outcomes where `used` is yes or partial, weighted by reporter reliability, with a prior of 0.5 and a decay factor on outcomes older than 90 days. Search orders by full-text relevance times this score, with 0.5 for entries without outcomes and recency as the tiebreak; `environment.language` filters by language name (decision 0012). Computed nightly into ranking_snapshots; `search` reads the latest snapshot.
+v0 (exact formula in decision 0017): score = Bayesian success rate over credited attribution verdicts (`counted_attribution_verdicts` with `used_for_credit`, decision 2026-12-19-MIT-957-layered-attribution) that are helpful or harmful, that is where `used` is yes or partial and the outcome decided, weighted by diff_match and by reporter reliability for self-reported outcomes, with a prior of 0.5 and a decay factor on outcomes older than 90 days. Search orders by full-text relevance times this score, with 0.5 for entries without outcomes and recency as the tiebreak; `environment.language` filters by language name (decision 0012). Computed nightly into ranking_snapshots; `search` reads the latest snapshot.
 
 v1, after a month of data:
 
