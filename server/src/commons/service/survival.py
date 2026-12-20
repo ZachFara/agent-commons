@@ -35,6 +35,7 @@ logger = logging.getLogger("commons.hooks")
 SURVIVAL_DAYS = 14  # the config's `survival_days` overrides it
 CHECK_EVERY = 86400  # seconds
 GIT_TIMEOUT = 30  # seconds per git command
+CHECK_BUDGET = 10.0  # seconds for the daily check, well under SessionStart's 30s hook timeout
 CLOCK_SKEW = timedelta(seconds=5)
 _REF = re.compile(r"refs/[A-Za-z0-9._/-]+")
 Send = Callable[[str, UUID, SurvivalVerdict], None]
@@ -100,23 +101,36 @@ def check_daily(send: Send) -> None:
         return
     marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     marker.touch()
-    check(send)
+    check(send, budget=CHECK_BUDGET)
 
 
-def check(send: Send, now: datetime | None = None) -> list[SurvivalVerdict]:
+def check(
+    send: Send, now: datetime | None = None, budget: float | None = None
+) -> list[SurvivalVerdict]:
     """Judge and send every record old enough; return the verdicts sent.
 
     A record whose repo or base commit is gone is dropped unjudged. One whose verdict can't be
-    sent stays for the next check.
+    sent, or whose git log timed out, stays for the next check. With a `budget` (seconds) the
+    check stops when it runs out and leaves the rest; least recently tried records go first.
     """
     now = now or datetime.now(UTC)
     wait = timedelta(days=survival_days())
+    deadline = None if budget is None else time.monotonic() + budget
     sent = []
-    for path in sorted((state_dir() / "survival").glob("*.json")):
+    paths = (state_dir() / "survival").glob("*.json")
+    for path in sorted(paths, key=lambda path: path.stat().st_mtime):
+        timeout = GIT_TIMEOUT if deadline is None else min(GIT_TIMEOUT, deadline - time.monotonic())
+        if timeout <= 0:
+            break
         record = _read(path)
         if record is not None and now - record.recorded_at < wait:
             continue
-        log = None if record is None else _default_log(record)
+        try:
+            log = None if record is None else _default_log(record, timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning("survival check of %s timed out; kept for the next check", path.stem)
+            path.touch()  # to the back of the queue, so it can't starve the others
+            continue
         if record is None or log is None:
             path.unlink()
             continue
@@ -172,7 +186,11 @@ def _read(path: Path) -> _Record | None:
     return record if ok else None
 
 
-def _git(run: Callable[[dict[str, str]], "subprocess.CompletedProcess[str]"]) -> str | None:
+def _git(
+    run: Callable[[dict[str, str]], "subprocess.CompletedProcess[str]"],
+    *,
+    raise_timeout: bool = False,
+) -> str | None:
     """Run one git command; its stdout, or None if git is missing or the command failed.
 
     The environment drops GIT_* variables: inside a git hook they point at another repo.
@@ -180,6 +198,10 @@ def _git(run: Callable[[dict[str, str]], "subprocess.CompletedProcess[str]"]) ->
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         done = run(env)
+    except subprocess.TimeoutExpired:
+        if raise_timeout:
+            raise
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
@@ -264,8 +286,11 @@ def _default_commits(repo: Path, tip: str) -> frozenset[str]:
     return frozenset((out or "").split())
 
 
-def _default_log(record: _Record) -> str | None:
-    """Return the default branch's commits after the base, oldest first, with their patches."""
+def _default_log(record: _Record, timeout: float) -> str | None:
+    """Return the default branch's commits after the base, oldest first, with their patches.
+
+    None if the repo or base is gone; raises `subprocess.TimeoutExpired` if git runs too long.
+    """
     if not Path(record.repo).is_dir():
         return None
     return _git(
@@ -289,6 +314,7 @@ def _default_log(record: _Record) -> str | None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=GIT_TIMEOUT,
-        )
+            timeout=timeout,
+        ),
+        raise_timeout=True,
     )

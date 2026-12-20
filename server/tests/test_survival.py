@@ -1,6 +1,7 @@
 """Attribution model H (survival): did a used fix's work land and stay, judged in real repos."""
 
 import json
+import subprocess
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -300,11 +301,35 @@ def test_session_start_checks_at_most_once_a_day(
     state: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[object] = []
-    monkeypatch.setattr(survival, "check", calls.append)
+    monkeypatch.setattr(survival, "check", lambda _send, budget: calls.append(budget))
     survival.check_daily(lambda *_args: None)
     survival.check_daily(lambda *_args: None)
-    assert len(calls) == 1
+    assert calls == [survival.CHECK_BUDGET]
     assert (state / "survival-checked").exists()
+
+
+def test_a_record_whose_git_log_timed_out_is_kept(
+    session: Session, repo: Path, state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.fix(repo)
+
+    def too_slow(_record: object, timeout: float) -> str:
+        raise subprocess.TimeoutExpired(["git"], timeout)
+
+    monkeypatch.setattr(survival, "_default_log", too_slow)
+    assert session.check(datetime.now(UTC) + LATER) == []
+    assert len(records(state)) == 1
+    assert session.verdict() is None
+
+
+def test_the_check_stops_when_its_budget_runs_out(
+    session: Session, repo: Path, state: Path
+) -> None:
+    session.fix(repo)
+    later = datetime.now(UTC) + LATER
+    assert survival.check(session.backend.survival, now=later, budget=0) == []
+    assert len(records(state)) == 1  # left for the next run
+    assert session.check(later) == [NEVER_LANDED]
 
 
 def test_the_cli_reports_what_it_sent(state: Path, capsys: pytest.CaptureFixture[str]) -> None:
