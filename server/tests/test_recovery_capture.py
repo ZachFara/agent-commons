@@ -20,9 +20,10 @@ from commons.cli.main import main
 from commons.domain.keys import KeyOptions
 from commons.domain.observations import ToolUse
 from commons.domain.recoveries import RecoveryCounts
-from commons.service import agent_text, hook_client, hooks
+from commons.service import agent_text, corrections, hook_client, hooks
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend
 from commons.service.keys import create_key, issue_key
+from commons.store import insights
 from commons.store.connection import Connection
 from commons.store.recoveries import recovery_counts
 from commons.store.tasks import start_task
@@ -263,6 +264,28 @@ def test_a_test_keys_recoveries_are_kept_out_of_the_counts(
 
     assert [row[6] for row in recoveries(db, task_id)] == [True]
     assert recovery_counts(db, 30) == before
+
+
+def test_excluding_a_task_drops_its_recoveries_and_undo_restores_them(
+    local: LocalBackend, db: psycopg.Connection
+) -> None:
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    before = recovery_counts(db, 30)
+    fail_twice_then_pass(local, session)
+    hook_client.on_stop(local, session, None)
+    counted = recovery_counts(db, 30)
+    assert counted.recoveries == before.recoveries + 1
+
+    assert task_id is not None
+    corrections.exclude_task(db, task_id, reason="recovery check", by="owner")
+
+    assert [row[6] for row in recoveries(db, task_id)] == [True]
+    assert recovery_counts(db, 30) == before
+    one = next(c for c in insights.corrections(db) if c["reason"] == "recovery check")
+    corrections.undo(db, one["id"], by="owner")
+    assert [row[6] for row in recoveries(db, task_id)] == [False]
+    assert recovery_counts(db, 30) == counted
 
 
 def test_status_and_the_overview_count_recoveries(

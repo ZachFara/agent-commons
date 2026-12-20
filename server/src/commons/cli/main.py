@@ -252,7 +252,7 @@ def _correct_arguments(parser: argparse.ArgumentParser) -> None:
     change.add_argument("field", choices=CORRECTION_FIELDS)
     change.add_argument("value", help="used: yes|partial|no|unknown; excluded: true|false")
     task = actions.add_parser(
-        "exclude-task", help="Exclude a task's retrievals, searches and lookups."
+        "exclude-task", help="Exclude a task's retrievals, searches, lookups and recoveries."
     )
     task.add_argument("task_id", type=UUID)
     undo = actions.add_parser("undo", help="Undo a correction (and the rest of its batch).")

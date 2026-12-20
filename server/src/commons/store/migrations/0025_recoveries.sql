@@ -42,3 +42,9 @@ CREATE TRIGGER recoveries_set_updated_at BEFORE UPDATE ON recoveries
 
 -- Counts read this view, never the table, so excluded rows (test keys) drop out (0030).
 CREATE VIEW counted_recoveries AS SELECT * FROM recoveries WHERE NOT excluded;
+
+-- Corrections may target recoveries (only `excluded`, which the domain enforces), so marking a
+-- task as test traffic excludes its recoveries too (0030).
+ALTER TABLE corrections DROP CONSTRAINT corrections_target_table_check;
+ALTER TABLE corrections ADD CONSTRAINT corrections_target_table_check
+    CHECK (target_table IN ('outcomes', 'retrievals', 'searches', 'doc_lookups', 'recoveries'));
