@@ -2,6 +2,8 @@
 
 import io
 import json
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -36,6 +38,8 @@ from commons.store.connection import Connection
 from commons.store.reporters import find_reporter
 from commons.web import app as web
 from commons.web.app import build_app
+
+REAL_LAUNCH_REGISTRY_REFRESH = hook_client.launch_registry_refresh
 
 FIX = "Pin `markupsafe<2.1` and run `pip check`."
 HOOK_VERSION = agent_text.hook_version(agent_text.VARIANTS["baseline"])
@@ -1428,3 +1432,21 @@ def test_a_local_mode_session_sends_neither_libraries_nor_a_template(
     assert tool_use["test_run_error_signature"]["message_template"] == ""
     text = json.dumps(sent)
     assert not any(word in text for word in ("acme", "requests", "react"))
+
+
+def test_the_background_refresh_never_imports_from_the_users_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hooks run in the user's project: the refresh must not put it on sys.path."""
+    calls: list[tuple[list[str], Path]] = []
+
+    def record(argv: list[str], *, cwd: Path, **_: object) -> None:
+        calls.append((argv, cwd))
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    REAL_LAUNCH_REGISTRY_REFRESH()  # conftest stubs the module attribute, not this
+
+    assert calls == [
+        ([sys.executable, "-I", "-m", "commons.service.hook_client"], local_state.state_dir())
+    ]
+    assert local_state.state_dir().is_dir()

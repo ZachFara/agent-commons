@@ -86,6 +86,7 @@ from commons.service.local_state import (
     save_libraries,
     save_public_packages,
     session_salt,
+    state_dir,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -582,9 +583,17 @@ def registry_names() -> frozenset[str]:
 
 
 def launch_registry_refresh() -> None:
-    """Run refresh_registries in the background; the hook doesn't wait for it."""
+    """Run refresh_registries in the background; the hook doesn't wait for it.
+
+    Hooks run in the user's project, and `python -m` puts the working directory first on
+    sys.path, so a checkout with its own `commons/` package would run its code: hence `-I`
+    (isolated mode) and a working directory of our own.
+    """
+    here = state_dir()
+    here.mkdir(parents=True, exist_ok=True)
     subprocess.Popen(
-        [sys.executable, "-m", "commons.service.hook_client"],
+        [sys.executable, "-I", "-m", "commons.service.hook_client"],
+        cwd=here,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
