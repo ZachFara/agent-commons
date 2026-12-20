@@ -62,6 +62,17 @@ def test_a_transcript_gives_one_cue_per_moment(tmp_path: Path) -> None:
             call("e", "Bash", command="ls"),
             result("e", "README.md", error=False),
             {"type": "user", "isMeta": True, "message": {"content": "<command-name>"}},
+            {
+                "type": "user",
+                "isMeta": True,
+                "message": {"content": [{"type": "text", "text": "Base directory for this skill"}]},
+            },
+            {"type": "user", "isCompactSummary": True, "message": {"content": "This session is"}},
+            prompt("<local-command-stdout>Set model</local-command-stdout>"),
+            {
+                "type": "user",
+                "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]},
+            },
         ],
     )
 

@@ -86,8 +86,11 @@ def _spool_cues(record: dict[str, Any]) -> list[Cue]:
 def _transcript_cues(record: dict[str, Any], tools: dict[str, dict[str, Any]]) -> list[Cue]:
     message = record.get("message")
     content = message.get("content") if isinstance(message, dict) else None
-    if record.get("type") == "user" and isinstance(content, str) and not record.get("isMeta"):
-        return [Cue("prompt", content)]
+    # Skill bodies, image notes and compaction summaries never reach UserPromptSubmit.
+    typed = record.get("type") == "user" and not record.get("isMeta")
+    typed = typed and not record.get("isCompactSummary")
+    if isinstance(content, str):
+        return [Cue("prompt", content)] if typed and _is_typed(content) else []
     if not isinstance(content, list):
         return []
     cues: list[Cue] = []
@@ -99,9 +102,23 @@ def _transcript_cues(record: dict[str, Any], tools: dict[str, dict[str, Any]]) -
             cues += _call_cues(block)
         elif block.get("type") == "tool_result":
             cues += _result_cues(block, tools.get(str(block.get("tool_use_id")), {}))
-        elif block.get("type") == "text" and record.get("type") == "user":
+        elif block.get("type") == "text" and typed and _is_typed(str(block.get("text", ""))):
             cues.append(Cue("prompt", str(block.get("text", ""))))
     return cues
+
+
+# User-role text the harness writes itself; UserPromptSubmit never sees it.
+HARNESS_TEXT = (
+    "<local-command-",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<task-notification>",
+    "[Request interrupted by user",
+)
+
+
+def _is_typed(text: str) -> bool:
+    return not text.lstrip().startswith(HARNESS_TEXT)
 
 
 def _call_cues(call: dict[str, Any]) -> list[Cue]:
