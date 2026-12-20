@@ -14,16 +14,27 @@ from starlette.testclient import TestClient
 
 import factories
 from commons.cli.main import main
+from commons.domain.duplicates import Candidate
 from commons.domain.search import SearchRequest
-from commons.service import contributors, deletions, duplicates, ranking, reviews, search
+from commons.service import (
+    contributors,
+    deletions,
+    duplicates,
+    environments,
+    ranking,
+    reviews,
+    search,
+)
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend
 from commons.service.identity import acting_as
 from commons.service.keys import issue_key
-from commons.store import insights
+from commons.store import decay, insights
 from commons.store.connection import Connection
-from commons.store.migrate import apply_migrations
+from commons.store.duplicates import save_candidates
+from commons.store.migrate import MIGRATIONS_DIR, apply_migrations
 from commons.store.reporters import find_reporter, upsert_reporter
+from commons.store.search import library_hits
 from commons.store.trust import contributor_histories
 from commons.web.app import build_app
 from conftest import ADMIN_URL
@@ -192,6 +203,116 @@ def test_a_merged_duplicates_wording_leaves_the_canonical_entry(
     aliases = db.execute("SELECT aliases FROM entries WHERE id = %s", (canonical,)).fetchone()
     assert aliases == (["wheel pin breaks the build"],)
     assert search.preview(db, request) == []
+
+
+def aliases_of(db: psycopg.Connection, entry_id: uuid.UUID) -> list[str]:
+    row = db.execute("SELECT aliases FROM entries WHERE id = %s", (entry_id,)).fetchone()
+    assert row
+    return list(row[0])
+
+
+def sources_of(db: psycopg.Connection, entry_id: uuid.UUID) -> set[tuple[uuid.UUID, str]]:
+    rows = db.execute(
+        "SELECT source_entry_id, alias FROM alias_sources WHERE canonical_id = %s", (entry_id,)
+    ).fetchall()
+    return set(rows)
+
+
+def test_deleting_a_crafted_entry_leaves_other_sources_aliases(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    owner = upsert_reporter(db, f"owner-{uuid.uuid4().hex[:6]}", "entry")
+    honest = upsert_reporter(db, f"honest-{uuid.uuid4().hex[:6]}", "entry")
+    canonical = factories.entry(db, owner, symptom="build breaks on a pinned wheel")
+    wording = f"{WORD} wheel pin breaks the build"
+    supplier = factories.entry(db, honest, symptom=wording)
+    # The attacker's entries: one merged, whose revision history claims the honest wording; one
+    # merged with that very wording; one only linked as a duplicate candidate.
+    merged = factories.entry(db, reporter, symptom=f"{WORD} crafted wording")
+    db.execute(
+        "INSERT INTO entry_revisions (entry_id, revision, symptom, environment, cause, fix, "
+        "domains, source) SELECT id, 2, %s, environment, cause, fix, domains, 'agent' "
+        "FROM entries WHERE id = %s",
+        (wording, merged),
+    )
+    same = factories.entry(db, reporter, symptom=wording)
+    linked = factories.entry(
+        db, reporter, symptom=wording, status="pending", duplicate_of=canonical
+    )
+    with acting_as(owner):
+        for duplicate in (supplier, merged, same):
+            duplicates.merge(db, duplicate, canonical)
+    assert aliases_of(db, canonical) == [wording, f"{WORD} crafted wording"]
+
+    with acting_as(reporter):
+        assert deletions.delete_mine(db, None) == 3
+
+    assert aliases_of(db, canonical) == [wording]
+    assert sources_of(db, canonical) == {(supplier, wording)}
+    assert leftovers(db, linked) == []
+    request = SearchRequest(f"{WORD} wheel pin", uuid.uuid4(), None, 5)
+    assert [hit.entry_id for hit in search.preview(db, request)] == [canonical]
+
+    with acting_as(honest):
+        assert deletions.delete_mine(db, supplier) == 1
+    assert aliases_of(db, canonical) == []
+    assert sources_of(db, canonical) == set()
+
+
+def test_existing_aliases_are_attributed_to_their_merges_or_kept(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    owner = upsert_reporter(db, f"owner-{uuid.uuid4().hex[:6]}", "entry")
+    merged_text, unknown = f"{WORD} merged before 0058", f"{WORD} of unknown origin"
+    canonical = factories.entry(db, owner, aliases=[merged_text, unknown])
+    merged = factories.entry(
+        db, reporter, symptom=merged_text, status="retired", superseded_by=canonical
+    )
+    db.execute(
+        "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source) "
+        "VALUES (%s, %s, 'reject', %s, 'human')",
+        (merged, owner, f"duplicate of {canonical}"),
+    )
+    # A candidate link alone attributes nothing.
+    factories.entry(db, reporter, symptom=unknown, status="pending", duplicate_of=canonical)
+    migration = (MIGRATIONS_DIR / "0058_alias_sources.sql").read_text(encoding="utf-8")
+    db.execute(migration[migration.index("-- Existing aliases") :])
+
+    assert sources_of(db, canonical) == {(merged, merged_text), (canonical, unknown)}
+    with acting_as(reporter):
+        assert deletions.delete_mine(db, None) == 2
+    assert aliases_of(db, canonical) == [unknown]
+
+
+def test_a_deleted_entry_never_appears_in_export_search_or_the_session_index(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = plant(db, reporter)
+    other = upsert_reporter(db, f"user-{uuid.uuid4().hex[:6]}", "entry")
+    failed = factories.outcome(db, entry_id, other, "tests_failed")
+    db.execute(
+        'UPDATE outcomes SET evidence = \'{"outcome_source": "hook"}\' WHERE id = %s', (failed,)
+    )
+    waiting = factories.entry(db, reporter, symptom=f"{WORD} waiting", status="pending")
+    save_candidates(db, waiting, [Candidate(entry_id, 0.9, same_task=False)], None)
+    libraries: dict[str, object] = {"acme-internal": "7.1"}
+
+    def shown() -> dict[str, bool]:
+        request = SearchRequest(WORD, uuid.uuid4(), None, 5)
+        return {
+            "export": str(entry_id) in {e["id"] for e in environments.export_entries(db)},
+            "search": entry_id in {hit.entry_id for hit in search.preview(db, request)},
+            "index": entry_id in {hit.entry_id for hit in library_hits(db, libraries)},
+            "decay": entry_id in decay.live_entries(db),
+            "failures": entry_id in {row["id"] for row in insights.failure_rates(db, 10_000)},
+            "flags": entry_id
+            in {row["other_id"] for row in insights.duplicate_flags(db).get(waiting, [])},
+        }
+
+    assert all(shown().values())
+    with acting_as(reporter):
+        assert deletions.delete_mine(db, entry_id) == 1
+    assert not any(shown().values())
 
 
 def test_you_can_delete_only_your_own_entries(db: psycopg.Connection, reporter: uuid.UUID) -> None:

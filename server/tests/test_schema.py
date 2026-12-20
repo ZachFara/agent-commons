@@ -80,6 +80,7 @@ TABLES = {
         "capture_cost",
     },
     "deletions": {"requested_by", "entry_ids"},
+    "alias_sources": {"canonical_id", "source_entry_id", "alias"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
     "purges": {
         "reporter_id",

@@ -1,4 +1,4 @@
-"""The trend inputs behind decay and absorption flags (MIT-965). Approved, unsuperseded entries."""
+"""The trend inputs behind decay and absorption flags (MIT-965). Approved, live entries."""
 
 from collections import defaultdict
 from datetime import datetime
@@ -11,7 +11,7 @@ from commons.domain.outcomes import SUCCESS_OUTCOMES
 from commons.store.connection import Connection
 from commons.store.insights import _RETRIEVALS_OF_SEARCH
 
-_LIVE = "e.status = 'approved' AND e.superseded_by IS NULL"
+_LIVE = "e.status = 'approved' AND e.superseded_by IS NULL AND e.deleted_at IS NULL"
 _WINDOW = "created_at > now() - make_interval(weeks => %(weeks)s)"
 # Week 0 is the oldest of the window, weeks - 1 the current one (rows stamped after the
 # transaction began count as current).
