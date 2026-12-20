@@ -57,6 +57,14 @@ def test_paths_and_line_numbers_do_not_change_the_hash(name: str) -> None:
     assert error_signature(moved(text)) == error_signature(text)
 
 
+def test_a_library_warning_does_not_change_the_hash() -> None:
+    text = output("pytest_warning_summary")
+    start = text.index("=" * 31 + " warnings summary")
+    without = text[:start] + text[text.index("=" * 27 + " short test summary") :]
+    assert "site-packages" not in without
+    assert error_signature(text) == error_signature(without)
+
+
 def test_different_errors_have_different_hashes() -> None:
     hashes = {name: error_signature(output(name)) for name in EXPECTED}
     for a, b in combinations(sorted(hashes), 2):

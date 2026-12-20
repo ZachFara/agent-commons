@@ -112,7 +112,9 @@ _RESOLVERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (  # uv
         "NoSolution",
-        re.compile(r"No solution found when resolving dependencies:?\n\s*(?:cause:|[╰─▶ ]+)(.+)"),
+        re.compile(
+            r"No solution found when resolving dependencies:?\n\s*(?:cause:|[╰─▶ ]+)\s*(.+)"
+        ),
     ),
 )
 
@@ -242,8 +244,8 @@ _NAMED_LIBRARY = re.compile(
     r"(?P<pip>[A-Za-z][\w.-]*?)"
     r"(?=[=<>!~\[ ,]|$)"
 )
-# Where dependencies live on disk. The first such frame of the last traceback (or of the
-# output, if it has none) is the top non-project frame.
+# Where dependencies live on disk. The first such frame of the failing error's own frames
+# (the last traceback or pytest failure block, else the whole output) is the top non-project frame.
 _LIBRARY_PATH = re.compile(
     r"(?:site|dist)-packages/(?P<py>[A-Za-z_]\w*)"
     r"|node_modules/(?P<js>(?:@[\w.-]+/)?(?!\.)[\w.-]+)"
@@ -251,12 +253,19 @@ _LIBRARY_PATH = re.compile(
     r"|pkg/mod/(?P<go>[^@\s]+)@"
 )
 
+# A library's warning is not the failure: pytest prints it in its own section.
+_WARNINGS_SUMMARY = re.compile(r"^=+ warnings summary =+$.*?(?=^=+ |\Z)", re.MULTILINE | re.DOTALL)
+# The header of one failed test (`____ test_add ____`); frame separators are `_ _ _`.
+_PYTEST_FAILURE = re.compile(r"^_{3,} \S.* _{3,}$", re.MULTILINE)
+
 
 def _library_of(text: str, message: str, found: str | None) -> str | None:
     """Return the library the error came from: named by its tool, its message, or a path."""
     if found is None:
-        last_traceback = text[max(text.rfind("Traceback"), 0) :]
-        match = _NAMED_LIBRARY.search(message) or _LIBRARY_PATH.search(last_traceback)
+        frames = _WARNINGS_SUMMARY.sub("", text)
+        headers = [match.start() for match in _PYTEST_FAILURE.finditer(frames)]
+        frames = frames[max(frames.rfind("Traceback"), *headers, 0) :]
+        match = _NAMED_LIBRARY.search(message) or _LIBRARY_PATH.search(frames)
         found = None if match is None else match.group(match.lastgroup or 0)
     return None if found is None else found.lower()[:MAX_LIBRARY_LENGTH]
 
