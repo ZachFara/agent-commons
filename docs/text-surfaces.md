@@ -58,6 +58,7 @@ that builds that surface; until then nothing writes that kind.
 | Surface | Where the text lives | Written by | Read by | Risk | Kind | Tests |
 | --- | --- | --- | --- | --- | --- | --- |
 | Capture fork prompt and yes/no checklist (MIT-947), with the drafting instructions for `propose` | `agent_text.CAPTURE_PROMPT`; what the hooks recorded (passing command key, error type and message template) as quoted lines, `agent_text.CAPTURE_RECORDED` and `agent_text.CAPTURE_LINE` | Us, plus the session's own tool output | The forked session (`service/capture.py`) | Models over-approve; decides what enters Commons; the session it reads holds tool output | `capture` (`recoveries.capture_prompt_version_id`) | `test_capture.py`: rendering, every `injection_cases.json` case stays on its quoted line; the smoke run in `docs/eval/README.md`. Labeled checklist cases: not yet |
+| Counterfactual replay prompt (MIT-961) | `agent_text.REPLAY_PROMPT` | Us | Both arms of a replay: copies of a recorded session, resumed in scratch clones (`service/replay.py`) | Must name no entry or fix, so the arms differ only by the entry | none: the verdict's `model_version` (`replay-v1`, `domain/replay.py` `REPLAY_VERSION`), bumped with the text | `test_replay.py`: an arm without the entry sees nothing of it |
 
 ## Planned surfaces
 

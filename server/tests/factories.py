@@ -27,10 +27,10 @@ def entry(
         "created_by_model": model_id(db, model),
     }
     values.update(fields)
-    return _insert(db, "entries", values)
+    return insert(db, "entries", values)
 
 
-def _insert(db: psycopg.Connection, table: str, values: dict[str, object]) -> uuid.UUID:
+def insert(db: psycopg.Connection, table: str, values: dict[str, object]) -> uuid.UUID:
     """Insert one row of `values` into `table`, as jsonb where a value is a dict; return its id."""
     values = {k: Jsonb(v) if isinstance(v, dict) else v for k, v in values.items()}
     query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING id").format(
@@ -107,7 +107,7 @@ def search(
         "hit_count": 1,
         "created_at": datetime.now(UTC),
     }
-    _insert(db, "searches", {**values, **fields})
+    insert(db, "searches", {**values, **fields})
 
 
 def retrieval(
@@ -129,6 +129,6 @@ def retrieval(
         "score_at_retrieval": 0.5,
         "created_at": datetime.now(UTC),
     }
-    retrieval_id = _insert(db, "retrievals", {**values, **fields})
+    retrieval_id = insert(db, "retrievals", {**values, **fields})
     if outcome is not None:
-        _insert(db, "outcomes", {"retrieval_id": retrieval_id, **outcome})
+        insert(db, "outcomes", {"retrieval_id": retrieval_id, **outcome})
