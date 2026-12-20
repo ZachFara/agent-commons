@@ -163,6 +163,24 @@ def test_a_check_that_passes_or_was_tried_once_is_not_abandoned() -> None:
     assert len(detect_episodes(once.events, CaptureConfig(min_failures=1))[1]) == 1
 
 
+def test_a_check_that_passes_after_a_prompt_is_not_abandoned() -> None:
+    task = Task().run(SUITE, 1, signature="sig").edit().run(SUITE, 1, signature="sig")
+    task.prompt().edit().run(SUITE, 0)
+
+    assert detect_episodes(task.events)[1] == []
+
+
+def test_a_check_past_the_window_that_passes_later_is_not_abandoned() -> None:
+    task = Task().run(SUITE, 1, signature="sig").edit().run(SUITE, 1, signature="sig")
+    task.at(200).run(SUITE, 1, signature="sig").edit().run(SUITE, 1, signature="sig")
+    task.edit().run(SUITE, 0)
+
+    found, abandoned = detect_episodes(task.events)
+
+    assert len(found) == 1
+    assert abandoned == []
+
+
 def test_a_failed_test_the_runner_never_lists_as_passed_is_not_abandoned() -> None:
     failing = (("tests/test_a.py::test_x",), ())
     task = Task().run(SUITE, 1, tests=failing, signature="sig").edit()
@@ -222,6 +240,22 @@ def test_stop_keeps_abandoned_checks_until_they_pass(
     assert db.execute(ABANDONED, (task_id,)).fetchall() == []
     row = db.execute("SELECT attempts FROM recoveries WHERE task_id = %s", (task_id,))
     assert row.fetchall() == [(2,)]
+
+
+def test_stop_deletes_an_abandoned_check_that_passes_after_a_prompt(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    session = str(uuid.uuid4())
+    task_id = new_task(db, reporter, session)
+    trying = Task().run(SUITE, 1, signature="sig").edit().run(SUITE, 1, signature="sig")
+    store_events(db, task_id, trying.prompt())
+    hooks.finish_turn(db, session, None, {})
+    assert db.execute(ABANDONED, (task_id,)).fetchall() == [("sig", 2, False)]
+
+    store_events(db, task_id, Task().at(10).edit().run(SUITE, 0))
+    hooks.finish_turn(db, session, None, {})
+
+    assert db.execute(ABANDONED, (task_id,)).fetchall() == []
 
 
 def test_excluding_a_task_excludes_its_abandoned_checks(

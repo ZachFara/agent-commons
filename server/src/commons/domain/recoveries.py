@@ -16,7 +16,8 @@ trigger capture without the agent deciding to propose. Over a task's events, in 
   (`agent_id` on its events) is tracked apart from the main agent and from the others.
 - An episode with at least `min_failures` attempts that ends without a pass (at a prompt,
   past the window, or still failing) is *abandoned*: difficulty counts it as censored
-  (MIT-964). One that shared a failing run with a check that passed is not.
+  (MIT-964). One that shared a failing run with a check that passed is not, nor one whose
+  check or failing command passes anywhere later in the task (after a prompt, say).
 """
 
 from collections.abc import Iterator, Mapping, Sequence
@@ -165,14 +166,26 @@ def detect_episodes(
     config = config or CaptureConfig()
     searches = [event.at for event in events if event.kind == "search"]
     found: list[Recovery] = []
-    abandoned: list[Abandoned] = []
+    ended: list[tuple[list[_Episode], bool]] = []
+    last_pass: dict[Check, datetime] = {}  # each check's latest pass in the whole task
     for segment in _segments(events):
         for agent, stream in _streams(segment).items():
             passed, dropped = _stream_recoveries(
                 stream, config, searches, subagent=agent is not None
             )
             found += passed
-            abandoned += _abandoned(dropped, config, subagent=agent is not None)
+            ended.append((dropped, agent is not None))
+            for run in stream:
+                for check, failed in _results(run) if isinstance(run, _Run) else []:
+                    if not failed:
+                        last_pass[check] = max(run.at, last_pass.get(check, run.at))
+    abandoned = [
+        item
+        for dropped, subagent in ended
+        for item in _abandoned(
+            [e for e in dropped if not _passed_later(e, last_pass)], config, subagent=subagent
+        )
+    ]
     return (
         sorted(found, key=lambda recovery: recovery.passed_at),
         sorted(abandoned, key=lambda item: (item.first_failed_at, item.error_signature)),
@@ -250,6 +263,13 @@ def _stream_recoveries(
     # A test the runner never lists as passed stays open after its command passes: not abandoned.
     dropped += failing.values()
     return found, [episode for episode in dropped if not episode.failed_runs & fixed]
+
+
+def _passed_later(episode: _Episode, last_pass: Mapping[Check, datetime]) -> bool:
+    """Whether its check, or a command that failed in it, passed after its last failure."""
+    last_failure = max(episode.failed_runs)
+    checks = [(episode.matched_by, episode.key), *(("command_key", k) for k in episode.keys)]
+    return any(last_pass.get(check, last_failure) > last_failure for check in checks)
 
 
 def _abandoned(
