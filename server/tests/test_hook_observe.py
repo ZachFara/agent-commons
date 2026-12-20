@@ -472,6 +472,7 @@ def test_test_ids_come_from_a_failures_error_text_and_a_cut_output(
 def test_the_install_key_is_made_once_and_only_this_user_reads_it(env: HookEnv) -> None:
     """MIT-983: the secret keyed hashes use never leaves the machine."""
     first = install_key()
+    assert first is not None
     assert len(first) == 32
     assert install_key() == first
     path = env.state_dir / "install-key"

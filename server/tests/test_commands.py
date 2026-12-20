@@ -228,6 +228,22 @@ def test_outside_full_trace_a_key_keeps_its_program_and_a_keyed_hash(key: str, k
     assert shared_command_run(shared, "entry", b"server") == shared  # client, then server
 
 
+FORGED = [
+    ("psql hunter2 <args:0123456789abcdef>", "psql"),  # psql has no subcommands
+    ("git " + "a" * 60 + " <args:0123456789abcdef>", "git"),  # too long for a subcommand
+    ("x" * 100 + " <args:0123456789abcdef>", ""),  # not program-shaped
+    ("ghp_" + "t" * 36 + " <args:0123456789abcdef>", ""),  # a token, scrubbed away
+]
+
+
+@pytest.mark.parametrize(("key", "kept"), FORGED)
+def test_a_key_only_shaped_like_a_gated_one_is_gated_again(key: str, kept: str) -> None:
+    """MIT-983: two arbitrary words before `<args:...>` passed through untouched."""
+    shared = shared_command_run({"key": key, "key_version": 2}, "entry", b"k")
+    assert shared["key"] == " ".join([*kept.split(), f"<args:{keyed_hash(key, b'k')[:16]}>"])
+    assert shared_command_run(shared, "entry", b"server") == shared
+
+
 def test_full_trace_keeps_the_key_readable_and_drops_an_old_unkeyed_digest() -> None:
     old = {"key": "pytest -k <str:f625cc34> /Users/jdoe/a.py", "key_version": 1}
     assert (

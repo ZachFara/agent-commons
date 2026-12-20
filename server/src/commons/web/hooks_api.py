@@ -37,6 +37,7 @@ from commons.domain.injection import (
 )
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
+    MAX_COMMAND_LENGTH,
     MAX_TOKENS,
     DocLookup,
     TaskCost,
@@ -397,10 +398,10 @@ _COMMAND_RUN_OPTIONAL = frozenset({"description_sha256", "description"})
 
 
 def _command_run(value: object) -> dict[str, object] | None:
-    """Return the command run to store, its time in UTC.
+    """Return the command run to store: key and description scrubbed then cut, time in UTC.
 
-    `record_tool_use` keeps its key and description as the task's privacy mode allows,
-    redacted before they are cut (MIT-983).
+    `record_tool_use` then keeps the key and description as the task's privacy mode allows
+    (MIT-983).
     """
     if value is None:
         return None
@@ -419,7 +420,11 @@ def _command_run(value: object) -> dict[str, object] | None:
             "is_test: bool, at: time, description_sha256?: SHA-256 hex, description?: str}."
         )
         raise InvalidInputError(msg)
-    return {**value, "at": _aware_time(value["at"], "command_run.at").isoformat()}
+    run = {**value, "key": cut_words(scrub(value["key"]), MAX_KEY_LENGTH)}
+    run["at"] = _aware_time(value["at"], "command_run.at").isoformat()
+    if "description" in run:
+        run["description"] = cut_words(scrub(value["description"]), MAX_COMMAND_LENGTH)
+    return run
 
 
 def _is_sha256(value: object) -> bool:

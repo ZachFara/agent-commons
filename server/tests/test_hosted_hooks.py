@@ -774,6 +774,7 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
         hook_client.on_tool_use(backend, use)
 
     secret = local_state.install_key()
+    assert secret is not None
     run: dict[str, Any] = {"key_version": 2, "is_test": False}
     if mode == "full_trace":
         run.update(key="npm run build", description=INTENT)
@@ -806,7 +807,7 @@ def test_the_server_drops_a_description_outside_full_trace(
 
     assert response.status_code == 200
     secret = reporter_secret(db, "chatty-client")
-    hashed = f"pytest <args:{keyed_hash('pytest /Users/jdoe/x.py', secret)[:16]}>"
+    hashed = f"pytest <args:{keyed_hash('pytest /Users/<user>/x.py', secret)[:16]}>"  # scrubbed
     assert command_runs(db, task_id) == [
         {"key": hashed, "key_version": 1, "exit_code": 0, "is_test": True}
     ]
@@ -1068,11 +1069,9 @@ def test_a_suite_pass_fixes_the_single_test_that_failed(
 
     Outside full_trace the id is keyed with this install's secret (MIT-983).
     """
-    fixed = (
-        DIVIDES
-        if mode == "full_trace"
-        else "hmac:" + keyed_hash(DIVIDES, local_state.install_key())
-    )
+    secret = local_state.install_key()
+    assert secret is not None
+    fixed = DIVIDES if mode == "full_trace" else "hmac:" + keyed_hash(DIVIDES, secret)
     recorder, sent = recording(app, key_in_mode(db, f"ids-{mode}", mode))
     backend = RemoteBackend(recorder)
     session = str(uuid.uuid4())
@@ -1109,3 +1108,43 @@ def test_a_pass_that_names_no_ids_fixes_no_test(app: Starlette, db: psycopg.Conn
     assert result is not None
     assert result.fixed_test_ids == frozenset()
     assert result.fixed_failing_tests  # unchanged: the turn nudge and eval rely on it
+
+
+def test_the_server_scrubs_and_cuts_a_key_before_it_hashes_it(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    """MIT-983: the server bounds a command run's key itself, whatever the client cut."""
+    key = key_in_mode(db, "long-raw-client", "entry")
+    session = str(uuid.uuid4())
+    task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
+    long_key = "pytest " + "a" * 480 + " ghp_" + "t" * 36
+
+    response = post(
+        app, key, "tool-use", {"session_id": session, "command_run": {**RUN, "key": long_key}}
+    )
+
+    assert response.status_code == 200
+    secret = reporter_secret(db, "long-raw-client")
+    [stored] = command_runs(db, task_id)
+    assert stored["key"] == f"pytest <args:{keyed_hash('pytest ' + 'a' * 480, secret)[:16]}>"
+
+
+def test_a_short_install_key_leaves_the_hashed_fields_out(
+    app: Starlette, db: psycopg.Connection, state: Path
+) -> None:
+    """MIT-983: a hook that read a key still being written hashed under a short one."""
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "install-key").write_bytes(b"short")
+    recorder, sent = recording(app, key_in_mode(db, "short-key", "entry"))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    single = f"pytest {DIVIDES} -q"
+    hook_client.on_tool_use(backend, pytest_run(session, single, 1, "pytest_single_fail.txt"))
+
+    [body] = sent
+    assert body["test_run"]["exit_code"] == 1
+    assert "command_run" not in body
+    assert "test_results" not in body
+    assert local_state.install_key() is None  # never replaced: hashes made with it must match

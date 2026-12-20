@@ -21,8 +21,10 @@ _SUBCOMMANDS = frozenset(
     | {"cargo", "go", "docker", "podman", "kubectl", "helm", "gh", "terraform", "dotnet"}
     | {"bundle", "rails", "mix", "swift", "flutter", "dart", "brew", "conda", "vitest"}
 )
-_GATED = re.compile(r"(?:\S+ ){0,2}<args:[0-9a-f]{16}>")
-_SUBCOMMAND = re.compile(r"[a-z][a-z0-9-]*")
+_ARGS = re.compile(r"<args:[0-9a-f]{16}>")
+# Program-shaped: a short name (scrub's placeholders included); anything else leaves as a hash.
+_PROGRAM = re.compile(r"[\w.+<>-]{1,40}")
+_SUBCOMMAND = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _OLD_DIGEST = re.compile(r"<str:[0-9a-f]{8}>")  # key version 1: an unkeyed sha256 of the text
 _DESCRIPTION = ("description", "description_sha256")
 
@@ -46,9 +48,17 @@ def shared_command_run(
 
 
 def _gated(key: str, secret: bytes) -> str:
-    if key == UNPARSED or _GATED.fullmatch(key):
-        return key
-    words = key.split()
+    *head, last = key.split() or [""]
+    if key == UNPARSED or (_ARGS.fullmatch(last) and key == " ".join([*_kept(head), last])):
+        return key  # already gated: exactly what this function makes of its kept words
+    return " ".join([*_kept(key.split()), f"<args:{keyed_hash(key, secret)[:16]}>"])
+
+
+def _kept(words: list[str]) -> list[str]:
+    """Return the program, and its subcommand if it has them, scrubbed; none if not program-shaped.
+
+    The patterns bound their length, so the kept words need no cut.
+    """
     subcommand = len(words) > 1 and words[0] in _SUBCOMMANDS and _SUBCOMMAND.fullmatch(words[1])
-    kept = words[:2] if subcommand else words[:1]
-    return " ".join([*kept, f"<args:{keyed_hash(key, secret)[:16]}>"])
+    kept = scrub(" ".join(words[:2] if subcommand else words[:1])).split()
+    return kept if kept and _PROGRAM.fullmatch(kept[0]) else []

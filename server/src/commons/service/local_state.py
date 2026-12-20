@@ -48,26 +48,35 @@ def read_spool(session_id: str) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
-def install_key() -> bytes:
+INSTALL_KEY_BYTES = 32
+
+
+def install_key() -> bytes | None:
     """Return this install's secret for keyed hashes (MIT-983), made on first use.
 
-    It never leaves the machine, so a hash made with it can be matched only here.
+    It never leaves the machine, so a hash made with it can be matched only here. None when
+    the file holds anything but a whole key: callers then leave hashed fields out rather
+    than hash under a short key.
     """
     path = state_dir() / "install-key"
-    if path.exists():
-        return path.read_bytes()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    draft = path.with_name(f"install-key.{os.getpid()}")
-    descriptor = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as file:
-        file.write(secrets.token_bytes(32))
-    try:
-        os.link(draft, path)  # fails if another hook made the key first; theirs is kept
-    except FileExistsError:
-        pass
-    finally:
-        draft.unlink()
-    return path.read_bytes()
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        draft = path.with_name(f"install-key.{os.getpid()}")
+        descriptor = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(secrets.token_bytes(INSTALL_KEY_BYTES))
+        try:
+            os.link(draft, path)  # whole or absent; fails if another hook made it first
+        except FileExistsError:
+            pass
+        finally:
+            draft.unlink()
+    for attempt in range(5):  # a key written by an older client may still be landing
+        key = path.read_bytes()
+        if len(key) == INSTALL_KEY_BYTES:
+            return key
+        time.sleep(0.01 * (attempt + 1))
+    return None
 
 
 SPOOL_RETENTION_DAYS = 30

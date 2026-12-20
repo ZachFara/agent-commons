@@ -285,18 +285,20 @@ class RemoteBackend:
             )
         if test_run is not None and "tests_truncated" in test_run:
             # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
-            shared = shared_test_run(test_run, bound_privacy_mode(session_id), install_key())
             keys = (*TEST_ID_KEYS, "tests_truncated")
             body["test_run"] = {k: v for k, v in body["test_run"].items() if k not in keys}
-            body["test_results"] = {k: shared[k] for k in keys}
+            if (secret := install_key()) is not None:  # no whole key: the ids stay here
+                shared = shared_test_run(test_run, bound_privacy_mode(session_id), secret)
+                body["test_results"] = {k: shared[k] for k in keys}
         if doc_lookup is not None:  # servers from before MIT-622 never see the key
             if bound_privacy_mode(session_id) != "full_trace":  # the query stays here (0016)
                 doc_lookup = replace(doc_lookup, query=None)
             body["doc_lookup"] = asdict(doc_lookup)
-        if command_run is not None:  # servers from before MIT-942 never read the key
+        # Servers from before MIT-942 never read the key; with no whole install key, no run.
+        if command_run is not None and (secret := install_key()) is not None:
             # Outside full_trace the key goes as a keyed hash, the description not at all.
             mode = bound_privacy_mode(session_id)
-            body["command_run"] = shared_command_run(command_run, mode, install_key())
+            body["command_run"] = shared_command_run(command_run, mode, secret)
         if agent is not None:
             body["agent_id"] = agent
         self._post("tool-use", body)
@@ -499,7 +501,7 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     test_run, command_run = _runs(use) if use.command is not None else (None, None)
     file_change = _file_change(use)
     lookup = _scrubbed(use.doc_lookup)
-    if command_run is not None or file_change is not None or lookup is not None:
+    if any(part is not None for part in (test_run, command_run, file_change, lookup)):
         backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
 
 
@@ -516,8 +518,10 @@ def _file_change(use: ToolUse) -> dict[str, object] | None:
     return change
 
 
-def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
+def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     """Return a Bash call's test run (None unless tests ran with a known result) and command run.
+
+    The command run is None when this install has no whole key to hash its key with.
 
     A test command's exit code is the runner's, read past a masking pipe; any other's is the
     shell's. Both carry this machine's clock, the one `matched_at` uses.
@@ -542,7 +546,10 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
             test_run["failed_tests"] = tests.ids("failed", "error")
             test_run["passed_tests"] = tests.ids("passed")
             test_run["tests_truncated"] = tests.truncated
-    key = command_key(command, use.project_dir, runners, install_key())
+    secret = install_key()
+    if secret is None:
+        return test_run, None
+    key = command_key(command, use.project_dir, runners, secret)
     command_run: dict[str, object] = {
         "key": cut_words(scrub(key), MAX_KEY_LENGTH),  # scrubbed whole, so no secret is cut
         "key_version": KEY_VERSION,
@@ -552,7 +559,7 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     }
     if use.description:
         description = scrub(use.description)
-        command_run["description_sha256"] = keyed_hash(description, install_key())
+        command_run["description_sha256"] = keyed_hash(description, secret)
         command_run["description"] = cut_words(description, MAX_COMMAND_LENGTH)
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
