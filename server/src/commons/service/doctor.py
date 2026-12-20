@@ -138,6 +138,8 @@ def _hooks() -> Check:
     stale = []
     if "UserPromptSubmit" not in {event for event, _ in ours}:  # installed before MIT-953
         stale.append("no UserPromptSubmit hook")
+    if "PreToolUse" not in {event for event, _ in ours}:  # installed before MIT-952
+        stale.append("no PreToolUse hook")
     # Hooks installed before MIT-622 don't see Context7 lookups.
     if not any(event == "PostToolUse" and "query-docs" in m for event, m in ours):
         stale.append("PostToolUse doesn't match Context7's query-docs")

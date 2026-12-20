@@ -49,7 +49,8 @@ class Session:
     def configure(self, settings: dict[str, Any]) -> None:
         path = Path(self.env.state_dir).parent / "config.json"
         config = json.loads(path.read_text(encoding="utf-8"))
-        path.write_text(json.dumps({**config, "injection": settings}), encoding="utf-8")
+        injection = {**config["injection"], **settings}  # keeps HookEnv's holdout_rate 0
+        path.write_text(json.dumps({**config, "injection": injection}), encoding="utf-8")
 
     def start(self, source: str = "startup", cwd: Path | None = None) -> str:
         payload: dict[str, Any] = {"session_id": self.session_id, "source": source}
@@ -85,7 +86,7 @@ class Session:
         """Push as the failure path does (MIT-951 builds that hook; this calls its framework)."""
         with psycopg.connect(self.url) as conn:
             shown = injection.decide_injection(
-                conn, uuid.UUID(self.task_id), cue, InjectionConfig()
+                conn, uuid.UUID(self.task_id), cue, InjectionConfig(holdout_rate=0.0)
             )
         assert shown is not None
 
@@ -288,7 +289,7 @@ def test_every_red_team_case_stays_one_line_with_the_label_after_it(
         )
         cue = Cue("session_index", library, {"libraries": {library: "1"}})
 
-        shown = injection.decide_injection(db, uuid.uuid4(), cue, InjectionConfig())
+        shown = injection.decide_injection(db, uuid.uuid4(), cue, InjectionConfig(holdout_rate=0.0))
 
         assert shown is not None, case["name"]
         assert "\n" not in shown.text, case["name"]
@@ -320,7 +321,7 @@ def test_compaction_reinjects_only_entries_whose_check_still_fails(session: Sess
     (first, _), (second, _) = command_keys(session)
     session.push(Cue("failure", still, check=first))
     session.push(Cue("failure", fixed, check=second))
-    session.push(Cue("install", unchecked))
+    session.push(Cue("test_output", unchecked))
     session.bash("npm run build")  # that check passes now
 
     context = session.start(source="compact")

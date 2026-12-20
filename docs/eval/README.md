@@ -885,6 +885,52 @@ tests (pass) and reported on the entry (its first `report` was rejected for a wr
 value). Graded: searched, found, reported, tests pass; missed `used` (it found the fix before
 searching) and `task id` (hooks off). About 229k tokens in, 2k out. The full runs are next.
 
+## Condition: capture by fork (MIT-947)
+
+`run --capture` measures the capture fork (`service/capture.py`) beside the agent's own
+`propose`. After each session (and its second turn, in a multi-turn scenario) is graded, every
+recovery its hooks stored is forked as `commons capture run` would: the same capture prompt,
+recovery window, outcome and cost recording, through `capture.run`. Only the process differs:
+the copy is `claude --fork-session --resume <session> -p <capture prompt>` with the session's
+own isolated flags, and its settings add the fork's permissions (no edits, no commands). Its
+hooks see `COMMONS_FORK=1` and do nothing. The copy proposes under a task id of its own, so
+its proposals are graded apart from the agent's, against the same discoveries
+(`best_grade`, `cause_words`). The forks' events go to `<stem>.forks.jsonl` beside the
+transcript; ledger lines get `captures`: per fork, its status (captured, declined, failed),
+proposals, good proposals and cost (tokens, cache reads and creation, duration).
+
+A capture session counts one failure fixed by an edit as a recovery (`capture.min_failures`
+1 in its config, against 2 by default): current models fix the written scenarios at their
+first attempt, so with the default nothing would be forked. Four Sonnet and four Haiku
+sessions on the multi-attempt and docs scenarios (conditions `capture-smoke` to
+`capture-smoke3`, before this setting) stored no recovery for that reason.
+
+The comparison the ticket asks for, the fork against the shipped agent-driven `propose`
+(decision 0034's measurement rules, `baseline` unchanged), runs on the multi-turn set:
+
+```
+uv run python tools/agent_eval.py run --capture --runs 3 --condition capture \
+  --scenario multi-turn-rename-then-default --scenario multi-turn-retry-then-timezone
+```
+
+Per session, `proposals` and `good_proposals` are the agent's; `captures` are the forks'.
+
+**Smoke run (2026-12-20).** One session, `run --capture --scenario
+multi-turn-retry-then-timezone --runs 1 --condition capture-smoke4` (Sonnet). Reading the
+transcript: the agent fixed both tasks, searched, and proposed both discoveries (2 of 2 good).
+Its hooks stored one recovery, which was forked. The fork called `search` with the capture
+task id (no hit: the agent's own proposal was still pending), answered the checklist one line
+each (verified yes, external yes, non-obvious yes, new **no**: "I already proposed this exact
+fix earlier in the session ... A second proposal would be a duplicate") and ended with
+`CAPTURE: declined`, so the recovery was recorded `declined` with no entry. It made no edit
+and ran no command. Cost: 2 turns, 587 tokens out, 28,635 cache-read and 28,974
+cache-creation tokens in, 6.4 s. So about half its input came from cache; whether the first
+call missed the parent's cache, and why, is open (in a two-call Haiku check outside the eval,
+a fork with the same flags read the whole parent from cache, also with a SessionStart hook that
+prints nothing in the fork). Claude Code's `total_cost_usd` and `modelUsage` in a fork's result
+add up the parent's cost too, so only `usage` is recorded; this smoke line's `cost_usd` (0.21)
+was recorded before that fix and is the parent's plus the fork's. The full comparison is next.
+
 ## Drafted variants: config surprises with no error text (MIT-625, 2026-11-08)
 
 Drafts from the review of real sessions where the owner had to ask agents about the commons

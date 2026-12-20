@@ -17,9 +17,16 @@ Every Bash hook runs this, so it stays linear in the command's length.
 import hashlib
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from commons.domain.observations import command_tail, is_test_command
-from commons.domain.retries import PLUMBING, command_segments, past_launchers, program_name
+from commons.domain.observations import INSTALL, command_tail, is_test_command
+from commons.domain.retries import (
+    PLUMBING,
+    command_segments,
+    past_launchers,
+    program_name,
+    simple_commands,
+)
 
 KEY_VERSION = 1  # bump when a change here gives an old command a different key
 MAX_KEY_LENGTH = 500
@@ -102,3 +109,96 @@ def _relative(path: str, root: str | None) -> str:
     if root is None or not (path == root or path.startswith(root + "/")):
         return "<path>"
     return path[len(root) + 1 :] or "."
+
+
+# Builds and lockfile installs a known gotcha can be about (the design note's section 14).
+_BUILD = re.compile(
+    r"(?:(?:npm|pnpm|yarn|bun) (?:run )?build|cargo build|go build|uv sync|npm ci"
+    r"|docker (?:buildx )?build|(?:pnpm|yarn|bun|poetry|bundle) install|make)\b"
+)
+# shortcut: one set of options that take a value across package managers, plus the flags one
+# manager spells as a plain flag (`-E` is --save-exact in the JS managers, pnpm's `-w` is
+# --workspace-root and `-r` --recursive); add one when a cue misses.
+_VALUED = frozenset(
+    {"-w", "--workspace", "--prefix", "--registry", "--tag", "--filter", "-F", "--dir", "-C"}
+    | {"--cwd", "-r", "--requirement", "--requirements", "-c", "--constraint", "-e"}
+    | {"--editable", "-i", "--index", "--index-url", "--extra-index-url", "-t", "--target"}
+    | {"--python", "-p", "--group", "-G", "--optional", "--package", "--directory"}
+    | {"--project", "--features", "--version", "--git", "--path", "--source", "-E", "--extras"}
+)
+_FLAGS = {
+    "npm": frozenset({"-E"}),
+    "yarn": frozenset({"-E"}),
+    "bun": frozenset({"-E"}),
+    "pnpm": frozenset({"-E", "-w", "-r"}),
+}
+_PACKAGE_NAME = re.compile(r"@?[a-z0-9][\w.+-]*(?:/[\w.+-]+)*", re.IGNORECASE)
+# pip, uv and apt: `name[extras]==1.2`, `name>=1`, `pkg=1.2`.
+_REQUIREMENT = re.compile(r"(?P<name>[\w.+-]+)(?:\[[^\]]*\])?(?P<spec>(?:[=<>!~]=?=?\S*)?)")
+_NOT_A_PACKAGE = re.compile(r"^[./~<]|://|\.(?:txt|whl|zip|tar\.gz|tgz|toml|json)$")
+
+
+@dataclass(frozen=True)
+class PlannedInstall:
+    """An install or build a Bash command is about to run (MIT-952)."""
+
+    key: str  # its command key
+    packages: dict[str, str]  # the names it installs, each with its requested version or ""
+
+
+def planned_install(command: str, project_dir: str | None = None) -> PlannedInstall | None:
+    """Return the last install or build the command runs; None if it runs neither.
+
+    shortcut: a compound command is cued by its last install or build only; cue each one if
+    logs show `npm i a && npm i b` often.
+    """
+    root = project_dir.rstrip("/") if project_dir else None
+    for raw in reversed(simple_commands(command_tail(command))):
+        words = _normalized(list(past_launchers(raw)), root)
+        key = " ".join(words)[:MAX_KEY_LENGTH]
+        if not words or is_test_command(key):
+            continue
+        program = words[0]
+        rest = _past_options(words[1:], _VALUED - _FLAGS.get(program, frozenset()))
+        if program == "yarn" and rest[:1] == ["workspace"]:  # yarn workspace <name> add x
+            rest = rest[2:]
+        if install := INSTALL.match(" ".join([program, *rest])):
+            verb_words = len(install.group().split())
+            return PlannedInstall(key, _packages(rest[verb_words - 1 :], program))
+        if _BUILD.match(key):
+            return PlannedInstall(key, {})
+    return None
+
+
+def _past_options(words: list[str], valued: frozenset[str]) -> list[str]:
+    index = 0
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in valued else 1
+    return words[index:]
+
+
+def _packages(arguments: list[str], program: str) -> dict[str, str]:
+    """Return the packages among an install's arguments, past options and their values."""
+    valued = _VALUED - _FLAGS.get(program, frozenset())
+    packages: dict[str, str] = {}
+    skip = False
+    for word in arguments:
+        if skip or word.startswith("-"):
+            skip = not skip and word in valued
+            continue
+        if found := _package(word):
+            packages[found[0]] = found[1]
+    return packages
+
+
+def _package(word: str) -> tuple[str, str] | None:
+    """Return a package argument's name and requested version: `x@1.2`, `x==1.2`, `x`."""
+    if _NOT_A_PACKAGE.search(word):  # paths, URLs, files, the key's placeholders
+        return None
+    name, at, version = word[1:].partition("@")  # npm, cargo and go; `@scope/name` keeps its @
+    name = word[0] + name
+    if not at and (requirement := _REQUIREMENT.fullmatch(word)):
+        name, version = requirement["name"], re.sub(r"^={1,3}", "", requirement["spec"])
+    if not _PACKAGE_NAME.fullmatch(name):
+        return None
+    return name.lower(), version

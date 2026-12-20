@@ -10,6 +10,7 @@ from uuid import UUID
 
 from commons.domain.errors import NotPermittedError
 from commons.domain.event_rule import judge
+from commons.domain.holdout import holdout_check
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
@@ -28,6 +29,7 @@ from commons.store.models import model_id
 from commons.store.outcomes import (
     locked_outcome,
     save_event_rule,
+    save_holdout_check,
     save_outcome,
     save_survival,
     set_cost,
@@ -205,7 +207,9 @@ def finish_turn(
 ) -> StopResult | None:
     """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
 
-    Also each retrieval's event-rule verdict (model A, MIT-959).
+    Held-out pushes are judged exactly like shown ones, and every push the holdout drew for
+    also gets its holdout check (MIT-958). Only shown entries are asked about. Also each shown
+    retrieval's event-rule verdict (model A, MIT-959).
     """
     turn = seen or TurnSeen()
     with conn.transaction():
@@ -219,8 +223,14 @@ def finish_turn(
         for item in retrieved:
             observed = used.get(item.retrieval_id, UseObservation(None))
             _record_observation(conn, item, runs, observed, paired=turn.paired)
-            if (spent := turn.cost.get(item.retrieval_id)) is not None:
+            spent = turn.cost.get(item.retrieval_id)
+            if spent is not None:
                 set_cost(conn, item.retrieval_id, spent)
+            if item.holdout_rate is not None:
+                tokens = None if spent is None else spent.tokens_in + spent.tokens_out
+                check = holdout_check(runs, item.retrieved_at, tokens)
+                save_holdout_check(conn, item.retrieval_id, check)
+        shown = [item for item in retrieved if item.injected]
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
         history = task_history(conn, task_id)
         _record_event_rule(conn, history, retrieved, used)
@@ -230,10 +240,10 @@ def finish_turn(
     return StopResult(
         task_id,
         # an entry only pointed at was never seen, so there is nothing to report on it
-        [item.entry_id for item in retrieved if not item.reported and not item.pointer_only],
+        [item.entry_id for item in shown if not item.reported and not item.pointer_only],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
-        searched=bool(retrieved),
+        searched=bool(shown),
         nudge=nudge,
     )
 
@@ -251,7 +261,8 @@ def _record_event_rule(
     now = datetime.now(UTC)
     for item in retrieved:
         seen = used.get(item.retrieval_id)
-        if seen is None or not seen.anchors_checked or item.shown_at is None:
+        # a held-out row is the counterfactual arm: only the shown retrieval is credited
+        if not item.injected or seen is None or not seen.anchors_checked or item.shown_at is None:
             continue
         verdict = judge(history, item.shown_at, seen.anchors_at, now, anchored=bool(item.anchors))
         save_event_rule(conn, item.retrieval_id, verdict)
