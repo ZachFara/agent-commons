@@ -35,6 +35,7 @@ from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
 from commons.domain.usage import UseObservation
 from commons.privacy.redaction import scrub
+from commons.privacy.test_ids import TEST_ID_KEYS
 from commons.service import agent_text, contributors, events, hooks, imports
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
@@ -47,6 +48,9 @@ Body = dict[str, Any]
 Handler = Callable[[Connection, Body], Body]
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
+MAX_TEST_IDS = 1000
+MAX_TEST_ID_LENGTH = 1000
 _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
@@ -202,19 +206,51 @@ def _tool_use(conn: Connection, body: Body) -> Body:
     hooks.record_tool_use(
         conn,
         _session_id(body),
-        _test_run(body.get("test_run"), body.get("test_run_at")),
+        _test_run(body.get("test_run"), body.get("test_run_at"), body.get("test_results")),
         _file_change(body.get("file_change")),
         _doc_lookup(body.get("doc_lookup")),
     )
     return {}
 
 
-def _test_run(value: object, at: object) -> dict[str, object] | None:
-    """Return the run to store, with the client's time of it when sent (absent before MIT-680)."""
+def _test_run(value: object, at: object, tests: object) -> dict[str, object] | None:
+    """Return the run to store, with the client's time of it and its test ids when sent.
+
+    Hooks from before MIT-680 send no time, and those from before MIT-944 no test ids.
+    """
     run = _run_shape(value)
-    if run is None or at is None:
-        return run
-    return {**run, "at": _aware_time(at, "test_run_at").isoformat()}
+    if run is None:
+        return None
+    if at is not None:
+        run["at"] = _aware_time(at, "test_run_at").isoformat()
+    if tests is not None:
+        run.update(_test_results(tests))
+    return run
+
+
+def _test_results(value: object) -> dict[str, object]:
+    """Check a run's test ids: two short lists of strings and whether the output was cut."""
+    if not (
+        isinstance(value, dict)
+        and set(value) == {*TEST_ID_KEYS, "tests_truncated"}
+        and isinstance(value["tests_truncated"], bool)
+        and all(_is_test_ids(value[key]) for key in TEST_ID_KEYS)
+    ):
+        msg = (
+            "test_results must be {failed_tests: [str], passed_tests: [str], "
+            f"tests_truncated: bool}}, at most {MAX_TEST_IDS} ids of at most "
+            f"{MAX_TEST_ID_LENGTH} characters each."
+        )
+        raise InvalidInputError(msg)
+    return dict(value)
+
+
+def _is_test_ids(ids: object) -> bool:
+    return (
+        isinstance(ids, list)
+        and len(ids) <= MAX_TEST_IDS
+        and all(isinstance(t, str) and 0 < len(t) <= MAX_TEST_ID_LENGTH for t in ids)
+    )
 
 
 def _aware_time(value: object, name: str) -> datetime:
@@ -394,6 +430,7 @@ def _stop(conn: Connection, body: Body) -> Body:
         "task_id": str(result.task_id),
         "unreported": [str(e) for e in result.unreported],
         "fixed_failing_tests": result.fixed_failing_tests,
+        "fixed_test_ids": sorted(result.fixed_test_ids),
         "searched": result.searched,
         "nudge": result.nudge,
     }

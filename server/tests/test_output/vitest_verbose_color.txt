@@ -1,0 +1,36 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/home/dev/shop[39m
+
+ [32m✓[39m src/price.vi.test.js[2m > [22mformats price[32m 1[2mms[22m[39m
+ [32m✓[39m src/cart.vi.test.js[2m > [22mcart[2m > [22madds an item[32m 1[2mms[22m[39m
+ [31m×[39m src/cart.vi.test.js[2m > [22mcart[2m > [22mapplies discount[32m 4[2mms[22m[39m
+[31m   → expected 40 to be 50 // Object.is equality[39m
+ [2m[90m↓[39m[22m src/cart.vi.test.js[2m > [22mcart[2m > [22mships abroad
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m src/cart.vi.test.js[2m > [22mcart[2m > [22mapplies discount
+[31m[1mAssertionError[22m: expected 40 to be 50 // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 50[39m
+[31m+ 40[39m
+
+[36m [2m❯[22m src/cart.vi.test.js:[2m4:47[22m[39m
+    [90m  2|[39m [34mdescribe[39m([32m"cart"[39m[33m,[39m () [33m=>[39m {
+    [90m  3|[39m   [34mtest[39m([32m"adds an item"[39m[33m,[39m () [33m=>[39m { [34mexpect[39m([34m1[39m [33m+[39m [34m1[39m)[33m.[39m[34mtoBe[39m([34m2[39m)[33m;[39m })[33m;[39m
+    [90m  4|[39m   [34mtest[39m([32m"applies discount"[39m[33m,[39m () [33m=>[39m { [34mexpect[39m([34m40[39m)[33m.[39m[34mtoBe[39m([34m50[39m)[33m;[39m })[33m;[39m
+    [90m   |[39m                                               [31m^[39m
+    [90m  5|[39m   test[33m.[39m[34mskip[39m([32m"ships abroad"[39m[33m,[39m () [33m=>[39m {})[33m;[39m
+    [90m  6|[39m })[33m;[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m1 passed[39m[22m[90m (2)[39m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m2 passed[39m[22m[2m | [22m[33m1 skipped[39m[90m (4)[39m
+[2m   Start at [22m 23:34:36
+[2m   Duration [22m 220ms[2m (import 38%, transform 27%, worker 19%, tests 15%, environment 1%)[22m
+

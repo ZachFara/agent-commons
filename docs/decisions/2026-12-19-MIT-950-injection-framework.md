@@ -24,7 +24,11 @@ Decision:
 3. Logging (migration 0030): `retrievals` gains `path` (checked against `search`, the eight
    push paths, `mcp_get` and `subagent`; existing rows are `search`), `injected` (default
    true), `template_version_id` and `tokens_injected`, plus `search_id` for rows `search`
-   writes. Every chosen entry writes a row, including held-out ones. Pushes write no
+   writes. Every chosen entry writes a row, including held-out ones. A push's cue is local
+   session text (a failed command's output, a package name, a prompt), so its row keeps the
+   redacted cue as `query` only when the task is full_trace, like a doc lookup's query
+   (DESIGN.md §6, decision 0016); otherwise `query` is NULL, which only push rows may be.
+   Pushes write no
    `searches` row, since a search is something the agent did, so the store's per-turn nudge
    (which reads `searches`) still fires after a turn with only pushes. `counted_retrievals`
    is recreated.

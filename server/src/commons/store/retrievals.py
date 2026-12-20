@@ -16,14 +16,14 @@ _INSERT = (
 
 
 def _row(
-    hit: SearchHit, rank: int, request: SearchRequest, searcher: Searcher
+    hit: SearchHit, rank: int, task_id: UUID, query: str | None, searcher: Searcher
 ) -> tuple[object, ...]:
     return (
         hit.entry_id,
         searcher.reporter_id,
         searcher.model_id,
-        request.task_id,
-        request.query,
+        task_id,
+        query,
         rank,
         hit.score,
         hit.relevance,
@@ -47,7 +47,14 @@ def record_retrievals(
         cursor.executemany(
             _INSERT,
             [
-                (*_row(hit, rank, request, searcher), search_id, "search", True, None, None)
+                (
+                    *_row(hit, rank, request.task_id, request.query, searcher),
+                    search_id,
+                    "search",
+                    True,
+                    None,
+                    None,
+                )
                 for rank, hit in enumerate(hits, start=1)
             ],
         )
@@ -70,25 +77,30 @@ class Pushed:
     tokens: int  # tokens actually injected
 
 
-def record_pushes(
-    conn: Connection,
-    request: SearchRequest,
-    path: PushPath,
-    pushes: list[Push],
-    searcher: Searcher,
-    template_version_id: UUID,
-) -> None:
+@dataclass(frozen=True)
+class PushLog:
+    """Where a push path's retrievals rows go and what they share."""
+
+    task_id: UUID
+    path: PushPath
+    # the redacted cue in full_trace, else None: a push's cue is local session text (a
+    # command's output, a prompt), kept only where traces are shared (DESIGN.md §6)
+    query: str | None
+    template_version_id: UUID
+
+
+def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: Searcher) -> None:
     """Log one retrievals row per entry a push path chose, held out or not (MIT-950)."""
     with conn.cursor() as cursor:
         cursor.executemany(
             _INSERT,
             [
                 (
-                    *_row(push.hit, rank, request, searcher),
+                    *_row(push.hit, rank, log.task_id, log.query, searcher),
                     None,
-                    path,
+                    log.path,
                     push.injected,
-                    template_version_id,
+                    log.template_version_id,
                     push.tokens,
                 )
                 for rank, push in enumerate(pushes, start=1)

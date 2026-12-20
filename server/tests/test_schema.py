@@ -23,6 +23,17 @@ ENUMS = {
     "review_decision": ["approve", "reject", "retire", "restore", "reopen"],
     "review_source": ["agent", "human", "auto"],
     "reporter_role": ["contributor", "reviewer", "admin"],
+    "attribution_model": [
+        "event_rule",
+        "diff_check",
+        "holdout",
+        "replay",
+        "verifiable_self_report",
+        "self_report",
+        "llm_judge",
+        "survival",
+    ],
+    "verdict_result": ["helpful", "harmful", "ignored", "unknown"],
 }
 
 COMMON = {"id", "created_at", "updated_at"}
@@ -152,6 +163,21 @@ TABLES = {
         "tokens_out",
         "wall_clock_seconds",
         "excluded",
+    },
+    "attribution_verdicts": {
+        "retrieval_id",
+        "attribution_model",
+        "model_version",
+        "result",
+        "confidence",
+        "anchors_touched",
+        "diff_match",
+        "check_passed",
+        "attempts_after",
+        "tokens_after",
+        "survived_days",
+        "used_for_credit",
+        "evidence",
     },
     "reporters": {
         "pseudonym",

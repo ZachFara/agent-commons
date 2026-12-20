@@ -16,9 +16,9 @@ from commons.service import agent_text
 from commons.service.identity import current_model, current_reporter, test_traffic
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.retrievals import Push, pushed_in_task, record_pushes
+from commons.store.retrievals import Push, PushLog, pushed_in_task, record_pushes
 from commons.store.search import find_entries
-from commons.store.searches import Searcher
+from commons.store.searches import Searcher, privacy_mode
 from commons.store.task_events import task_for_session
 
 CANDIDATES = 10  # hits considered per cue, before the path's threshold and the limits
@@ -112,8 +112,9 @@ def _choose(
 
 
 def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push]) -> None:
+    reporter_id = current_reporter(conn)
     searcher = Searcher(
-        reporter_id=current_reporter(conn),
+        reporter_id=reporter_id,
         model_id=current_model(conn, None),  # Stop sets the task's observed model on its rows
         prompt_version_id=None,
         excluded=test_traffic(),  # a test key's retrievals never count (decision 0030)
@@ -122,8 +123,10 @@ def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push])
     if version_id is None:
         msg = "the injection templates have no version"
         raise RuntimeError(msg)
-    logged = SearchRequest(scrub(request.query), request.task_id, None, request.limit)
-    record_pushes(conn, logged, cue.path, pushes, searcher, version_id)
+    # The cue is local session text, so like a doc lookup's query it is kept only in full_trace.
+    full = privacy_mode(conn, reporter_id, request.task_id) == "full_trace"
+    query = scrub(request.query) if full else None
+    record_pushes(conn, PushLog(request.task_id, cue.path, query, version_id), pushes, searcher)
 
 
 def render(hit: SearchHit) -> str:

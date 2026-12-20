@@ -22,3 +22,9 @@ ALTER TYPE prompt_kind ADD VALUE IF NOT EXISTS 'injection';
 
 -- counted_retrievals is SELECT *, whose columns froze when 0010 created it.
 CREATE OR REPLACE VIEW counted_retrievals AS SELECT * FROM retrievals WHERE NOT excluded;
+
+-- A push's cue is local session text (a command's output, a prompt): its rows keep the
+-- redacted query only in full_trace (DESIGN.md §6), so only searches must have one.
+ALTER TABLE retrievals
+    ALTER COLUMN query DROP NOT NULL,
+    ADD CONSTRAINT retrievals_search_query CHECK (path <> 'search' OR query IS NOT NULL);

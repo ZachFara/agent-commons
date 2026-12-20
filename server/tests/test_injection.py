@@ -175,6 +175,27 @@ def test_an_injection_logs_one_retrieval_per_entry(
     assert tokens == round(len(shown.text) / 4)
 
 
+@pytest.mark.parametrize(("mode", "kept"), [("entry", False), ("full_trace", True)])
+def test_a_push_keeps_its_cue_text_only_in_full_trace(
+    db: psycopg.Connection, reporter: uuid.UUID, mode: str, *, kept: bool
+) -> None:
+    query = word()
+    factories.entry(db, reporter, symptom=f"{query} broke the build")
+    db.execute("UPDATE reporters SET privacy_default = %s WHERE id = %s", (mode, reporter))
+    task_id = uuid.uuid4()
+    cue = f"{query} failed, mail ops@example.com"
+
+    assert decide(db, task_id, cue) is not None
+
+    logged = db.execute("SELECT query FROM retrievals WHERE task_id = %s", (task_id,)).fetchone()
+    assert logged is not None
+    if kept:
+        assert query in logged[0]
+        assert "ops@example.com" not in logged[0]  # redacted
+    else:
+        assert logged[0] is None
+
+
 def test_nothing_is_injected_below_the_threshold_or_on_a_disabled_path(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
