@@ -364,3 +364,31 @@ def test_a_repo_owned_by_someone_else_is_skipped(
     assert session.check(datetime.now(UTC) + LATER) == []
     assert records(state) == []
     assert session.verdict() is None
+
+
+@pytest.mark.parametrize("config_check", [True, False])
+def test_a_promisor_remote_is_never_fetched_from(
+    session: Session,
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    config_check: bool,
+) -> None:
+    """A partial clone's missing blob never makes git run its remote's transport (MIT-997)."""
+    session.fix(repo)
+    git(repo, "switch", "--quiet", "main")
+    git(repo, "merge", "--quiet", "--ff-only", "fix")
+    marker = tmp_path / "marker"
+    git(repo, "config", "extensions.partialClone", "origin")
+    git(repo, "config", "remote.origin.url", str(repo))
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack")
+    blob = git(repo, "rev-parse", "main:requirements.txt").strip()
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    if not config_check:  # the environment alone must also stop the fetch
+        monkeypatch.setattr(survival, "_partial_clone", lambda _repo, _env: False)
+
+    assert session.check(datetime.now(UTC) + LATER) == []
+    assert not marker.exists()
+    assert session.verdict() is None
