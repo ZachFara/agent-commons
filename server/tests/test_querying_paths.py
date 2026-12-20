@@ -156,7 +156,11 @@ def only_this_tests_rows(db: psycopg.Connection) -> None:
 def pushed(
     db: psycopg.Connection, reporter: uuid.UUID, path: str, *, injected: bool, tokens: int
 ) -> uuid.UUID:
-    """A push of a fresh entry with a used outcome costing `tokens`; return the retrieval id."""
+    """A push of a fresh entry costing `tokens` after it; return the retrieval id.
+
+    A shown push's cost is its outcome's; a held-out push's outcome never counts (MIT-991), so
+    its cost is its holdout check's.
+    """
     entry_id = factories.entry(db, reporter)
     outcome_id = factories.outcome(db, entry_id, reporter, tokens=(tokens, 0))
     row = db.execute(
@@ -166,6 +170,12 @@ def pushed(
     ).fetchone()
     assert row is not None
     retrieval_id: uuid.UUID = row[0]
+    if not injected:
+        db.execute(
+            "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
+            "tokens_after, used_for_credit) VALUES (%s, 'holdout', 'test', %s, false)",
+            (retrieval_id, tokens),
+        )
     return retrieval_id
 
 

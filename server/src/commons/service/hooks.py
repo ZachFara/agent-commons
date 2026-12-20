@@ -216,9 +216,9 @@ def finish_turn(
 ) -> StopResult | None:
     """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
 
-    Held-out pushes are judged exactly like shown ones, and every push the holdout drew for
-    also gets its holdout check (MIT-958). Only shown entries are asked about. Also each shown
-    retrieval's event-rule verdict (model A, MIT-959).
+    Every push the holdout drew for gets its holdout check (MIT-958); a held-out push gets
+    only that, no outcome, `used` or cost (MIT-991). Only shown entries are asked about. Also
+    each shown retrieval's event-rule verdict (model A, MIT-959).
     """
     turn = seen or TurnSeen()
     with conn.transaction():
@@ -230,11 +230,13 @@ def finish_turn(
         runs = test_runs(conn, task_id)
         retrieved = task_retrievals(conn, task_id)
         for item in retrieved:
-            observed = used.get(item.retrieval_id, UseObservation(None))
-            _record_observation(conn, item, runs, observed, paired=turn.paired)
             spent = turn.cost.get(item.retrieval_id)
-            if spent is not None:
-                set_cost(conn, item.retrieval_id, spent)
+            # a held-out entry was never shown, so it gets no outcome to rank it by (MIT-991)
+            if item.injected:
+                observed = used.get(item.retrieval_id, UseObservation(None))
+                _record_observation(conn, item, runs, observed, paired=turn.paired)
+                if spent is not None:
+                    set_cost(conn, item.retrieval_id, spent)
             if item.holdout_rate is not None:
                 tokens = None if spent is None else spent.tokens_in + spent.tokens_out
                 check = holdout_check(runs, item.retrieved_at, tokens)
