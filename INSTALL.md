@@ -91,6 +91,14 @@ an entry the risk scanner flagged) or `warn` (push it only as a warning). A miss
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
 logging anything.
 
+The `failure` and `test_output` paths fire when a Bash command fails, or when its tests fail
+behind a pipe, and push the fixes for that error once per session. They read the repo's
+lockfiles (`uv.lock`, `poetry.lock`, `requirements*.txt`, `package-lock.json`,
+`pnpm-lock.yaml`, `Cargo.lock`, `go.sum`) for installed versions; only the libraries the error
+names are sent. Against a hosted server a push that takes over 1.5 seconds is skipped, so the
+agent never waits on it; `~/.local/state/agent-commons/injection-timeouts.json` counts the
+skips per path.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

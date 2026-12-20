@@ -12,12 +12,13 @@ from typing import Any, Literal, TextIO
 from uuid import UUID
 
 from commons.domain.errors import NotInitializedError
+from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
 from commons.domain.survival import SurvivalVerdict
 from commons.service import agent_text, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
-from commons.service.identity import hosted_server, store_label
+from commons.service.identity import configured_injection, hosted_server, store_label
 from commons.service.local_state import bind_store, bound_store, state_dir
 from commons.store.connection import connect
 
@@ -78,17 +79,34 @@ def context_output(event: ContextEvent, text: str | None) -> HookOutput:
 
 
 def _post_tool_use(payload: Payload) -> HookOutput:
-    _observe(_tool_use(payload, failed=False))
-    return None
+    return _observe(_tool_use(payload, failed=False), "PostToolUse")
 
 
 def _post_tool_use_failure(payload: Payload) -> HookOutput:
-    _observe(_tool_use(payload, failed=True))
-    return None
+    return _observe(_tool_use(payload, failed=True), "PostToolUseFailure")
 
 
-def _observe(use: ToolUse) -> None:
-    hook_client.on_tool_use(backend_for(use.session_id), use)
+def _observe(use: ToolUse, event: Literal["PostToolUse", "PostToolUseFailure"]) -> HookOutput:
+    """Record the call; if a command or its tests failed, push fixes for the error (MIT-951)."""
+    backend = backend_for(use.session_id)
+    hook_client.on_tool_use(backend, use)
+    cue = hook_client.failure_cue(use, failed=event == "PostToolUseFailure")
+    return None if cue is None else context_output(event, _inject(backend, use.session_id, cue))
+
+
+def _inject(backend: HookBackend, session_id: str, cue: Cue) -> str | None:
+    """Return what the push path shows for the cue; None if it is off, finds nothing or fails.
+
+    A path that is off sends nothing anywhere. A failure is logged and never costs the hook
+    the rest of its output.
+    """
+    try:
+        if not configured_injection().paths[cue.path].enabled:
+            return None
+        return backend.inject(session_id, cue)
+    except Exception:
+        logger.exception("%s injection failed", cue.path)
+        return None
 
 
 def _session_store(session_id: str) -> str:

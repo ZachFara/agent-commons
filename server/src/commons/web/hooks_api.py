@@ -443,7 +443,11 @@ def _inject(conn: Connection, body: Body) -> Body:
     if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
         msg = "query must be a string and environment an object."
         raise InvalidInputError(msg)
-    cue = Cue(push_path(body["path"]), query, environment)
+    hashed = body.get("signature")  # the failure paths' error signature hash (MIT-951)
+    if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
+        msg = "signature must be an error signature hash, 16 hex digits."
+        raise InvalidInputError(msg)
+    cue = Cue(push_path(body["path"]), query, environment, hashed)
     config = injection_config(body.get("injection"))
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:

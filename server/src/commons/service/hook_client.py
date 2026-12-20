@@ -6,6 +6,7 @@ sends only derived data to a backend: the local database, or a hosted server.
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
@@ -23,6 +24,8 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
+from commons.domain.injection import Cue
+from commons.domain.lockfiles import is_lockfile, parse_lockfile
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -50,15 +53,19 @@ from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks, survival
 from commons.service.hooks import StopResult
-from commons.service.identity import configured_test_runners
+from commons.service.identity import configured_injection, configured_test_runners, read_config
+from commons.service.injection import inject_for_session
 from commons.service.local_state import (
     append_spool,
     bind_privacy_mode,
     bound_privacy_mode,
     cached_frequencies,
+    cached_libraries,
+    count_skipped_injection,
     prune_spools,
     read_spool,
     save_frequencies,
+    save_libraries,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -110,6 +117,10 @@ class HookBackend(Protocol):
 
     def feedback(self) -> str | None:
         """Return a "since your last session" line, when the store turned that on (0035)."""
+        ...
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Return what a push path shows for the cue, rendered by the store, or None."""
         ...
 
 
@@ -171,6 +182,12 @@ class LocalBackend:
         with self._connection() as conn:
             return contributors.session_feedback(conn)
 
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Decide and log the injection on the local store, with this machine's config."""
+        with self._connection() as conn:
+            shown = inject_for_session(conn, session_id, cue, configured_injection())
+        return None if shown is None else shown.text
+
 
 # Test-run fields sent beside `test_run`, under these body keys.
 _BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
@@ -183,8 +200,13 @@ class RemoteBackend:
         """Use `client`, already pointed at the server with the API key."""
         self._client = client
 
-    def _post(self, step: str, body: dict[str, Any]) -> dict[str, Any]:
-        response = self._client.post(f"/api/hooks/{step}", json=body)
+    def _post(
+        self, step: str, body: dict[str, Any], timeout: float | None = None
+    ) -> dict[str, Any]:
+        wait = httpx2.USE_CLIENT_DEFAULT if timeout is None else timeout
+        # build_request, not post(timeout=...): Starlette's TestClient refuses a timeout there.
+        request = self._client.build_request("POST", f"/api/hooks/{step}", json=body, timeout=wait)
+        response = self._client.send(request)
         if response.status_code == httpx2.codes.UNAUTHORIZED:
             reason = _error_message(response) or "unknown API key"
             msg = f"The hosted server rejected the API key ({reason}). Run `commons join` again."
@@ -337,6 +359,26 @@ class RemoteBackend:
             return None
         return line if isinstance(line, str) else None
 
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Have the server decide and render the injection, under this machine's config.
+
+        A push must never hold the agent up: past INJECT_TIMEOUT it is skipped and counted.
+        """
+        body = {
+            "session_id": session_id,
+            "path": cue.path,
+            "query": cue.query,
+            "environment": cue.environment,
+            "signature": cue.signature,
+            "injection": read_config().get("injection"),
+        }
+        try:
+            context = self._post("inject", body, INJECT_TIMEOUT).get("context")
+        except httpx2.TimeoutException:
+            count_skipped_injection(cue.path)
+            return None
+        return context if isinstance(context, str) else None
+
     def mine(self) -> list[dict[str, Any]]:
         """Return the key holder's entries, from the server (`commons mine`)."""
         entries: list[dict[str, Any]] = self._post("mine", {})["entries"]
@@ -384,6 +426,7 @@ def remote_client(url: str, key: str) -> httpx2.Client:
 
 
 REMOTE_TIMEOUT = 10.0
+INJECT_TIMEOUT = 1.5  # seconds; a push arrives while the agent waits on its tool call
 
 
 def on_session_start(
@@ -465,6 +508,69 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
         command_run["description_sha256"] = _sha256(use.description)
         command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
     return test_run, command_run
+
+
+def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
+    """Return the push cue for a failed Bash call, or a test run that failed behind exit 0.
+
+    The cue is the output's error signature: its hash, its type, template and library as the
+    text to match, and the locked versions of the libraries the output names. None when the
+    call was interrupted, nothing failed, or the output shows no error.
+    """
+    command, output = use.command, use.output or ""
+    if command is None or (failed and use.exit_code is None):
+        return None
+    if not failed:
+        runners = configured_test_runners()
+        if not is_test_command(command, runners) or not observed_exit_code(
+            command, use.exit_code, output, runners
+        ):
+            return None
+    found = error_signature(output)
+    if found is None:
+        return None
+    template = _PLACEHOLDER.sub(" ", found.message_template)
+    query = " ".join(part for part in (found.error_type, template, found.library) if part)
+    named = _named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
+    return Cue(
+        "failure" if failed else "test_output",
+        query,
+        {"libraries": named} if named else None,
+        signature=found.hash,
+    )
+
+
+_PLACEHOLDER = re.compile(r"<\w+>")  # what message_template put in place of literal values
+
+
+def _locked_libraries(session_id: str, project_dir: str | None) -> dict[str, str]:
+    """Return the repo's locked versions, read on the session's first failure and kept."""
+    if (cached := cached_libraries(session_id)) is not None:
+        return cached
+    locked: dict[str, str] = {}
+    root = Path(project_dir) if project_dir else None
+    for path in sorted(root.iterdir()) if root is not None and root.is_dir() else []:
+        if not is_lockfile(path.name) or not path.is_file():
+            continue
+        try:
+            locked.update(parse_lockfile(path.name, path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # a malformed lockfile gives no versions, never a failed hook
+    save_libraries(session_id, locked)
+    return locked
+
+
+def _named_libraries(locked: dict[str, str], output: str) -> dict[str, str]:
+    """Return the locked libraries the output names; only these leave the machine."""
+    text = output.lower()
+    return {
+        name: version
+        for name, version in locked.items()
+        if any(
+            re.search(rf"(?<![\w.@-]){re.escape(spelling)}(?![\w-])", text)
+            for spelling in {name, name.replace("-", "_")}
+        )
+    }
 
 
 def _command_record(use: ToolUse) -> dict[str, object]:

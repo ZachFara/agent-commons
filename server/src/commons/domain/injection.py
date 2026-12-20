@@ -118,11 +118,14 @@ class Cue:
     """What a push path saw that might call for an entry: its text and the environment.
 
     `query` is matched the way `search` matches (error text, a package name, a prompt).
+    `signature` is a failure's error signature hash: entries with that signature go first,
+    and a session is pushed entries for it once, however often it fails (MIT-951).
     """
 
     path: PushPath
     query: str
     environment: dict[str, object] | None = None
+    signature: str | None = None
 
 
 def push_path(value: object) -> PushPath:

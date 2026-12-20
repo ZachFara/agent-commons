@@ -6,11 +6,12 @@ left, and logs a retrieval for each entry it chose, including ones the holdout w
 """
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 from commons.domain.injection import Cue, InjectionConfig, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
+from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
 from commons.service.environments import shared_hits
@@ -68,6 +69,9 @@ def decide_injection(
     with conn.transaction():
         pushed = pushed_in_task(conn, task_id)
         hits = shared_hits(conn, find_entries(conn, request))  # MIT-970 k rule, as in search
+        if cue.signature in pushed.signatures:
+            hits = []  # the agent was already shown what this failure matches
+        hits = _signature_first(hits, cue.signature)
         chosen = _choose(hits, setting.min_score, pushed.entries, config)
         pushes = _fit(chosen, pushed.tokens, task_id, config)
         if not pushes:
@@ -100,6 +104,25 @@ def _fit(
     return fitted
 
 
+def _signature_first(hits: list[SearchHit], signature: str | None) -> list[SearchHit]:
+    """Put hits whose symptom has the failure's error signature first, as full matches.
+
+    shortcut: the signature is computed from each text candidate's symptom, so an entry the
+    text match misses is missed; look it up by an indexed entry column once entries keep one.
+    """
+    if signature is None:
+        return hits
+    exact = [
+        replace(hit, relevance=1.0)
+        for hit in hits
+        if (found := error_signature(hit.symptom)) is not None and found.hash == signature
+    ]
+    ids = {hit.entry_id for hit in exact}
+    return sorted(exact, key=lambda hit: hit.score, reverse=True) + [
+        hit for hit in hits if hit.entry_id not in ids
+    ]
+
+
 def _choose(
     hits: list[SearchHit], min_score: float, seen: frozenset[UUID], config: InjectionConfig
 ) -> list[SearchHit]:
@@ -107,11 +130,14 @@ def _choose(
 
     Search also returns retired entries to callers below their fix version (decision 0026);
     a push injects only approved entries, so those are left to `search` (MIT-941 push §3).
+    Search only demotes an entry for another major version of a library the caller has
+    (`version_factor`); a push skips it (MIT-951).
     """
     return [
         hit
         for hit in hits
         if hit.fixed_in is None
+        and hit.version_factor >= 1.0
         and hit.score >= min_score
         and not (config.once_per_entry_per_session and hit.entry_id in seen)
         and not (hit.risks and config.risky == "skip")
@@ -133,7 +159,8 @@ def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push])
     # The cue is local session text, so like a doc lookup's query it is kept only in full_trace.
     full = privacy_mode(conn, reporter_id, request.task_id) == "full_trace"
     query = scrub(request.query) if full else None
-    record_pushes(conn, PushLog(request.task_id, cue.path, query, version_id), pushes, searcher)
+    log = PushLog(request.task_id, cue.path, query, version_id, cue.signature)
+    record_pushes(conn, log, pushes, searcher)
 
 
 def render(hit: SearchHit) -> str:
