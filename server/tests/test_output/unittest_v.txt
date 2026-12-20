@@ -1,0 +1,25 @@
+test_area (test_shapes.ShapeTest.test_area) ... ok
+test_crash (test_shapes.ShapeTest.test_crash) ... ERROR
+test_perimeter (test_shapes.ShapeTest.test_perimeter) ... FAIL
+test_volume (test_shapes.ShapeTest.test_volume) ... skipped 'later'
+
+======================================================================
+ERROR: test_crash (test_shapes.ShapeTest.test_crash)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/dev/shop/test_shapes.py", line 11, in test_crash
+    raise ValueError("bad shape")
+ValueError: bad shape
+
+======================================================================
+FAIL: test_perimeter (test_shapes.ShapeTest.test_perimeter)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/dev/shop/test_shapes.py", line 8, in test_perimeter
+    self.assertEqual(2 + 3, 6)
+AssertionError: 5 != 6
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+FAILED (failures=1, errors=1, skipped=1)

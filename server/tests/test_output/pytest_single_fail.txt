@@ -1,0 +1,12 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________________________________ test_divides _________________________________
+
+    def test_divides():
+>       assert 1 / 2 == 1
+E       assert (1 / 2) == 1
+
+tests/test_calc.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_calc.py::test_divides - assert (1 / 2) == 1
+1 failed in 0.02s
