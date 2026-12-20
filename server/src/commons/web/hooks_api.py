@@ -20,7 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from commons.domain.commands import MAX_KEY_LENGTH
+from commons.domain.commands import MAX_KEY_LENGTH, cut_words
 from commons.domain.entries import Proposal
 from commons.domain.errors import (
     InvalidInputError,
@@ -405,9 +405,10 @@ _WORD_HASH = re.compile(r"[0-9a-f]{12}")
 
 
 def _command_run(value: object) -> dict[str, object] | None:
-    """Return the command run to store: its key and description redacted again, its time in UTC.
+    """Return the command run to store: key and description scrubbed then cut, time in UTC.
 
-    The description is dropped below unless the task is full_trace.
+    `record_tool_use` then keeps the key and description as the task's privacy mode allows
+    (MIT-983).
     """
     if value is None:
         return None
@@ -426,10 +427,10 @@ def _command_run(value: object) -> dict[str, object] | None:
             "is_test: bool, at: time, description_sha256?: SHA-256 hex, description?: str}."
         )
         raise InvalidInputError(msg)
-    run = {**value, "key": scrub(value["key"][:MAX_KEY_LENGTH])}
+    run = {**value, "key": cut_words(scrub(value["key"]), MAX_KEY_LENGTH)}
     run["at"] = _aware_time(value["at"], "command_run.at").isoformat()
     if "description" in run:
-        run["description"] = scrub(value["description"][:MAX_COMMAND_LENGTH])
+        run["description"] = cut_words(scrub(value["description"]), MAX_COMMAND_LENGTH)
     return run
 
 
@@ -498,7 +499,7 @@ def _inject(conn: Connection, body: Body) -> Body:
     if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
         msg = "signature must be an error signature hash, 16 hex digits."
         raise InvalidInputError(msg)
-    check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
+    check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
     # The client's settings may only tighten the server's defaults, never loosen them.
     config = stricter(injection_config(body.get("injection")), InjectionConfig())

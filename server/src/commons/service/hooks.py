@@ -23,6 +23,7 @@ from commons.domain.recoveries import (
 )
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
+from commons.privacy.command_runs import shared_command_run
 from commons.privacy.doc_lookup_log import doc_lookup_record
 from commons.privacy.error_signatures import NORMALIZER_VERSION
 from commons.privacy.test_ids import shared_test_run
@@ -45,6 +46,7 @@ from commons.store.outcomes import (
 )
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.recoveries import record_capture_config, save_recoveries, task_history
+from commons.store.reporters import hash_key
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
     TaskRetrieval,
@@ -92,30 +94,29 @@ def record_tool_use(
 ) -> None:
     """Store derived observations of one tool call; ignore sessions we have no task for.
 
-    A command run's description is the agent's own words: kept only in full_trace.
+    Test ids and command keys are kept as the task's privacy mode allows, whatever the client
+    sent (MIT-983): outside full_trace as hashes keyed with the reporter's secret, unless the
+    client already keyed them. A command run's description is the agent's own words: it and
+    its hash are kept only in full_trace.
     """
     with conn.transaction():
         reporter = current_reporter(conn)
         task_id = task_for_session(conn, session_id, reporter)
         if task_id is None:
             return
+        mode = privacy_mode(conn, reporter, task_id)
         if test_run is not None:
-            mode = privacy_mode(conn, reporter, task_id)
-            add_task_event(conn, task_id, "test_run", shared_test_run(test_run, mode))
+            shared = shared_test_run(test_run, mode, hash_key(conn, reporter))
+            add_task_event(conn, task_id, "test_run", shared)
         if file_change is not None:
             add_task_event(conn, task_id, "file_change", file_change)
         if doc_lookup is not None:
-            mode = privacy_mode(conn, reporter, task_id)
             record = doc_lookup_record(doc_lookup, task_id, mode)
             # A test key's lookups never count (decision 0030).
             record_doc_lookup(conn, record, reporter, excluded=test_traffic())
         if command_run is not None:
-            if (
-                "description" in command_run
-                and privacy_mode(conn, reporter, task_id) != "full_trace"
-            ):
-                command_run = {k: v for k, v in command_run.items() if k != "description"}
-            add_task_event(conn, task_id, "command_run", command_run)
+            shared = shared_command_run(command_run, mode, hash_key(conn, reporter))
+            add_task_event(conn, task_id, "command_run", shared)
 
 
 def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:

@@ -13,7 +13,7 @@ from pathlib import PurePosixPath
 from typing import Any, Literal, TextIO
 from uuid import UUID
 
-from commons.domain.commands import planned_install
+from commons.domain.commands import MAX_KEY_LENGTH, cut_words, planned_install
 from commons.domain.errors import NotInitializedError
 from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
@@ -118,7 +118,8 @@ def _action_cue(payload: Payload) -> Cue | None:
     cue = None
     if tool == "Bash":
         planned = planned_install(str(tool_input.get("command", "")), project)
-        cue = None if planned is None else Cue("install", scrub(planned.key))
+        if planned is not None:  # scrubbed whole, then cut, so no secret is cut (MIT-983)
+            cue = Cue("install", cut_words(scrub(planned.key), MAX_KEY_LENGTH))
     elif tool in EDIT_TOOLS and (path := _text(tool_input.get("file_path"))):
         cue = Cue("edit", scrub(_repo_path(path, project)))
     libraries = hook_client.repo_libraries(project) if cue else None

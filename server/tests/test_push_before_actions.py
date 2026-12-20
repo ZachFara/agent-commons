@@ -10,7 +10,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 import factories
-from commons.domain.commands import PlannedInstall, planned_install
+from commons.domain.commands import MAX_KEY_LENGTH, PlannedInstall, planned_install
 from commons.domain.injection import Cue, InjectionConfig
 from commons.domain.search import SearchHit
 from commons.service import hook_client, injection
@@ -217,6 +217,23 @@ def test_commands_that_are_not_installs_or_builds_send_nothing(
     assert session.before("Read", {"file_path": "/etc/hosts"}) is None
 
     assert asked == []
+
+
+def test_a_long_builds_cue_is_scrubbed_before_it_is_cut(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+    monkeypatch.setattr(
+        hook_client.LocalBackend, "inject", lambda _s, _id, cue: sent.append(cue.query)
+    )
+    # The token starts just before the key's cut: cut first, its prefix would escape scrub().
+    command = "docker build " + "--build-arg A=b " * 29 + "--build-arg X=ghp_" + "a" * 36 + " ."
+
+    session.before("Bash", {"command": command})
+
+    [query] = sent
+    assert len(query) <= MAX_KEY_LENGTH
+    assert "ghp_" not in query
 
 
 def test_an_edit_pushes_entries_anchored_to_the_file(session: Session) -> None:

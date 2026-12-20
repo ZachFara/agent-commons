@@ -196,7 +196,11 @@ def bash(session: str, command: str, exit_code: int, description: str) -> ToolUs
     return ToolUse(session, "Bash", command, None, None, exit_code, description=description)
 
 
-def test_stop_stores_a_classifier_match(local: LocalBackend, db: psycopg.Connection) -> None:
+def test_stop_stores_a_classifier_match(
+    local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    # full_trace: outside it the command keys leave as keyed hashes, without arguments (MIT-983).
+    db.execute("UPDATE reporters SET privacy_default = 'full_trace' WHERE id = %s", (reporter,))
     session = str(uuid.uuid4())
     hook_version = agent_text.hook_version(agent_text.VARIANTS["baseline"])
     task_id = hook_client.on_session_start(local, session, None, hook_version)

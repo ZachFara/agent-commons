@@ -202,6 +202,7 @@ TABLES = {
         "pseudonym",
         "reliability",
         "privacy_default",
+        "hash_key",
         "suspended_at",
         "role",
         "trust_level",

@@ -18,7 +18,7 @@ from uuid import UUID
 
 import httpx2
 
-from commons.domain.commands import KEY_VERSION, command_key
+from commons.domain.commands import KEY_VERSION, MAX_KEY_LENGTH, command_key, cut_words
 from commons.domain.errors import (
     InvalidInputError,
     NotInitializedError,
@@ -51,7 +51,9 @@ from commons.domain.usage import (
     observe_use,
     quote_match,
 )
+from commons.privacy.command_runs import shared_command_run
 from commons.privacy.error_signatures import error_signature
+from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, capture, contributors, hooks, survival
@@ -70,6 +72,7 @@ from commons.service.local_state import (
     cached_frequencies,
     cached_libraries,
     count_skipped_injection,
+    install_key,
     prune_spools,
     read_spool,
     save_frequencies,
@@ -290,16 +293,18 @@ class RemoteBackend:
             )
         if test_run is not None and "tests_truncated" in test_run:
             # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
-            shared = shared_test_run(test_run, bound_privacy_mode(session_id))
             keys = (*TEST_ID_KEYS, "tests_truncated")
             body["test_run"] = {k: v for k, v in body["test_run"].items() if k not in keys}
-            body["test_results"] = {k: shared[k] for k in keys}
+            if (secret := install_key()) is not None:  # no whole key: the ids stay here
+                shared = shared_test_run(test_run, bound_privacy_mode(session_id), secret)
+                body["test_results"] = {k: shared[k] for k in keys}
         if doc_lookup is not None:  # servers from before MIT-622 never see the key
             if bound_privacy_mode(session_id) != "full_trace":  # the query stays here (0016)
                 doc_lookup = replace(doc_lookup, query=None)
             body["doc_lookup"] = asdict(doc_lookup)
-        if command_run is not None:  # servers from before MIT-942 never read the key
-            body.update(_command_run_fields(session_id, command_run))
+        # Servers from before MIT-942 never read the key; with no whole install key, no run.
+        if command_run is not None and (secret := install_key()) is not None:
+            body.update(_command_run_fields(session_id, command_run, secret))
         if agent is not None:
             body["agent_id"] = agent
         self._post("tool-use", body)
@@ -462,18 +467,18 @@ class RemoteBackend:
         return frequencies
 
 
-def _command_run_fields(session_id: str, command_run: dict[str, object]) -> dict[str, object]:
-    """Return a command run's body fields: its description only toward full_trace (0016).
+def _command_run_fields(
+    session_id: str, command_run: dict[str, object], secret: bytes
+) -> dict[str, object]:
+    """Return a command run's body fields as the session's privacy mode keeps them.
 
+    Outside full_trace the key goes as a keyed hash, the description not at all (MIT-983).
     Older servers check command_run's keys exactly, so the description's word hashes go
     beside it (MIT-946).
     """
-    drop = {"description_words"}
-    if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
-        drop.add("description")
-    fields: dict[str, object] = {
-        "command_run": {k: v for k, v in command_run.items() if k not in drop}
-    }
+    run = {k: v for k, v in command_run.items() if k != "description_words"}
+    mode = bound_privacy_mode(session_id)
+    fields: dict[str, object] = {"command_run": shared_command_run(run, mode, secret)}
     if "description_words" in command_run:
         fields["description_words"] = command_run["description_words"]
     return fields
@@ -527,7 +532,7 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     test_run, command_run = _runs(use) if use.command is not None else (None, None)
     file_change = _file_change(use)
     lookup = _scrubbed(use.doc_lookup)
-    if command_run is not None or file_change is not None or lookup is not None:
+    if any(part is not None for part in (test_run, command_run, file_change, lookup)):
         backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
 
 
@@ -544,8 +549,10 @@ def _file_change(use: ToolUse) -> dict[str, object] | None:
     return change
 
 
-def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
+def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     """Return a Bash call's test run (None unless tests ran with a known result) and command run.
+
+    The command run is None when this install has no whole key to hash its key with.
 
     A test command's exit code is the runner's, read past a masking pipe; any other's is the
     shell's. Both carry this machine's clock, the one `matched_at` uses.
@@ -570,16 +577,21 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
             test_run["failed_tests"] = tests.ids("failed", "error")
             test_run["passed_tests"] = tests.ids("passed")
             test_run["tests_truncated"] = tests.truncated
+    secret = install_key()
+    if secret is None:
+        return test_run, None
+    key = command_key(command, use.project_dir, runners, secret)
     command_run: dict[str, object] = {
-        "key": scrub(command_key(command, use.project_dir, runners)),
+        "key": cut_words(scrub(key), MAX_KEY_LENGTH),  # scrubbed whole, so no secret is cut
         "key_version": KEY_VERSION,
         "exit_code": code,
         "is_test": is_test,
         "at": at,
     }
     if use.description:
-        command_run["description_sha256"] = _sha256(use.description)
-        command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
+        description = scrub(use.description)
+        command_run["description_sha256"] = keyed_hash(description, secret)
+        command_run["description"] = cut_words(description, MAX_COMMAND_LENGTH)
         # keyed word hashes, in every mode: the matcher's description overlap (MIT-946)
         words = description_words(use.description, session_salt(use.session_id))
         command_run["description_words"] = words
