@@ -1,0 +1,16 @@
+/home/dev/work/proj/g.js:1
+async function m(){ throw new Error("Request failed with status code 503"); }
+                          ^
+
+Error: Request failed with status code 503
+    at m (/home/dev/work/proj/g.js:1:27)
+    at Object.<anonymous> (/home/dev/work/proj/g.js:2:1)
+    at Module._compile (node:internal/modules/cjs/loader:1968:14)
+    at Object..js (node:internal/modules/cjs/loader:2108:10)
+    at Module.load (node:internal/modules/cjs/loader:1690:32)
+    at Module._load (node:internal/modules/cjs/loader:1480:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:173:5)
+    at node:internal/main/run_main_module:33:47
+
+Node.js v26.15.0

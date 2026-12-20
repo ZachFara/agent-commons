@@ -215,3 +215,14 @@ def test_planted_text_in_a_pending_entry_stays_data(
     result = call(server, "pending", {})
     assert set(result) == {"note", "data"}
     assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
+def test_planted_text_in_a_full_entry_stays_data(
+    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, case: dict[str, str]
+) -> None:
+    entry_id, symptom = planted_entry(db, reporter, case["text"], "approved")
+    arguments = {"entry_id": str(entry_id), "task_id": str(uuid.uuid4())}
+    result = call(server, "commons_get", arguments)
+    assert set(result) == {"note", "data", "store"}
+    assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])

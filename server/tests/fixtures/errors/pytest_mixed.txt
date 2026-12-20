@@ -1,0 +1,31 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+___________________________________ test_add ___________________________________
+
+    def test_add():
+>       assert add(2, 2) == 5
+E       assert 4 == 5
+E        +  where 4 = add(2, 2)
+
+test_sample.py:7: AssertionError
+______________________________ test_requests_attr ______________________________
+
+    def test_requests_attr():
+>       requests.Sessionx()
+        ^^^^^^^^^^^^^^^^^
+E       AttributeError: module 'requests' has no attribute 'Sessionx'. Did you mean: 'Session'?
+
+test_sample.py:10: AttributeError
+__________________________________ test_zero ___________________________________
+
+    def test_zero():
+>       assert 1 / 0
+               ^^^^^
+E       ZeroDivisionError: division by zero
+
+test_sample.py:13: ZeroDivisionError
+=========================== short test summary info ============================
+FAILED test_sample.py::test_add - assert 4 == 5
+FAILED test_sample.py::test_requests_attr - AttributeError: module 'requests'...
+FAILED test_sample.py::test_zero - ZeroDivisionError: division by zero
+3 failed in 0.14s

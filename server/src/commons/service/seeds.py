@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from commons.domain.entries import Proposal, validate_proposal
+from commons.service.anchors import store_derived
 from commons.store.connection import Connection
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
@@ -34,7 +35,11 @@ def load_seeds(conn: Connection) -> int:
                 domains=tuple(seed["domains"]),
                 repro=seed["repro"],
                 task_id=UUID(int=0),
+                source="seed",
             )
             validate_proposal(proposal)
-            added += insert_seed_entry(conn, UUID(seed["id"]), proposal, reporter, model)
+            entry_id = UUID(seed["id"])
+            if insert_seed_entry(conn, entry_id, proposal, reporter, model):
+                added += 1
+                store_derived(conn, entry_id, proposal.symptom, proposal.fix, proposal.environment)
     return added

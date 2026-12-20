@@ -5,7 +5,7 @@ from typing import get_args
 import psycopg
 from psycopg import sql
 
-from commons.domain.entries import EntryStatus
+from commons.domain.entries import EntrySource, EntryStatus
 from commons.domain.fallback import FallbackSource
 from commons.domain.observations import TaskEventKind
 from commons.domain.outcomes import AttributionModel, OutcomeKind, VerdictResult
@@ -15,6 +15,7 @@ from commons.domain.reporters import PRIVACY_DEFAULTS
 MIRRORS: dict[str, tuple[str, ...]] = {
     "privacy_default": PRIVACY_DEFAULTS,
     "entry_status": get_args(EntryStatus),
+    "entry_source": get_args(EntrySource),
     "outcome_kind": get_args(OutcomeKind),
     "prompt_kind": get_args(PromptKind),
     "task_event_kind": get_args(TaskEventKind),

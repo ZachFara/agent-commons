@@ -34,6 +34,8 @@ Denied (exit code 2, reason on stderr):
   `gh pr create --fill` or without an explicit title and body; a current branch it can't read
   when that branch is pushed or is the PR head; and a directory (`git -C`, `env -C`, `sudo -D`)
   the shell expands, or, for the wrappers, one that isn't there.
+- Cairn writes through the `taskapp` CLI that cairn_guard wouldn't allow as MCP calls, and every
+  taskapp write it can't map onto one (cairn_guard.check_taskapp); reads pass.
 
 Comments are dropped where bash drops them (strip_comments), then commands are split into
 simple commands on `;`, `&&`, `||`, `|`, newlines and `$(`; each
@@ -63,7 +65,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from tools.agent_hooks import state
+from tools.agent_hooks import cairn_guard, state
 
 # Checked against the whole command, heredoc bodies included.
 CREDENTIALS = (
@@ -223,6 +225,7 @@ class Shell(NamedTuple):
     expands: bool = False  # an unquoted heredoc substitutes `$...` or backticks into its body
     heredoc_stdin: bool = False  # a heredoc, and no pipe, feeds this simple command's stdin
     sets_git_config: bool = False  # the line, or one wrapping it, sets GIT_CONFIG_VARIABLES
+    agent_type: str = ""  # the hook event's agent_type: cairn_guard gives coders no Cairn writes
 
 
 class SimpleCommand(NamedTuple):
@@ -900,15 +903,22 @@ def check_eval(args: list[str], shell: Shell) -> str | None:
 
 def check_xargs(args: list[str], shell: Shell) -> str | None:
     """Check the command xargs runs."""
-    start = next((i for i, arg in enumerate(args) if arg in {"git", "gh", *SHELLS}), len(args))
+    programs = {"git", "gh", "taskapp", *SHELLS}
+    start = next((i for i, arg in enumerate(args) if arg in programs), len(args))
     if start == len(args):
         return None
     return reason_to_deny(shlex.join(args[start:]), shell.cwd, outer=shell)
 
 
+def check_taskapp(args: list[str], shell: Shell) -> str | None:
+    """Check a Cairn `taskapp` command with cairn_guard's rules."""
+    return cairn_guard.check_taskapp(args, shell.agent_type)
+
+
 PROGRAMS: dict[str, Check] = {
     "git": check_git,
     "gh": check_gh,
+    "taskapp": check_taskapp,
     "eval": check_eval,
     "xargs": check_xargs,
     **dict.fromkeys(SHELLS, check_shell),
@@ -982,7 +992,9 @@ def heredocs(command: str, outer: Shell | None) -> tuple[str, list[str], bool]:
     return text, bodies, expands
 
 
-def reason_to_deny(command: str, cwd: str, outer: Shell | None = None) -> str | None:
+def reason_to_deny(
+    command: str, cwd: str, outer: Shell | None = None, agent_type: str = ""
+) -> str | None:
     """Return why a Bash command is denied, or None if it is allowed.
 
     `outer` is the command line a wrapper (`bash -c`, a heredoc fed to a shell) runs this in.
@@ -994,7 +1006,8 @@ def reason_to_deny(command: str, cwd: str, outer: Shell | None = None) -> str | 
     commands = simple_commands(text)
     reasons = [scan(CREDENTIALS, command), scan(BYPASSES, text)]
     config = (outer is not None and outer.sets_git_config) or sets_git_config(text, commands, cwd)
-    shell = Shell(cwd, tuple(bodies), expands, sets_git_config=config)
+    agent_type = outer.agent_type if outer is not None else agent_type
+    shell = Shell(cwd, tuple(bodies), expands, sets_git_config=config, agent_type=agent_type)
     if bodies and any(program(simple.words) in SCRIPT_RUNNERS for simple in commands):
         reasons.extend(reason_to_deny(body, cwd, outer=shell) for body in bodies)
     reasons.extend(check_simple(simple, shell) for simple in commands)
@@ -1006,7 +1019,8 @@ def main() -> int:
     event = state.read_event()
     command = str(state.tool_input(event).get("command", ""))
     try:
-        reason = reason_to_deny(command, str(event.get("cwd") or "."))
+        cwd, agent_type = str(event.get("cwd") or "."), str(event.get("agent_type") or "")
+        reason = reason_to_deny(command, cwd, agent_type=agent_type)
     except ValueError as error:  # shlex: unbalanced quotes
         reason = f"could not parse the command ({error}); simplify it"
     return 0 if reason is None else state.deny(reason)

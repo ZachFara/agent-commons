@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from commons.service.agent_text import CLAUDE_MD_LINE, CLAUDE_MD_MARKERS
+
 # Claude Code reads a matcher with any character beyond letters, digits, _, -, spaces, `,`
 # and `|` as an unanchored regex, so this one is anchored: `Edit` must not match NotebookEdit.
 # `mcp__.*__query-docs` is Context7's docs tool under any server or plugin name (MIT-622).
@@ -18,6 +20,7 @@ HOOK_EVENTS: tuple[tuple[str, str | None, str, int], ...] = (
     ("SessionStart", None, "session-start", 30),
     ("PostToolUse", POST_TOOL_USE_MATCHER, "post-tool-use", 30),
     ("PostToolUseFailure", "Bash", "post-tool-use-failure", 30),
+    ("UserPromptSubmit", None, "user-prompt-submit", 30),
     ("Stop", None, "stop", 60),
 )
 # Matches our hook commands, old (`uv run ... commons hook x`) and new ("/path/commons" hook x).
@@ -97,3 +100,35 @@ def install_hooks(settings_path: Path) -> InstallResult:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     return InstallResult(settings_path, changed=True, backup_path=backup)
+
+
+_START, _END = CLAUDE_MD_MARKERS
+_BLOCK = re.compile(rf"{re.escape(_START)}\n.*?{re.escape(_END)}\n?", re.DOTALL)
+# The block with the blank line before it that `set_claude_md_block` added to set it apart;
+# a newline that only ends the user's previous line is theirs and stays.
+_SET_APART = re.compile(rf"(?:(?<=\n)\n)?{_BLOCK.pattern}", re.DOTALL)
+
+
+def set_claude_md_block(path: Path, *, present: bool) -> bool:
+    """Add (or refresh in place) or remove our marked block; return whether the file changed.
+
+    Text outside the markers is kept, so adding and then removing the block restores a file
+    that ended in a newline byte for byte. A file left empty by the removal is deleted.
+    """
+    current = path.read_text(encoding="utf-8") if path.exists() else ""
+    block = f"{_START}\n{CLAUDE_MD_LINE}\n{_END}\n"
+    if not present:
+        updated = _SET_APART.sub("", current, count=1)
+    elif _BLOCK.search(current):
+        updated = _BLOCK.sub(lambda _: block, current, count=1)
+    else:
+        separator = "\n" if current.endswith("\n") else "\n\n" if current else ""
+        updated = f"{current}{separator}{block}"
+    if updated == current:
+        return False
+    if updated:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(updated, encoding="utf-8")
+    else:
+        path.unlink()
+    return True

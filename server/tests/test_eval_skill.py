@@ -4,6 +4,7 @@ Decision 0034 built the skill but the eval had no condition for it. No session i
 the tests check the generated argv and settings, the init-event check, and the ledger.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -115,8 +116,10 @@ def test_the_plugin_is_copied_into_the_session_without_its_hooks(tmp_path: Path)
     assert (copy / SKILL_FILE).read_bytes() == (runner.PLUGIN / SKILL_FILE).read_bytes()
     manifest = Path(".claude-plugin") / "plugin.json"
     assert (copy / manifest).read_bytes() == (runner.PLUGIN / manifest).read_bytes()
-    assert not (copy / "hooks").exists()
-    assert (runner.PLUGIN / "hooks" / "hooks.json").exists()  # the repo's plugin keeps them
+    # the repo's plugin keeps them; the subagent and command are pull paths of their own
+    for left_out in ("hooks", "agents", "commands"):
+        assert not (copy / left_out).exists()
+        assert (runner.PLUGIN / left_out).is_dir()
 
 
 def test_the_skill_name_is_the_plugins_name_and_skill_directory() -> None:
@@ -179,6 +182,24 @@ def test_run_skill_marks_every_job(
     monkeypatch.setattr(sys, "argv", [*argv, "--runs", "2"])
     assert tools.agent_eval.main() == 0
     assert [(job.index, job.skill) for job in chosen] == [(1, skill), (2, skill)]
+
+
+def test_pulls_runs_each_pull_path_without_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[tuple[str, bool, str, bool]] = []
+
+    def record(jobs: list[runner.Job], args: argparse.Namespace) -> int:
+        ran.extend((args.condition, args.no_hooks, job.scenario.name, job.skill) for job in jobs)
+        return 0
+
+    monkeypatch.setattr(tools.agent_eval, "run_jobs", record)
+    monkeypatch.setattr(sys, "argv", ["agent_eval.py", "pulls", "--runs", "1"])
+    assert tools.agent_eval.main() == 0
+    known = tools.agent_eval.KNOWN_ENTRY
+    assert "known-silent-rename" in known
+    assert ran == [
+        *((("pull-mcp", True, name, False)) for name in known),
+        *((("pull-skill", True, name, True)) for name in known),
+    ]
 
 
 # ------------------------------------------------------------------------- the init event

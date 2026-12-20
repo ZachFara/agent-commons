@@ -850,6 +850,41 @@ The bar (decision 0034): the skill beats the shipped text on both models, with n
 on the controls. `uv run python tools/agent_eval.py report --condition s-shipped-sonnet
 --condition s-skill-sonnet` (and the same for Opus) compares them.
 
+## Condition: one pull path at a time (MIT-955)
+
+Zach's note, §14 "Testing when each path fires", step 2: tasks where a known entry is relevant,
+run several times with only one pull path on. `pulls` runs the known-entry scenarios
+(`known-*`) with hooks off (`--no-hooks`, so no push path fires), `--runs` (3) times each, once
+per pull path, each path under its own condition `<--condition>-<path>` (default `pull`):
+
+| Path | Condition | What the session gets |
+|---|---|---|
+| `mcp` | `pull-mcp` | The commons MCP server: its tools and instructions |
+| `skill` | `pull-skill` | The same plus the plugin's skill (`--skill`); the skill reaches Commons only through those tools, so its effect is `pull-skill` against `pull-mcp` |
+
+The subagent path ("commons-researcher") comes with MIT-954 and is not a condition yet.
+
+```
+uv run python tools/agent_eval.py pulls
+uv run python tools/agent_eval.py report --condition pull-mcp --condition pull-skill
+```
+
+`report` gives per condition the search rate (trigger), `good`, the fixed rate (pass) and the
+median tokens per passing session. With hooks off there is no SessionStart task id, so every
+session misses `task id`; read that column as expected. The ledger does not record whether the
+agent invoked the `Skill` tool, only whether it searched: read the transcripts for that.
+
+**Smoke run (2026-12-20).** One session, `pulls --path skill --scenario known-silent-rename
+--runs 1 --condition pull-smoke` (Sonnet), condition `pull-smoke-skill`, no verdict reads it.
+It did not error: the init event listed the skill as `commons:agent-commons` and the commons
+server as connected, so the skill loads under `--plugin-dir` and `SKILL_NAMES[0]` is the name
+Claude Code uses. Reading the transcript: the agent never invoked the `Skill` tool. It found
+the rename by reading the installed library, fixed it, then called `search` (its first call
+failed for a missing `task_id`; it ran `uuidgen` and retried), got the seeded entry, ran the
+tests (pass) and reported on the entry (its first `report` was rejected for a wrong `outcome`
+value). Graded: searched, found, reported, tests pass; missed `used` (it found the fix before
+searching) and `task id` (hooks off). About 229k tokens in, 2k out. The full runs are next.
+
 ## Drafted variants: config surprises with no error text (MIT-625, 2026-11-08)
 
 Drafts from the review of real sessions where the owner had to ask agents about the commons

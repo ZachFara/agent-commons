@@ -1,0 +1,6 @@
+panic: runtime error: index out of range [5] with length 3
+
+goroutine 1 [running]:
+main.main()
+	/home/dev/work/gop/main.go:6 +0x1c
+exit status 2

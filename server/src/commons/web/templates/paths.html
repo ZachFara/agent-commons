@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Querying paths{% endblock %}
+{% block content %}
+<header class="page"><div><h1>Querying paths</h1><div class="sub">Every way an entry reaches an agent: the search tool, the push paths (hooks that inject entries without being asked) and the pull paths. Per path: how often it fired, what it put in front of agents, and whether that helped, so each can be left on or turned off on evidence. Last 30 days; excluded rows don't count.</div></div></header>
+<section class="card"><h2>Per path</h2>
+  <div class="table-wrap"><table>
+  <thead><tr><th>Path</th><th class="num">Fired</th><th class="num">Injected</th><th class="num">Held out</th><th class="num">Tokens injected</th><th class="num">Helpful</th><th class="num">Harmful</th><th class="num">Ignored</th><th class="num">Net tokens saved</th></tr></thead><tbody>
+  {% for p in paths %}<tr>
+    <td class="mono">{{ p.path }}</td><td class="num">{{ p.fired }}</td><td class="num">{{ p.injected }}</td><td class="num">{{ p.held_out }}</td>
+    <td class="num">{{ p.tokens_injected }}</td><td class="num">{{ p.helpful }}</td><td class="num">{{ p.harmful }}</td><td class="num">{{ p.ignored }}</td>
+    <td class="num">{{ "–" if p.net_tokens is none else p.net_tokens }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  <div class="muted" style="margin-top: 8px">Fired: times the path put entries forward (one search, or one push). Injected and held out: entries shown, and entries the holdout withheld. Helpful, harmful, ignored: verdicts from credited attribution models only. Net tokens saved: the mean task cost after a held-out entry minus the mean after an injected one, times the injected entries with a cost; it already counts the injected text, and shows – until the path has held-out entries with a cost. The same figures: <span class="mono">commons report --json</span>.</div>
+</section>
+{% endblock %}
