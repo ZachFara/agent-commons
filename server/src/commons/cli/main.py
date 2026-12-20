@@ -4,14 +4,15 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
-from uuid import UUID
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 from commons.cli import onboarding
-from commons.cli.hooks import HANDLERS, run_hook
+from commons.cli.hooks import HANDLERS, run_hook, send_survival
+from commons.domain.agreement import LABELS
 from commons.domain.corrections import (
     CORRECTION_FIELDS,
     CORRECTION_TABLES,
@@ -28,37 +29,62 @@ from commons.domain.errors import (
     RateLimitedError,
     StoreUnavailableError,
 )
+from commons.domain.holdout import Comparison
+from commons.domain.injection import PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
+from commons.domain.outcomes import DECISIVE_RESULTS
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
 from commons.service import (
+    agreement,
+    anchors,
+    capture,
     contributors,
     corrections,
+    decay,
+    deletions,
     doctor,
+    environments,
+    fallback,
+    holdout,
+    judge,
     keys,
     purges,
     ranking,
     relevance,
+    replay,
     rescan,
     retention,
     reviews,
     seeds,
+    survival,
     trust,
 )
+from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend, remote_client
-from commons.service.hook_install import default_settings_path, install_hooks
+from commons.service.hook_install import (
+    default_settings_path,
+    install_hooks,
+    set_claude_md_block,
+)
 from commons.service.identity import (
     acting_as,
+    active_store,
+    configured_capture,
+    configured_injection,
+    configured_replay,
     hosted_server_or_none,
     init_reporter,
     save_server,
+    store_label,
 )
 from commons.store import insights
 from commons.store.connection import connect
+from commons.store.fallback import source_rates
 from commons.store.migrate import apply_migrations
 from commons.store.reporters import find_reporter
 
@@ -131,6 +157,12 @@ def _pending(_args: argparse.Namespace) -> int:
 
 
 def _status(_args: argparse.Namespace) -> int:
+    # The store goes first, before the database is reached, so it shows even when that fails.
+    store, local = active_store(), store_label(None)
+    unset = "none configured; run `commons init` (local) or `commons join` (hosted)"
+    sys.stdout.write(f"store: {store or unset}\n")
+    if store != local:  # the statistics are always the local database's
+        sys.stdout.write(f"statistics from: {local}\n")
     with connect() as conn:
         result = status_service.status(conn)
     counts = ", ".join(f"{count} {status}" for status, count in result.entries_by_status.items())
@@ -147,8 +179,134 @@ def _status(_args: argparse.Namespace) -> int:
         f"  {top.success_rate():.0%} of {top.used_outcomes}  {top.entry_id}  {top.symptom[:60]}"
         for top in result.top_entries
     ]
+    found = result.recoveries_30d
+    lines.append(
+        f"recoveries in the last 30 days: {found.recoveries} ({_share(found.searched_share())} "
+        f"searched Commons first), plus {found.flaky} flaky checks "
+        f"({_share(found.flaky_share())} of checks that failed and then passed)"
+    )
+    flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
+    lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
+    if unheld := result.pushes_without_holdout_30d:
+        lines.append(
+            f"holdout OFF for {unheld} push{'' if unheld == 1 else 'es'} in the last 30 days "
+            "(injection.holdout_rate = 0): they can't show whether entries help"
+        )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
+
+
+def _share(share: float | None) -> str:
+    return "n/a" if share is None else f"{share:.0%}"
+
+
+def _report_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "section",
+        nargs="?",
+        choices=["attribution"],
+        help="attribution: how far each attribution model agrees with the holdout and replay.",
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Print only the per-path figures, as JSON."
+    )
+
+
+_PATH_COLUMNS = (
+    "fired",
+    "injected",
+    "held_out",
+    "tokens_injected",
+    "helpful",
+    "harmful",
+    "ignored",
+)
+
+
+def _report(args: argparse.Namespace) -> int:
+    if args.section == "attribution":
+        return _attribution_report(json_output=args.json)
+    with connect() as conn:
+        paths = insights.path_report(conn)
+        flags = decay.decay_flags(conn)
+        agreement = insights.event_rule_agreement(conn)
+    if args.json:  # read by cost-lens; the shape is in docs/decisions/*-MIT-955-*.md
+        sys.stdout.write(json.dumps({"window_days": 30, "paths": paths}, indent=1) + "\n")
+        return 0
+    sys.stdout.write(
+        "querying paths, last 30 days (verdicts from credited attribution models only):\n"
+        f"  {'path':<14}"
+        + "".join(f"{c:>16}" for c in (*_PATH_COLUMNS, "net_tokens", "attempts_saved"))
+    )
+    for row in paths:
+        optional = ("-" if row[c] is None else row[c] for c in ("net_tokens", "attempts_saved"))
+        sys.stdout.write(
+            f"\n  {row['path']:<14}"
+            + "".join(f"{row[c]:>16}" for c in _PATH_COLUMNS)
+            + "".join(f"{value:>16}" for value in optional)
+        )
+    sys.stdout.write("\n")
+    _write_agreement(agreement)
+    sys.stdout.write(
+        "entries flagged as decaying (advice only; retire from the dashboard):\n"
+        if flags
+        else "entries flagged as decaying: none\n"
+    )
+    for flag in flags:
+        sys.stdout.write(
+            f"  {flag.kind:<8}  {flag.entry_id}  {flag.symptom[:60]}"
+            f"{f'  ({flag.model})' if flag.model else ''}\n"
+            f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
+        )
+    return 0
+
+
+def _attribution_report(*, json_output: bool) -> int:
+    """Print each attribution model's agreement with replay and the holdout (MIT-963)."""
+    if json_output:
+        msg = "--json prints the per-path figures; leave it off with `attribution`."
+        raise InvalidInputError(msg)
+    with connect() as conn:
+        rows = agreement.attribution_report(conn)
+    sys.stdout.write(
+        "attribution models against replay (per retrieval) and the holdout (per entry).\n"
+        "Recommendations are advice under the rule in the layered-attribution record;\n"
+        "nothing here changes used_for_credit.\n"
+    )
+    for row in rows:
+        name = row.model if row.family is None else f"  {row.model}, {row.family}"
+        sys.stdout.write(f"\n{name}: {row.recommendation}\n")
+        for reference, found, unit, labels in (
+            ("replay", row.replay, "retrievals", LABELS),
+            ("holdout", row.holdout, "entries", DECISIVE_RESULTS),
+        ):
+            kappa = found.kappa()
+            shown = "n/a" if kappa is None else f"{kappa:.2f}"
+            sys.stdout.write(f"  against {reference}: {found.n} {unit}, kappa {shown}\n")
+            if found.n:
+                sys.stdout.write(
+                    f"    {'model / ' + reference:<18}{''.join(f'{t:>9}' for t in labels)}\n"
+                )
+                for mine in labels:
+                    cells = "".join(f"{found.pairs.get((mine, t), 0):>9}" for t in labels)
+                    sys.stdout.write(f"    {mine:<18}{cells}\n")
+    return 0
+
+
+def _write_agreement(rows: list[dict[str, Any]]) -> None:
+    """Print the event rule's verdicts against the diff check's `used` (MIT-959)."""
+    if not rows:
+        sys.stdout.write("event rule against the diff check, last 30 days: no verdicts\n")
+        return
+    sys.stdout.write("event rule against the diff check's used, last 30 days (retrievals):\n")
+    for row in rows:
+        disagree = (row["event_rule"] in {"helpful", "harmful"} and row["used"] == "no") or (
+            row["event_rule"] == "ignored" and row["used"] in {"yes", "partial"}
+        )
+        mark = "  disagree" if disagree else ""
+        sys.stdout.write(
+            f"  {row['event_rule']:<8} used {row['used']:<8}{row['retrievals']:>8}{mark}\n"
+        )
 
 
 def _admin_arguments(parser: argparse.ArgumentParser) -> None:
@@ -172,9 +330,24 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     revoke.add_argument("--restore", action="store_true", help="Reverse their latest purge.")
     revoke.add_argument("--reason", help="Why (required with --purge).")
     revoke.add_argument("--by", help="Who is acting (your pseudonym; needed for --purge).")
+    backfill = actions.add_parser(
+        "backfill-anchors", help="Derive anchors and error signatures for stored entries."
+    )
+    backfill.add_argument("--apply", action="store_true", help="Store them (default: dry run).")
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
     rescans.add_argument(
         "--apply", action="store_true", help="Store the new reports and reopen what needs it."
+    )
+    delete = actions.add_parser(
+        "delete-reporter", help="Erase every entry a reporter proposed (a company's request)."
+    )
+    delete.add_argument("pseudonym")
+    delete.add_argument("--by", required=True, help="Who is acting (your pseudonym).")
+    replay = actions.add_parser(
+        "replay-deletions", help="Re-apply another database's deletions here (after a restore)."
+    )
+    replay.add_argument(
+        "--from", dest="source", required=True, help="URL of the database whose log to replay."
     )
     relevant = actions.add_parser(
         "relevance-candidates", help="Print real searches to label, as JSON lines (0025)."
@@ -182,6 +355,10 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     relevant.add_argument(
         "--days", type=int, default=relevance.DEFAULT_DAYS, help="How far back to look."
     )
+    packages = actions.add_parser(
+        "refresh-packages", help="Refresh the public package list (daily; MIT-970)."
+    )
+    packages.add_argument("--force", action="store_true", help="Refresh even if fresh.")
 
 
 def _correct_arguments(parser: argparse.ArgumentParser) -> None:
@@ -192,7 +369,7 @@ def _correct_arguments(parser: argparse.ArgumentParser) -> None:
     change.add_argument("field", choices=CORRECTION_FIELDS)
     change.add_argument("value", help="used: yes|partial|no|unknown; excluded: true|false")
     task = actions.add_parser(
-        "exclude-task", help="Exclude a task's retrievals, searches and lookups."
+        "exclude-task", help="Exclude a task's retrievals, searches, lookups and recoveries."
     )
     task.add_argument("task_id", type=UUID)
     undo = actions.add_parser("undo", help="Undo a correction (and the rest of its batch).")
@@ -231,7 +408,11 @@ def _admin(args: argparse.Namespace) -> int:
         "revoke": _revoke,
         "role": _role,
         "rescan": _rescan,
+        "backfill-anchors": _backfill_anchors,
         "relevance-candidates": _relevance_candidates,
+        "refresh-packages": _refresh_packages,
+        "delete-reporter": _delete_reporter,
+        "replay-deletions": _replay_deletions,
     }
     if action in delegated:
         return delegated[action](args)
@@ -300,6 +481,20 @@ def _role(args: argparse.Namespace) -> int:
     return 0
 
 
+def _backfill_anchors(args: argparse.Namespace) -> int:
+    apply: bool = args.apply
+    with connect() as conn:
+        changed = anchors.backfill(conn, apply=apply)
+    for found in changed:
+        sys.stdout.write(
+            f"{found.entry_id}  signature {found.before.signature} -> {found.after.signature}  "
+            f"anchors {len(found.before.anchors)} -> {len(found.after.anchors)}\n"
+        )
+    done = "backfilled" if apply else "would change; nothing written (use --apply)"
+    sys.stdout.write(f"{len(changed)} entr(ies) {done}\n")
+    return 0
+
+
 def _rescan(args: argparse.Namespace) -> int:
     apply: bool = args.apply
     with connect() as conn:
@@ -322,11 +517,48 @@ def _rescan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _delete_reporter(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        actor = find_reporter(conn, args.by)
+        if actor is None:
+            msg = f"No reporter {args.by!r}."
+            raise NotFoundError(msg)
+        with acting_as(actor):
+            count = deletions.delete_reporter(conn, args.pseudonym)
+    sys.stdout.write(f"deleted {count} entr(ies) of {args.pseudonym}\n")
+    return 0
+
+
+def _replay_deletions(args: argparse.Namespace) -> int:
+    with connect(args.source) as source, connect() as target:
+        count = deletions.replay(target, source)
+    sys.stdout.write(f"re-applied deletions: {count} entr(ies) erased here\n")
+    return 0
+
+
 def _relevance_candidates(args: argparse.Namespace) -> int:
     with connect() as conn:
         found = relevance.candidates(conn, args.days)
     for line in found:
         sys.stdout.write(json.dumps(line) + "\n")
+    return 0
+
+
+def _refresh_packages(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        stored = environments.refresh_packages(conn, force=args.force)
+    if stored is None:
+        sys.stdout.write("public package list is under a day old; nothing fetched (--force)\n")
+    else:
+        sys.stdout.write(f"stored {stored} public package names\n")
+    return 0
+
+
+def _export(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        found = environments.export_entries(conn)
+    for entry in found:
+        sys.stdout.write(json.dumps(entry) + "\n")
     return 0
 
 
@@ -480,6 +712,90 @@ def _search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inject_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("path", choices=PUSH_PATHS, help="The push path that saw the cue.")
+    parser.add_argument("query", help="What it saw: error text, a package name, a prompt.")
+    parser.add_argument("--language", help="The session's language, e.g. python.")
+
+
+def _inject(args: argparse.Namespace) -> int:
+    environment = {"language": args.language} if args.language else None
+    cue = Cue(push_path(args.path), args.query, environment)
+    # The holdout is off here: a preview shows what the path would push, not this task's draw.
+    config = replace(configured_injection(), holdout_rate=0.0)
+    # A fresh task, rolled back: what a session's first push would show, and nothing logged.
+    with connect() as conn, conn.transaction(force_rollback=True):
+        injection = injection_service.decide_injection(conn, uuid4(), cue, config)
+    if injection is None:
+        sys.stdout.write("nothing to inject (disabled, below the threshold, or no match)\n")
+        return 0
+    sys.stdout.write(f"{injection.text}\npreview only, no retrieval logged\n")
+    return 0
+
+
+def _holdout_line(compared: Comparison) -> str:
+    """Compare tests passing after pushes that showed the entry and pushes that withheld it."""
+    shown, held = compared.shown, compared.held_out
+    arms = f"passed {shown.successes}/{shown.n} shown, {held.successes}/{held.n} held out"
+    if (estimate := compared.estimate) is None:
+        return f"{arms}; too few to estimate"
+    return f"{arms}; effect {estimate.effect:+.0%} ({estimate.low:+.0%} to {estimate.high:+.0%})"
+
+
+def _fallback_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("error", help="The failure's output, as a failure path would see it.")
+    parser.add_argument("--library", help="The library it is about, if the text doesn't say.")
+    parser.add_argument("--version", help="The installed version of that library.")
+    parser.add_argument("--language", help="The session's language, e.g. python.")
+
+
+def _fallback(args: argparse.Namespace) -> int:
+    environment: dict[str, object] = {"language": args.language} if args.language else {}
+    if args.library:
+        environment["libraries"] = {args.library: args.version or ""}
+    miss = fallback.classify(Cue("failure", args.error, environment))
+    sys.stdout.write(_fallback_preview(miss) + "\n")
+    return 0
+
+
+def _fallback_preview(miss: fallback.Miss | None) -> str:
+    """Describe what the fallback would do for this miss, asking the sources if it is on."""
+    if miss is None:
+        return "no fallback: not an API or environment error, or no package named"
+    package = miss.package
+    installed = f" {package.installed}" if package.installed else ""
+    head = f"{miss.kind} error in {package.ecosystem}:{package.name}{installed}\n"
+    head += f"sent to sources: {miss.terms}\n"
+    configured = fallback.configured()
+    if configured is None or (miss.kind == "api" and not configured.config.context7):
+        return head + (
+            "fallback is off: fallback.enabled, no ANTHROPIC_API_KEY, or for API errors "
+            "fallback.context7"
+        )
+    found = fallback.look_up(miss, configured)
+    if found is None:
+        return head + "no source answered"
+    summary = found[0]
+    return (
+        f"{head}cause: {summary.cause}\nfix: {summary.fix}\n"
+        f"source: {summary.finding.source} {summary.finding.url}\npreview only, nothing stored"
+    )
+
+
+def _fallback_sources(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        rates = source_rates(conn, 30)
+    for rate in rates:
+        share = f"{rate.helpful / rate.injected:.0%}" if rate.injected else "-"
+        sys.stdout.write(
+            f"{rate.source}: injected {rate.injected}, helpful {rate.helpful} ({share}), "
+            f"harmful {rate.harmful}\n"
+        )
+    if not rates:
+        sys.stdout.write("no fallback summaries injected in the last 30 days\n")
+    return 0
+
+
 def _show_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("entry_id", type=UUID)
 
@@ -487,6 +803,7 @@ def _show_arguments(parser: argparse.ArgumentParser) -> None:
 def _show(args: argparse.Namespace) -> int:
     with connect() as conn:
         entry = insights.entry(conn, args.entry_id)
+        compared = holdout.entry_comparison(conn, args.entry_id)
     if entry is None:
         msg = f"No entry {args.entry_id}."
         raise NotFoundError(msg)
@@ -504,6 +821,7 @@ def _show(args: argparse.Namespace) -> int:
         f"  fix:         {entry['fix']}",
         f"  environment: {entry['environment']}",
         f"  domains:     {', '.join(entry['domains'])}",
+        f"  holdout:     {_holdout_line(compared)}",
     ]
     if entry["repro"]:
         lines.insert(6, f"  repro:       {entry['repro']}")
@@ -533,6 +851,25 @@ def _mine(_args: argparse.Namespace) -> int:
             f"{e['retrievals_30d']} retrievals in 30 days; {used}{risks}\n"
         )
     sys.stdout.write(f"{len(entries)} entr(ies)\n")
+    return 0
+
+
+def _delete_mine_arguments(parser: argparse.ArgumentParser) -> None:
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--entry", type=UUID, help="The entry to delete (see `commons mine`).")
+    which.add_argument("--all", action="store_true", help="Delete every entry you proposed.")
+
+
+def _delete_mine(args: argparse.Namespace) -> int:
+    entry_id: UUID | None = args.entry
+    server = hosted_server_or_none()
+    if server is not None:
+        with remote_client(*server) as client:
+            count = RemoteBackend(client).delete_mine(entry_id)
+    else:
+        with connect() as conn:
+            count = deletions.delete_mine(conn, entry_id)
+    sys.stdout.write(f"deleted {count} entr(ies): their text is gone for good\n")
     return 0
 
 
@@ -572,7 +909,17 @@ def _rate(rate: float | None, n: int) -> str:
 def _rank(_args: argparse.Namespace) -> int:
     with connect() as conn:
         count = ranking.rank(conn)
-    sys.stdout.write(f"ranked {count} approved entries\n")
+        signatures, tested, signal = ranking.difficulty_check(conn)
+    sys.stdout.write(
+        f"ranked {count} approved entries\n"
+        f"difficulty for {signatures} error signatures\n"
+        + (
+            f"command length: too few recoveries to test ({tested}); not used\n"
+            if signal is None
+            else f"command length: partial r {signal:+.2f} with time to fix beyond attempts, "
+            f"over {tested} recoveries; not used\n"
+        )
+    )
     return 0
 
 
@@ -595,9 +942,30 @@ def _hook(args: argparse.Namespace) -> int:
     return run_hook(event, sys.stdin, sys.stdout)
 
 
+def _survival_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("action", choices=["check"], help="Judge records old enough now.")
+
+
+def _survival(_args: argparse.Namespace) -> int:
+    sent = survival.check(send_survival)
+    landed = sum(verdict.landed for verdict in sent)
+    reverted = sum(verdict.reverted for verdict in sent)
+    sys.stdout.write(f"sent {len(sent)} survival verdicts: {landed} landed, {reverted} reverted\n")
+    return 0
+
+
 def _install_hooks_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--settings", type=Path, default=None, help="Claude Code settings.json to update."
+    )
+    claude_md = parser.add_mutually_exclusive_group()
+    claude_md.add_argument(
+        "--claude-md",
+        action="store_true",
+        help="Also add a marked one-line Agent Commons block to the CLAUDE.md next to settings.",
+    )
+    claude_md.add_argument(
+        "--remove-claude-md", action="store_true", help="Remove that block from CLAUDE.md."
     )
 
 
@@ -606,10 +974,76 @@ def _install_hooks(args: argparse.Namespace) -> int:
     result = install_hooks(path)
     if not result.changed:
         sys.stdout.write(f"hooks already installed in {path}\n")
-        return 0
-    sys.stdout.write(f"hooks installed in {path}\n")
+    else:
+        sys.stdout.write(f"hooks installed in {path}\n")
     if result.backup_path:
         sys.stdout.write(f"previous settings saved to {result.backup_path}\n")
+    if args.claude_md or args.remove_claude_md:
+        claude_md = path.with_name("CLAUDE.md")
+        changed = set_claude_md_block(claude_md, present=args.claude_md)
+        done = "added to" if args.claude_md else "removed from"
+        sys.stdout.write(f"Agent Commons block {done if changed else 'unchanged in'} {claude_md}\n")
+    return 0
+
+
+def _judge_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="judge_action", required=True)
+    prompt = actions.add_parser("prompt", help="Print the judge's prompt for a retrieval.")
+    prompt.add_argument("retrieval_id", type=UUID)
+    record = actions.add_parser("record", help="Store the judge's answers, read from stdin.")
+    record.add_argument("retrieval_id", type=UUID)
+    record.add_argument("--judge-model", required=True, help="The judge's exact model id.")
+
+
+def _judge(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        if args.judge_action == "prompt":
+            sys.stdout.write(judge.judge_prompt(conn, args.retrieval_id))
+            return 0
+        found = judge.record_judgement(conn, args.retrieval_id, args.judge_model, sys.stdin.read())
+    sys.stdout.write(f"llm_judge verdict: {found.result} (never credited)\n")
+    if found.same_family:
+        sys.stdout.write("warning: the judge is from the entry author's model family.\n")
+    return 0
+
+
+def _capture_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="capture_action", required=True)
+    run = actions.add_parser(
+        "run", help="Fork a recovery's session here and let the copy decide whether to propose."
+    )
+    run.add_argument("recovery_id", type=UUID)
+
+
+def _capture(args: argparse.Namespace) -> int:
+    config = configured_capture()
+    status = capture.run(connect, args.recovery_id, str(Path.cwd()), config=config)
+    sys.stdout.write(f"capture {status}\n")
+    return 0
+
+
+def _replay_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="replay_action", required=True)
+    actions.add_parser(
+        "sample", help="Replay today's sample (replay.max_per_day, replay.budget_tokens_per_day)."
+    )
+    run = actions.add_parser("run", help="Replay one retrieval now, whatever the day's limits.")
+    run.add_argument("retrieval_id", type=UUID)
+
+
+def _replay(args: argparse.Namespace) -> int:
+    config = configured_replay()
+    if args.replay_action == "run":
+        done = [replay.run(connect, args.retrieval_id, config)]
+    elif config.max_per_day == 0:
+        sys.stdout.write("replay is off: set replay.max_per_day in the config to turn it on\n")
+        return 0
+    else:
+        done = replay.sample(connect, config)
+    for found in done:
+        why = f" ({found.error})" if found.error else ""
+        sys.stdout.write(f"{found.retrieval_id}: {found.result}, {found.tokens} tokens{why}\n")
+    sys.stdout.write(f"replayed {len(done)}\n")
     return 0
 
 
@@ -632,6 +1066,12 @@ COMMANDS: dict[str, Command] = {
     "pending": Command("List entries awaiting human review.", _pending),
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
+    "report": Command(
+        "Per-path figures (--json for cost-lens), then entries flagged as decaying; "
+        "`report attribution` compares the attribution models.",
+        _report,
+        _report_arguments,
+    ),
     "join": Command(
         "Join a hosted server: check the key, save it, install hooks.",
         onboarding.join,
@@ -646,15 +1086,50 @@ COMMANDS: dict[str, Command] = {
     "admin": Command("Hosted mode administration.", _admin, _admin_arguments),
     "doctor": Command("Check this machine's setup and say what to fix.", _doctor),
     "search": Command("Preview search results (no retrieval logged).", _search, _search_arguments),
+    "inject": Command(
+        "Preview what a push path would inject (no retrieval logged).", _inject, _inject_arguments
+    ),
+    "fallback": Command(
+        "Preview the fallback for a failure Commons has no entry for (nothing stored).",
+        _fallback,
+        _fallback_arguments,
+    ),
+    "fallback-sources": Command(
+        "Helpful rate of fallback summaries by source over 30 days.", _fallback_sources
+    ),
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
+    "delete-mine": Command(
+        "Delete your entries: --entry <id>, or --all.", _delete_mine, _delete_mine_arguments
+    ),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
+    "export": Command("Print approved entries as JSON lines, rare environments coarser.", _export),
+    "judge": Command(
+        "LLM judge (attribution model G, never credited): print a prompt, record answers.",
+        _judge,
+        _judge_arguments,
+    ),
+    "capture": Command(
+        "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
+        _capture,
+        _capture_arguments,
+    ),
+    "replay": Command(
+        "Counterfactual replay (attribution model D): `replay sample`, `replay run <id>`.",
+        _replay,
+        _replay_arguments,
+    ),
     "rank": Command("Write ranking snapshots (runs daily on its own).", _rank),
     "queue-check": Command(
         "Exit 1 if the review queue's oldest item is too old.", _queue_check, _queue_check_arguments
     ),
     "retain": Command("Apply data retention (runs nightly in production).", _retain),
     "hook": Command("Run a Claude Code hook (used by hooks.json).", _hook, _hook_arguments),
+    "survival": Command(
+        "Check whether used fixes landed and stayed (SessionStart runs it daily).",
+        _survival,
+        _survival_arguments,
+    ),
     "install-hooks": Command(
         "Add Agent Commons hooks to Claude Code settings.", _install_hooks, _install_hooks_arguments
     ),

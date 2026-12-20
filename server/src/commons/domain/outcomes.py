@@ -20,6 +20,32 @@ OutcomeKind = Literal[
 # Outcomes that count as the entry having worked, for success rates (DESIGN.md §7).
 SUCCESS_OUTCOMES: tuple[OutcomeKind, ...] = ("tests_passed", "error_resolved", "user_accepted")
 
+# Mirrors the Postgres enum attribution_model: who judged a retrieval (DESIGN.md §7).
+AttributionModel = Literal[
+    "event_rule",
+    "diff_check",
+    "holdout",
+    "replay",
+    "verifiable_self_report",
+    "self_report",
+    "llm_judge",
+    "survival",
+]
+
+# Mirrors the Postgres enum verdict_result.
+VerdictResult = Literal["helpful", "harmful", "ignored", "unknown"]
+
+# Verdicts that say whether a used entry worked; ranking scores only these.
+DECISIVE_RESULTS: tuple[VerdictResult, ...] = ("helpful", "harmful")
+
+
+@dataclass(frozen=True)
+class Applied:
+    """The agent's checkable claim (attribution model E): the entry and a line it changed."""
+
+    entry_id: UUID
+    quoted_change: str
+
 
 @dataclass(frozen=True)
 class Report:
@@ -30,6 +56,7 @@ class Report:
     agent_assessment: str
     outcome: OutcomeKind | None
     evidence: dict[str, object] | None
+    applied: Applied | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +78,9 @@ def validate_report(report: Report) -> None:
     if not report.agent_assessment.strip():
         msg = "agent_assessment must not be empty: say whether the entry helped and why."
         raise InvalidInputError(msg)
+    if report.applied is not None and not report.applied.quoted_change.strip():
+        msg = "applied.quoted_change must quote a line you changed or a command you ran."
+        raise InvalidInputError(msg)
 
 
 def merge_report(existing: OutcomeRecord | None, report: Report) -> OutcomeRecord:
@@ -59,7 +89,9 @@ def merge_report(existing: OutcomeRecord | None, report: Report) -> OutcomeRecor
     The assessment is always stored. The agent's outcome is used only when no hook has
     observed one; observed outcomes are never overwritten. Agent evidence is kept under
     `evidence.agent`, apart from hook payloads, and the agent's claimed outcome under
-    `evidence.agent_outcome` so self-report accuracy can be measured (decision 0017).
+    `evidence.agent_outcome` so self-report accuracy can be measured (decision 0017). A claim
+    of what was applied goes under `evidence.applied`, replacing any earlier claim and its
+    check, for the Stop hook to check against the session's edits (model E).
     """
     evidence = dict(existing.evidence) if existing else {}
     outcome: OutcomeKind = existing.outcome if existing else "unknown"
@@ -67,6 +99,11 @@ def merge_report(existing: OutcomeRecord | None, report: Report) -> OutcomeRecor
         evidence["agent"] = report.evidence
     if report.outcome is not None:
         evidence["agent_outcome"] = report.outcome
+    if report.applied is not None:
+        evidence["applied"] = {
+            "entry_id": str(report.applied.entry_id),
+            "quoted_change": report.applied.quoted_change,
+        }
     observed = existing is not None and existing.outcome_source() == "hook"
     if report.outcome is not None and not observed:
         outcome = report.outcome
@@ -82,11 +119,18 @@ Usage = Literal["yes", "partial", "no"]
 
 @dataclass(frozen=True)
 class ObservedRun:
-    """A test command a hook saw, and how it exited."""
+    """A test command a hook saw, and how it exited.
+
+    `at` is the store's clock. `client_at` is the hook's, the clock `matched_at` uses; hooks
+    that don't send it leave it None.
+    """
 
     command: str
     exit_code: int
     at: datetime
+    client_at: datetime | None = None
+    failed_tests: frozenset[str] = frozenset()  # ids the output named failed (MIT-944)
+    passed_tests: frozenset[str] = frozenset()
 
 
 def merge_observation(existing: OutcomeRecord | None, run: ObservedRun | None) -> OutcomeRecord:
@@ -112,10 +156,10 @@ def merge_observation(existing: OutcomeRecord | None, run: ObservedRun | None) -
 
 @dataclass(frozen=True)
 class OutcomeSample:
-    """One outcome of a used entry, with what its weight depends on."""
+    """One credited verdict on a used entry, with what its weight depends on."""
 
     success: bool
-    used: Usage
+    use: float  # the verdict's diff_match: 1 for used yes, 0.5 for partial
     observed: bool  # set by a hook rather than the agent
     reporter_reliability: float | None
     age_days: float

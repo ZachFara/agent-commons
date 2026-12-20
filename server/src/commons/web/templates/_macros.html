@@ -41,3 +41,7 @@
 {% macro tokens(v) %}{% if v is none %}<span class="muted">no data</span>{% else %}{{ "{:,.0f}".format(v) }}{% endif %}{% endmacro %}
 
 {% macro per_success(c) %}{% if c is none %}<span class="muted">no data</span>{% elif c.tokens_per_success is none %}<span class="muted">no success yet</span>{% else %}{{ tokens(c.tokens_per_success) }}{% endif %}{% endmacro %}
+
+{% macro arm(a) %}{% if a.n %}{{ pct(a.successes / a.n) }} <span class="muted">of {{ a.n }}</span>{% else %}<span class="muted">none yet</span>{% endif %}{% endmacro %}
+
+{% macro effect(c, min_n) %}{% if c.estimate is none %}<span class="muted">needs {{ min_n }} a side</span>{% else %}{{ "%+.0f" | format(c.estimate.effect * 100) }} pts <span class="muted">({{ "%+.0f" | format(c.estimate.low * 100) }} to {{ "%+.0f" | format(c.estimate.high * 100) }})</span>{% endif %}{% endmacro %}

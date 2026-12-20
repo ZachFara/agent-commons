@@ -32,10 +32,15 @@ from commons.domain.lifecycle import FixedIn
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewRequest
 from commons.domain.trust import REOPEN_WINDOW_DAYS, failures_to_reopen
 from commons.service import (
+    agreement,
     contributors,
     corrections,
+    decay,
+    deletions,
     duplicates,
+    environments,
     events,
+    holdout,
     keys,
     lifecycle,
     purges,
@@ -46,6 +51,8 @@ from commons.service import (
 from commons.service.identity import current_key, current_pseudonym, serving_hosted
 from commons.store import insights
 from commons.store.connection import Connection, connect
+from commons.store.holdout import pushes_without_holdout
+from commons.store.recoveries import recovery_counts
 from commons.store.search import entry_hits
 from commons.web import charts
 from commons.web.admin_auth import Endpoint, admin_only
@@ -98,7 +105,7 @@ class Dashboard:
                 "entries": _with_costs(
                     conn, insights.entries(conn, status=status, query=query, order=order)
                 ),
-                "stale": insights.stale_candidates(conn),
+                "decaying": decay.decay_flags(conn),
                 "failing": _failing(conn),
                 "failing_days": REOPEN_WINDOW_DAYS,
                 "query": query,
@@ -111,7 +118,7 @@ class Dashboard:
     async def entry(self, request: Request) -> Response:
         """Render one entry: content, score history, reviews, retrievals."""
         entry_id: UUID = request.path_params["entry_id"]
-        data = await self._load(lambda conn: _entry_data(conn, entry_id))
+        data = await self._load(lambda conn: _entry_data(conn, entry_id, hosted=self._hosted))
         if data["e"] is None:
             return PlainTextResponse("No such entry.", status_code=404)
         return self._render(request, "entry.html", "entries", data)
@@ -133,6 +140,9 @@ class Dashboard:
                 "lookups": insights.lookup_totals(conn),
                 "missed_lookups": insights.misses_with_lookups(conn),
                 "libraries": insights.libraries_looked_up(conn),
+                "holdout": holdout.path_comparisons(conn),
+                "holdout_off": pushes_without_holdout(conn),
+                "min_n": holdout.min_n(),
             }
         )
         return self._render(request, "searches.html", "searches", data)
@@ -147,12 +157,40 @@ class Dashboard:
         )
         return self._render(request, "prompts.html", "prompts", data)
 
+    async def paths(self, request: Request) -> Response:
+        """Render per querying path what it fired, cost and earned over 30 days (MIT-955)."""
+        data = await self._load(lambda conn: {"paths": insights.path_report(conn)})
+        return self._render(request, "paths.html", "paths", data)
+
+    async def attribution(self, request: Request) -> Response:
+        """Render each attribution model's agreement with replay and the holdout (MIT-963)."""
+        data = await self._load(lambda conn: {"rows": agreement.attribution_report(conn)})
+        return self._render(request, "attribution.html", "attribution", data)
+
     async def mine(self, request: Request) -> Response:
         """Render the caller's own entries and what happened to them (decision 0035)."""
         data = await self._load(
             lambda conn: {"mine": contributors.my_entries(conn)}, store_wide=False
         )
         return self._render(request, "mine.html", "mine", data)
+
+    async def delete_mine(self, request: Request) -> Response:
+        """Erase one of the caller's entries, or all of them, from "Your entries"."""
+        if not _same_origin(request, hosted=self._hosted):
+            return PlainTextResponse("Cross-origin request refused.", status_code=403)
+        form = await request.form()
+        entry = str(form.get("entry_id") or "")
+        everything = form.get("all") == "yes"
+
+        def run() -> str:
+            if not (everything or entry):
+                msg = "Choose an entry to delete."
+                raise InvalidInputError(msg)
+            with self._connection() as conn:
+                count = deletions.delete_mine(conn, None if everything else UUID(entry))
+            return f"Deleted {count} entr(ies); their text is gone for good."
+
+        return await self._act(request, run)
 
     async def people(self, request: Request) -> Response:
         """Render reporters, their keys, and models."""
@@ -271,7 +309,7 @@ class Dashboard:
         return await self._act(request, run)
 
     async def exclude_task(self, request: Request) -> Response:
-        """Exclude a whole task's retrievals, searches and doc lookups."""
+        """Exclude a whole task's retrievals, searches, doc lookups and recoveries."""
         if not _same_origin(request, hosted=self._hosted):
             return PlainTextResponse("Cross-origin request refused.", status_code=403)
         reason = str((await request.form()).get("reason") or "")
@@ -456,6 +494,16 @@ def _overview_data(conn: Connection) -> dict[str, Any]:
         "funnel": insights.proposal_funnel(conn),
         "buckets": insights.FUNNEL_BUCKETS,
         "approved_use": insights.approved_use(conn),
+        "recovered": recovery_counts(conn, ACTIVITY_DAYS),
+        "capture_configs": insights.capture_configs(conn, ACTIVITY_DAYS),
+        "recoveries": charts.stacked_bars(
+            days,
+            {
+                "Recoveries": [row["recoveries"] for row in daily],
+                "Flaky": [row["flaky"] for row in daily],
+            },
+            classes=("good-fill", "s1-tint"),
+        ),
     }
 
 
@@ -468,9 +516,11 @@ def _people_data(conn: Connection) -> dict[str, Any]:
     }
 
 
-def _entry_data(conn: Connection, entry_id: UUID) -> dict[str, Any]:
+def _entry_data(conn: Connection, entry_id: UUID, *, hosted: bool) -> dict[str, Any]:
     history = insights.score_history(conn, entry_id)
     entry = insights.entry(conn, entry_id)
+    if entry and hosted:  # a shared store shows a rare environment coarser (MIT-970)
+        entry["environment"] = environments.shown(conn, [entry["environment"]])[0]
     return {
         "e": _with_costs(conn, [entry])[0] if entry else None,
         "revisions": insights.entry_revisions(conn, entry_id),
@@ -479,6 +529,8 @@ def _entry_data(conn: Connection, entry_id: UUID) -> dict[str, Any]:
         "funnel": insights.entry_funnel(conn, entry_id),
         "retrievals": insights.entry_retrievals(conn, entry_id),
         "distinct": insights.distinct_entries(conn, entry_id),
+        "holdout": holdout.entry_comparison(conn, entry_id),
+        "min_n": holdout.min_n(),
     }
 
 
@@ -550,6 +602,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
     # Review keys reach the review pages; everything else needs an admin key (decision 0032).
     endpoints: list[tuple[str, Endpoint, str, KeyScope | None]] = [
         ("/mine", pages.mine, "GET", None),
+        ("/mine/delete", pages.delete_mine, "POST", None),
         ("/", pages.overview, "GET", "admin"),
         ("/queue", pages.queue, "GET", "review"),
         ("/entries", pages.entries, "GET", "review"),
@@ -557,6 +610,8 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
         ("/activity", pages.activity, "GET", "admin"),
         ("/searches", pages.searches, "GET", "admin"),
         ("/prompts", pages.prompts, "GET", "admin"),
+        ("/paths", pages.paths, "GET", "admin"),
+        ("/attribution", pages.attribution, "GET", "admin"),
         ("/people", pages.people, "GET", "admin"),
         ("/entries/{entry_id:uuid}/review", pages.review, "POST", "review"),
         ("/keys", pages.create_key, "POST", "admin"),

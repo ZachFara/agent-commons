@@ -1,10 +1,101 @@
 # PROGRESS.md
 
-A short summary only. The task list is Linear: Zach's "Commons" project (agents read it) and
-"Commons Agent Project" (agents write there). The orchestrator's docs coder rewrites this at
+A short summary only. The task list is Cairn (since 2026-12-19, decision
+`2026-12-19-MIT-940-cairn-task-list`): one "Commons" project holds Zach's tickets and the
+agents' child tickets. The Linear history below is kept as it was. The orchestrator's docs coder rewrites this at
 the end of each feature branch.
 
-## Last run: 2026-11-07 to 2026-11-08
+## Last run: 2026-12-19 to 2026-12-20 (`feature/eval-setup`)
+
+The Dec 2026 design (DESIGN.md v0.2, MIT-941) built as Cairn milestones M1 to M5, on one
+working branch. Push paths ship on (the prompt path off; the SessionStart index off on hosted
+stores) with a 15% holdout. Capture by fork, replay and the fallback's Context7 source are
+off. Of the new attribution models only the event rule is credited, and ranking scores are
+unchanged: they still come from the diff check. Migrations 0022 to 0059 (with gaps).
+Decision records `docs/decisions/2026-12-19-*` and `2026-12-20-*`: Accepted are `MIT-940`
+(Cairn), `MIT-944`, `MIT-946`, `MIT-957`, `MIT-959`, `MIT-960`, `MIT-961` and `MIT-962`; the rest
+are Proposed and wait on Zach.
+
+### Workflow and design (`MIT-940`, `MIT-941`, `MIT-981`, `MIT-990`)
+
+Cairn replaces Linear: `cairn_guard` and `record_issue` keep agents to their own issues and
+claimed For AI tickets, and `taskapp` writes through Bash get the same checks. DESIGN.md v0.2
+(within its 2,500 words) plus the three Proposed records for capture, push paths and layered
+attribution; v0.1's field detail lives in `2026-12-19-MIT-941-design-v0-detail`.
+
+### M1 Recovery capture
+
+- Every Bash run is a `command_run` event with a normalized command key (`MIT-942`); failed
+  test runs carry an error signature (`MIT-943`) and per-test ids (`MIT-944`).
+- Stop detects recoveries: the same check fails, code changes, then passes, matched by test
+  id, command key, signature, or the learned matcher for rewritten retries (`MIT-945`,
+  `MIT-946`; 500 agent-labelled pairs, spot-check welcome).
+- Capture by fork at a recovery (`capture.trigger = fork`, off by default, local store only):
+  a forked session with only commons `search`, `propose` and `report` decides whether to
+  propose (`MIT-947`, `MIT-995`). Capture settings are recorded per task and entry and can be
+  randomized per session; Overview shows a "Capture configs" table (`MIT-948`).
+- Entries gain `error_signature_hash`, `anchors`, `failed_approaches`, `attempts`,
+  `time_to_fix_seconds`, `command_length`, `source` and `trigger_type`;
+  `commons admin backfill-anchors` (`MIT-949`).
+
+### M2 Push querying
+
+- The injection framework: config, token budget, server-owned templates (prompt kind
+  `injection`), per-retrieval logging of path and tokens (`MIT-950`), with a hosted rate limit
+  and client settings that can only tighten (`MIT-982`).
+- Push paths: failure and failing test output by error signature with lockfile versions
+  (`MIT-951`); before installs, builds and edits to anchored files via a PreToolUse hook
+  (`MIT-952`, `MIT-998`); prompts (off), the SessionStart index, compaction re-inject and the
+  Stop pointer (`MIT-953`).
+- Pull paths: the `commons_get` tool, the `commons-researcher` subagent, `/commons`, the
+  skill's push section and an opt-in CLAUDE.md line (`commons install-hooks --claude-md`)
+  (`MIT-954`).
+- `tools/replay_injections.py` replays transcripts through the framework offline; the
+  Querying paths page and `commons report [--json]` give per-path figures (`MIT-955`).
+- The fallback router: on a miss, GitHub issues, release notes or Context7 docs, summarized
+  by Haiku as untrusted text; off without `ANTHROPIC_API_KEY` (`MIT-966`).
+
+### M3 Attribution v1
+
+- `attribution_verdicts`: one verdict per model beside each outcome (`MIT-957`). Models:
+  event rule A, credited beside the diff check through `credited_verdicts` (`MIT-959`);
+  replay D on a sample, off by default (`replay.max_per_day = 0`) (`MIT-961`); verifiable
+  self-report E, self-report F and LLM judge G, never credited (`MIT-962`); survival H from
+  a daily git check, hardened against repo config, promisor fetches and others' repos
+  (`MIT-960`, `MIT-985`, `MIT-997`).
+- The randomized holdout: 15% of pushes withheld, judged by a `holdout` verdict, with no
+  counted outcome (`MIT-958`, `MIT-991`); per-entry and per-path effect estimates.
+- `commons report attribution` and the Attribution page compare each model against replay
+  and the holdout (kappa) and recommend keep off, tiebreaker or credit; nothing acts on it
+  (`MIT-963`).
+- Decay, absorption and dormancy flags in `status`, `commons report` and the Entries page
+  (`MIT-965`).
+
+### M5 Privacy, pools and pay-in (privacy part)
+
+- Text surfaces are registered in `docs/text-surfaces.md`, snapshotted
+  (`server_texts.json`) and red-teamed against `injection_cases.json` (`MIT-967`).
+- Deletion: `commons delete-mine`, the /mine Delete buttons, `commons admin delete-reporter`
+  and `replay-deletions`; text is erased, aggregates stay; aliases go only when the deleted
+  entry supplied them, and deleted entries are hidden everywhere (`MIT-968`, `MIT-989`).
+- Shared environments are generalized, and shown whole only once 3 trusted reporters' live
+  entries share them; `commons export`; `commons admin refresh-packages` (`MIT-970`,
+  `MIT-984`).
+- Command keys outside full_trace keep only program and subcommand plus an HMAC; every hash
+  is keyed; credentials become placeholders (`MIT-983`). Hosted push cues, dependency specs,
+  error signatures and edit paths follow the privacy mode (`MIT-994`). Model names are kept
+  to an id's shape (`MIT-987`).
+
+Open from this run: `MIT-964` (difficulty ranking, PR #213) and `MIT-992` (fallback privacy
+gate, PR #218) are still in review. Small gaps, each a possible ticket: `status` returns
+`top_entries[].symptom` outside `data` with no untrusted note; `test_run.command`,
+`file_change` path and content hashes and `prompt_sha256` are still unkeyed or sent in every
+mode; the fallback can write two entries for one signature under a race; failed approaches
+don't travel with `commons import`; the event rule sees no failing check in the config
+scenarios (agents search first); hosted failure pushes in entry mode search on the error
+type alone until entries can be looked up by signature hash.
+
+## Previous run: 2026-11-07 to 2026-11-08
 
 One integration branch (`final/integration`) carries the setup and the seven features below,
 merged in this order. Nothing production agents see has changed except that `/commons:record`
@@ -154,30 +245,31 @@ Record `docs/decisions/2026-11-07-MIT-565-github-task-arms.md`; `docs/eval/READM
 
 ## Next
 
-- Zach reviews the integration PR; the four Proposed records (Context7 fallback, prompt
-  versions, kill criterion, outcome signals) and the two swarm-research records stay Proposed
-  until he accepts them.
-- The eval runs above, in order: one-session checks, then measured batches.
-- Product state: DESIGN.md §10 Phases 1 and 2 are done; the store is collecting data before
-  Phase 3 (after a month of use). Prompt versions now let a change in search, propose or
-  report rates be tied to the text that caused it.
-- Standing items from before the run: telemetry destination for production (decision 0037:
-  Grafana Cloud's free tier, or the self-hosted `observability/` stack; nothing is exported
-  until `otlp_endpoint` is set); T43 leftovers (`setup-backup-keys.sh`, the first nightly
-  backup and a `drill=true` run; the alerts have not been fire-tested; retention runs at the
-  end of that workflow); a retention policy for `searches` and call-log lines (decision 0024);
-  DESIGN.md §11's questions answered by data later.
-- Open items from the old task list, to become Commons tickets if Zach wants agents on them:
-  T55 (hook adapters for Codex CLI and Cursor, decision 0034 step 5) and T57 (the 2026-10-31
-  audit's smaller gaps). Their full text, the "Under consideration" notes (a shipped
-  SKILL.md, a per-turn Stop nudge, proposing after config work with no tests; the external
-  data source note is now the Context7 record) and the session log are in
-  `git show fe1a155:PROGRESS.md`.
+- Zach reviews the `feature/eval-setup` PR into main. The Proposed records from both runs stay
+  Proposed until he accepts them (`MIT-974` collects that decision).
+- M4 and the rest of M5 are not built: private pools (`MIT-969`) and the credits ledger
+  (`MIT-971`). M6's decisions wait on Zach: licensing (`MIT-973`), success and stop criteria
+  (`MIT-974`), pricing and defaults (`MIT-975`); `MIT-972` (recursive self-improvement) is a
+  deliberation.
+- Before turning anything on: run `commons admin backfill-anchors --apply` on each store,
+  watch the per-path report and the holdout for a few weeks, then use `commons report
+  attribution` to decide which models to credit. Capture by fork, replay and prompt pushes
+  stay off until then.
+- `MIT-980`: the nightly backup fails at Apply retention, because production never got the
+  Nov 8 deploy; production also needs these migrations (the deletion drill fails until 0047).
+- The eval runs from the previous run, in order: one-session checks, then measured batches.
+- Standing items: telemetry destination for production (decision 0037); T43 leftovers
+  (`setup-backup-keys.sh`, the first nightly backup and a `drill=true` run; alerts not
+  fire-tested); a retention policy for `searches` and call-log lines (decision 0024);
+  DESIGN.md §11's questions answered by data later. Hook adapters for Codex CLI and Cursor
+  are `MIT-976` (Someday). Older notes are in `git show fe1a155:PROGRESS.md`.
 
 ## Open questions
 
-- `MIT-640`: the shipped `propose` worked example (whenever `ignore_dst`) is the cause of the
-  hold-out scenario `real-whenever-ignore-dst`, so hold-out numbers measured with the shipped
-  text are fitted to it. Changing it changes `baseline`.
+- `MIT-640`: settled 2026-11-08; the hold-out `real-whenever-ignore-dst` was retired and
+  replaced by `real-polars-explode-empty`, so `baseline` stays byte-identical.
 - `MIT-644`: reopening entries that become approved with findings no human has reviewed
   (decision 0026's amendment covers failures only).
+- The learned matcher's labels are agent-made (rubric v1); Zach may want to spot-check them.
+- Survival's git calls use literal argv and environment config rather than a per-file S603
+  ignore; a narrow ignore would be a rule exclusion, so it waits on Zach if he prefers it.

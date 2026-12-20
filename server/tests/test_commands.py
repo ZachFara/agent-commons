@@ -1,0 +1,266 @@
+"""Normalized command keys (MIT-942): retries of the same check share a key, others don't."""
+
+import hashlib
+import time
+
+import pytest
+
+from commons.domain.commands import MAX_KEY_LENGTH, UNPARSED, command_key, cut_words
+from commons.privacy.command_runs import shared_command_run
+from commons.privacy.keyed import keyed_hash
+from commons.privacy.redaction import scrub
+
+PROJECT = "/Users/z/app"
+
+KEYS: list[tuple[str, str]] = [
+    # The ticket's example: cd, an env assignment, 2>&1 and a pipe into tail all go.
+    ("cd /Users/z/app && NODE_ENV=test npm run build 2>&1 | tail -50", "npm run build"),
+    # pytest: files, node ids, runners and output flags.
+    ("pytest tests/a.py -x", "pytest tests/a.py -x"),
+    ("pytest tests/a.py -x -q", "pytest tests/a.py -x"),
+    (
+        "uv run pytest tests/test_x.py::test_one -q 2>&1 | tail -20",
+        "pytest tests/test_x.py::test_one",
+    ),
+    (
+        "python -m pytest /Users/z/app/tests/test_x.py::TestA::test_b -vv --tb=short",
+        "pytest tests/test_x.py::TestA::test_b",
+    ),
+    ("python3.12 -m pytest -k 'auth or login'", "pytest -k <str:12698a05>"),
+    (".venv/bin/pytest server/tests/test_cli.py --color=yes", "pytest server/tests/test_cli.py"),
+    ("cd server && uv run --no-sync pytest -q", "pytest"),
+    ("pytest && echo done", "pytest"),
+    ("cat > notes.txt <<'EOF'\nhello world\nEOF\nuv run pytest -q", "pytest"),
+    # npm, pnpm, yarn, bun, npx.
+    ("npm test", "npm test"),
+    ("npm install && npm test", "npm test"),
+    ("npm run lint -- --fix", "npm run lint -- --fix"),
+    ("CI=1 pnpm --filter web test 2>&1 | tail -30", "pnpm --filter web test"),
+    ("yarn workspace web build", "yarn workspace web build"),
+    ("npx jest src/auth.test.ts --silent", "jest src/auth.test.ts"),
+    ("npx vitest run src/a.test.ts | grep -v PASS", "vitest run src/a.test.ts"),
+    ("bun run dev --port 5173", "bun run dev --port <port>"),
+    # cargo, go, make.
+    ("timeout 120 cargo test -p mycrate --color=always", "cargo test -p mycrate"),
+    (
+        "RUST_BACKTRACE=1 cargo test parser::tests::nested -- --nocapture",
+        "cargo test parser::tests::nested -- --nocapture",
+    ),
+    ("cargo build --release 2>&1 | head -40", "cargo build --release"),
+    ("go test ./pkg/... -run TestFoo -v", "go test ./pkg/... -run TestFoo"),
+    ("go build ./cmd/server", "go build ./cmd/server"),
+    ("make -C /Users/z/app/server test", "make -C server test"),
+    ("make -C /opt/other build", "make -C <path> build"),
+    ("rm -rf $TMPDIR/build && make test", "make test"),
+    # docker.
+    ("sudo -u root docker run -p 8080:80 nginx:1.25", "docker run -p <port>:<port> nginx:1.25"),
+    ("docker logs 3f2a9c1b-1234-4abc-9def-0123456789ab", "docker logs <uuid>"),
+    (
+        "docker compose -f /Users/z/app/db/compose.yml up -d",
+        "docker compose -f db/compose.yml up -d",
+    ),
+    ("docker exec 4f2a9c1b7e3d psql -c 'select 1'", "docker exec <hash> psql -c <str:7859126b>"),
+    # uv and pip.
+    ("uv sync --all-extras", "uv sync --all-extras"),
+    ("uv add 'httpx>=0.27'", "uv add httpx>=0.27"),
+    ("pip install -q requests==2.32.3", "pip install requests==2.32.3"),
+    ("nice -n 10 pip3 install -r requirements.txt", "pip install -r requirements.txt"),
+    # git.
+    ("git commit -m 'fix the thing'", "git commit -m <str:9ed50420>"),
+    ("git show 4f2a9c1b7e3d", "git show <hash>"),
+    ("git log --oneline -20", "git log --oneline -20"),
+    ("git -C /Users/z/other status", "git -C <path> status"),
+    # curl with ports.
+    ("curl -s http://localhost:8000/health", "curl -s http://localhost:<port>/health"),
+    ("curl -sS 127.0.0.1:5173/api/users | jq .", "curl -sS 127.0.0.1:<port>/api/users"),
+    # Temp paths, timestamps, quoted code.
+    ("ls /tmp/pytest-of-z/abc", "ls <tmp>"),
+    ("ls /private/var/folders/xy/T/tmp1 -la", "ls <tmp> -la"),
+    ("journalctl --since 2026-12-19T10:00:00Z", "journalctl --since <time>"),
+    ("python scripts/report.py --at 1766140800", "python scripts/report.py --at <time>"),
+    ("python -c 'import sys; print(sys.version)'", "python -c <str:1e790a33>"),
+    ("uvicorn app:main --port=8002", "uvicorn app:main --port=<port>"),
+    ("ls ~/projects/x", "ls <path>"),
+    # Nothing but plumbing: the last command stays; a quote that never closes has no key.
+    ("cat x.log | grep ERROR", "cat x.log"),
+    ("cd /Users/z/app", "cd ."),
+    ("echo 'unbalanced", UNPARSED),
+]
+
+
+@pytest.mark.parametrize(("command", "key"), KEYS)
+def test_command_key(command: str, key: str) -> None:
+    assert command_key(command, PROJECT) == key
+
+
+def test_there_are_at_least_forty_cases() -> None:
+    assert len(KEYS) >= 40
+
+
+SAME = [
+    ("pytest tests/a.py -x", "pytest tests/a.py -x -q"),
+    ("uv run pytest tests/a.py", "cd /Users/z/app && pytest tests/a.py 2>&1 | tail -5"),
+    ("curl localhost:3000/health", "curl localhost:8000/health"),
+    ("npm run build", "NODE_ENV=production npm run build | tee build.log"),
+    ("cargo test --color=never", "timeout 60 cargo test"),
+    ("git show 0a1b2c3d", "git show 9f8e7d6c5b"),
+]
+DIFFERENT = [
+    ("pytest tests/a.py", "pytest tests/b.py"),
+    ("pytest tests/a.py::test_x", "pytest tests/a.py::test_y"),
+    ("npm run build", "npm run test"),
+    ("make lint", "make test"),
+    ("cargo test -p a", "cargo test -p b"),
+    ("pip install foo", "pip install bar"),
+    # Quoted targets stay apart: each becomes a digest of its own text.
+    ("pytest -k 'auth or login'", "pytest -k 'not slow'"),
+    ('jest -t "renders header"', 'jest -t "submits form"'),
+    ('bash -c "pytest tests/a.py"', 'bash -c "pytest tests/b.py"'),
+]
+
+
+@pytest.mark.parametrize(("first", "second"), SAME)
+def test_retries_of_one_check_share_a_key(first: str, second: str) -> None:
+    assert command_key(first, PROJECT) == command_key(second, PROJECT)
+
+
+@pytest.mark.parametrize(("first", "second"), DIFFERENT)
+def test_different_checks_keep_different_keys(first: str, second: str) -> None:
+    assert command_key(first, PROJECT) != command_key(second, PROJECT)
+
+
+def test_a_configured_runner_is_the_main_command() -> None:
+    """The key names the command whose result `is_test` and the exit code carry."""
+    assert command_key("make check && git status") == "git status"
+    assert command_key("make check && git status", extra_patterns=[r"make check"]) == "make check"
+
+
+def test_without_a_project_every_absolute_path_is_a_placeholder() -> None:
+    assert command_key("pytest /Users/z/app/tests/a.py") == "pytest <path>"
+
+
+def test_a_key_is_bounded_after_it_is_scrubbed() -> None:
+    """MIT-983: a token straddling the cut is redacted whole, never kept as a prefix."""
+    token = "ghp_" + "t" * 36
+    command = "pytest " + "a" * (MAX_KEY_LENGTH - 20) + " " + token
+    key = command_key(command)
+    assert len(cut_words(scrub(key), MAX_KEY_LENGTH)) <= MAX_KEY_LENGTH
+    assert "ghp_" not in cut_words(scrub(key), MAX_KEY_LENGTH)
+    assert "ghp_" in key[:MAX_KEY_LENGTH]  # cutting first would have kept the token's prefix
+    run = {"key": key, "key_version": 2, "description": "x " * 999 + token}
+    shared = shared_command_run(run, "full_trace", b"k")
+    assert "ghp_" not in str(shared)
+
+
+def test_cutting_drops_the_word_the_cut_splits() -> None:
+    assert cut_words("pytest tests/a.py", 10) == "pytest"
+    assert cut_words("pytest tests/a.py", 6) == "pytest"
+    assert cut_words("pytest tests/a.py", 7) == "pytest"
+    assert cut_words("pytest", 50) == "pytest"
+
+
+# Credentials become placeholders before anything reads the key (MIT-983).
+CREDENTIALS = [
+    ("mysql -u root -phunter2 shop", "mysql -u root -p<secret> shop"),
+    ("mysqldump -psecret shop", "mysqldump -p<secret> shop"),
+    ("psql --password hunter2 shop", "psql --password <secret> shop"),
+    ("psql --password='two words' shop", "psql --password=<secret> shop"),
+    ("mytool --api-key abc123 run", "mytool --api-key <secret> run"),
+    ("curl -u jdoe:hunter2 https://api.acme.dev/x", "curl -u <credentials> https://api.acme.dev/x"),
+    ("curl --user=jdoe:hunter2 https://acme.dev", "curl --user=<credentials> https://acme.dev"),
+    ("sshpass -p hunter2 ssh deploy@acme", "sshpass -p <secret> ssh deploy@acme"),
+    ("sshpass -phunter2 ssh deploy@acme", "sshpass -p<secret> ssh deploy@acme"),
+    ("PGPASSWORD=hunter2 psql shop", "psql shop"),
+    ("docker run -e PGPASSWORD=hunter2 postgres", "docker run -e PGPASSWORD=<secret> postgres"),
+    ("psql postgres://jdoe:hunter2@db:5432/shop", "psql postgres://<credentials>@db:<port>/shop"),
+    ("git clone https://jdoe:tok@github.com/a/b", "git clone https://<credentials>@github.com/a/b"),
+]
+
+
+@pytest.mark.parametrize(("command", "key"), CREDENTIALS)
+def test_credentials_become_placeholders(command: str, key: str) -> None:
+    assert command_key(command, PROJECT) == key
+    for secret in ("hunter2", "abc123", "two words", "jdoe:", ":tok"):
+        assert secret not in command_key(command, PROJECT, secret=b"k")
+
+
+def test_flags_that_take_no_credential_keep_their_values() -> None:
+    assert command_key("mkdir -p build") == "mkdir -p build"
+    assert command_key("git add -u src") == "git add -u src"
+    assert command_key("git log --author=jdoe") == "git log --author=jdoe"
+
+
+def test_a_quoted_secret_is_digested_with_this_installs_secret() -> None:
+    """MIT-983: an unkeyed digest of a quoted password could be confirmed by hashing guesses."""
+    command = "mytool login 'correct horse'"
+    ours, theirs = command_key(command, secret=b"ours"), command_key(command, secret=b"theirs")
+    assert ours != theirs
+    assert ours == command_key(command, secret=b"ours")  # retries still share a key
+    assert hashlib.sha256(b"correct horse").hexdigest()[:8] not in ours
+
+
+@pytest.mark.parametrize("root", ["/", "/Users", "/home", "/Users/"])
+def test_a_root_shallower_than_a_home_is_no_project(root: str) -> None:
+    """MIT-983: relative to `/Users`, `/Users/jdoe/x` became `jdoe/x`, which no scrubber knew."""
+    assert command_key("pytest /Users/jdoe/app/a.py", root) == "pytest <path>"
+    assert command_key("pytest /home/jdoe/app/a.py", root) == "pytest <path>"
+
+
+def test_a_home_directory_is_still_a_project() -> None:
+    assert command_key("pytest /Users/jdoe/a.py", "/Users/jdoe") == "pytest a.py"
+
+
+GATED = [
+    ("npm run build", "npm run"),
+    ("pytest tests/a.py", "pytest"),
+    ("ssh db-prod uptime", "ssh"),  # a host is never kept as a subcommand
+    ("psql shop", "psql"),
+    ("git -C <path> status", "git"),
+    ("make deploy-acme", "make"),
+]
+
+
+@pytest.mark.parametrize(("key", "kept"), GATED)
+def test_outside_full_trace_a_key_keeps_its_program_and_a_keyed_hash(key: str, kept: str) -> None:
+    run = {"key": key, "key_version": 2, "description": "d", "description_sha256": "0" * 64}
+    shared = shared_command_run(run, "entry", b"k")
+    assert shared == {"key": f"{kept} <args:{keyed_hash(key, b'k')[:16]}>", "key_version": 2}
+    assert shared_command_run(shared, "entry", b"server") == shared  # client, then server
+
+
+FORGED = [
+    ("psql hunter2 <args:0123456789abcdef>", "psql"),  # psql has no subcommands
+    ("git " + "a" * 60 + " <args:0123456789abcdef>", "git"),  # too long for a subcommand
+    ("x" * 100 + " <args:0123456789abcdef>", ""),  # not program-shaped
+    ("ghp_" + "t" * 36 + " <args:0123456789abcdef>", ""),  # a token, scrubbed away
+]
+
+
+@pytest.mark.parametrize(("key", "kept"), FORGED)
+def test_a_key_only_shaped_like_a_gated_one_is_gated_again(key: str, kept: str) -> None:
+    """MIT-983: two arbitrary words before `<args:...>` passed through untouched."""
+    shared = shared_command_run({"key": key, "key_version": 2}, "entry", b"k")
+    assert shared["key"] == " ".join([*kept.split(), f"<args:{keyed_hash(key, b'k')[:16]}>"])
+    assert shared_command_run(shared, "entry", b"server") == shared
+
+
+def test_full_trace_keeps_the_key_readable_and_drops_an_old_unkeyed_digest() -> None:
+    old = {"key": "pytest -k <str:f625cc34> /Users/jdoe/a.py", "key_version": 1}
+    assert (
+        shared_command_run(old, "full_trace", b"k")["key"] == "pytest -k <str> /Users/<user>/a.py"
+    )
+    new = {"key": "pytest -k <str:12698a05>", "key_version": 2}
+    assert shared_command_run(new, "full_trace", b"k") == new
+
+
+def test_a_thousand_keys_take_under_fifty_milliseconds() -> None:
+    """Bash hooks run on every command; the key must stay cheap."""
+    commands = [command for command, _ in KEYS]
+    batch = (commands * (1000 // len(commands) + 1))[:1000]
+    timings = []
+    for _ in range(3):  # the best of three, so one GC pause or busy moment doesn't fail it
+        start = time.perf_counter()
+        for command in batch:
+            command_key(command, PROJECT)
+        timings.append(time.perf_counter() - start)
+    assert min(timings) < 0.050

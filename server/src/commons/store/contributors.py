@@ -14,15 +14,16 @@ SELECT e.id, e.symptom, e.status::text AS status, e.created_at, e.human_reviewed
         ORDER BY r.created_at DESC LIMIT 1) AS last_decision,
        (SELECT r.reason FROM reviews r WHERE r.entry_id = e.id
         ORDER BY r.created_at DESC LIMIT 1) AS last_reason,
-       (SELECT count(*) FROM counted_retrievals r WHERE r.entry_id = e.id
+       (SELECT count(*) FROM counted_retrievals r WHERE r.entry_id = e.id AND r.injected
         AND r.created_at > now() - interval '30 days') AS retrievals_30d,
        (SELECT count(*) FROM counted_outcomes o JOIN counted_retrievals r
-        ON r.id = o.retrieval_id WHERE r.entry_id = e.id AND o.used IN ('yes', 'partial'))
-        AS used,
+        ON r.id = o.retrieval_id WHERE r.entry_id = e.id AND r.injected
+        AND o.used IN ('yes', 'partial')) AS used,
        (SELECT count(*) FROM counted_outcomes o JOIN counted_retrievals r
-        ON r.id = o.retrieval_id WHERE r.entry_id = e.id AND o.used IN ('yes', 'partial')
+        ON r.id = o.retrieval_id WHERE r.entry_id = e.id AND r.injected
+        AND o.used IN ('yes', 'partial')
         AND o.outcome = ANY(%(success)s::outcome_kind[])) AS worked
-FROM entries e WHERE e.created_by = %(reporter)s
+FROM entries e WHERE e.created_by = %(reporter)s AND e.deleted_at IS NULL
 ORDER BY e.created_at DESC LIMIT %(limit)s
 """
 
@@ -58,11 +59,13 @@ def news_since(conn: Connection, reporter_id: UUID, since: datetime) -> tuple[in
         " WHERE e.created_by = %(me)s AND r.decision = 'approve' AND r.created_at > %(since)s), "
         "(SELECT count(*) FROM counted_outcomes o JOIN counted_retrievals r "
         " ON r.id = o.retrieval_id JOIN entries e ON e.id = r.entry_id "
-        " WHERE e.created_by = %(me)s AND r.reporter_id <> %(me)s AND o.used IN ('yes', 'partial') "
+        " WHERE e.created_by = %(me)s AND r.reporter_id <> %(me)s AND r.injected "
+        " AND o.used IN ('yes', 'partial') "
         " AND r.created_at > %(since)s), "
         "(SELECT count(*) FROM counted_outcomes o JOIN counted_retrievals r "
         " ON r.id = o.retrieval_id JOIN entries e ON e.id = r.entry_id "
-        " WHERE e.created_by = %(me)s AND r.reporter_id <> %(me)s AND o.used IN ('yes', 'partial') "
+        " WHERE e.created_by = %(me)s AND r.reporter_id <> %(me)s AND r.injected "
+        " AND o.used IN ('yes', 'partial') "
         " AND o.outcome = ANY(%(success)s::outcome_kind[]) AND r.created_at > %(since)s)",
         {"me": reporter_id, "since": since, "success": list(SUCCESS_OUTCOMES)},
     ).fetchone()

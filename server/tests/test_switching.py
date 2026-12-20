@@ -177,10 +177,11 @@ def test_import_sends_new_local_entries_through_review_and_skips_the_rest(
 
     assert "1 sent" in capsys.readouterr().out
     row = db.execute(
-        "SELECT e.status::text, e.imported_from->>'local_entry_id', m.name FROM entries e "
-        "JOIN models m ON m.id = e.created_by_model WHERE e.symptom LIKE 'importnew%'"
+        "SELECT e.status::text, e.imported_from->>'local_entry_id', m.name, e.source::text "
+        "FROM entries e JOIN models m ON m.id = e.created_by_model "
+        "WHERE e.symptom LIKE 'importnew%'"
     ).fetchone()
-    assert row == ("pending", str(new), "claude-opus-5-5")
+    assert row == ("pending", str(new), "claude-opus-5-5", "import")
 
 
 def test_the_store_field_still_names_local_for_local_sessions(server: FastMCP) -> None:

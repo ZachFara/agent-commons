@@ -21,6 +21,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from commons.mcp.server import build_server
+from commons.service import hook_client
 from commons.store.connection import Connection
 from commons.store.migrate import apply_migrations
 from commons.store.reporters import upsert_reporter
@@ -38,6 +39,11 @@ def no_machine_identity(
     isolated = tmp_path_factory.mktemp("machine")
     monkeypatch.setenv("COMMONS_CONFIG", str(isolated / "config.json"))
     monkeypatch.setenv("COMMONS_STATE_DIR", str(isolated / "state"))
+    # The fallback on a miss (MIT-966) calls out only with a summarizer key: never in tests.
+    for key in ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    # Nor the client's background download of the registries' lists (MIT-1003).
+    monkeypatch.setattr(hook_client, "launch_registry_refresh", lambda: None)
 
 
 @pytest.fixture(scope="session")

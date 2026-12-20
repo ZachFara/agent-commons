@@ -17,11 +17,21 @@ def database_url() -> str:
     return os.environ.get("COMMONS_DATABASE_URL", DEFAULT_DATABASE_URL)
 
 
-def connect() -> Connection:
-    """Open a connection to the configured database, or raise StoreUnavailableError."""
+def database_label() -> str:
+    """Name the configured database as `<name> on <host>`, never with its user or password."""
     try:
-        return psycopg.connect(database_url())
+        params = conninfo_to_dict(database_url())
+    except psycopg.ProgrammingError:
+        return "from an unreadable COMMONS_DATABASE_URL"
+    return f"{params.get('dbname', '?')} on {params.get('host', '?')}"
+
+
+def connect(url: str | None = None) -> Connection:
+    """Open a connection to `url` or the configured database, or raise StoreUnavailableError."""
+    url = url or database_url()
+    try:
+        return psycopg.connect(url)
     except psycopg.OperationalError as error:
-        host = conninfo_to_dict(database_url()).get("host", "?")
+        host = conninfo_to_dict(url).get("host", "?")
         msg = f"Can't reach the database at {host}. Is Postgres running? (`make db`)"
         raise StoreUnavailableError(msg) from error

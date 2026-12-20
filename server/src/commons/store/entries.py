@@ -5,7 +5,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from commons.domain.entries import Proposal
+from commons.domain.entries import TRIGGER_OF_SOURCE, Proposal
 from commons.domain.errors import NotFoundError
 from commons.store.connection import Connection
 from commons.store.rows import returned_id
@@ -23,9 +23,10 @@ def insert_entry(
 ) -> UUID:
     """Insert a pending entry and return its id."""
     cursor = conn.execute(
-        "INSERT INTO entries (symptom, environment, cause, fix, repro, domains, task_id, "
-        "created_by, created_by_model, redaction_report, prompt_version_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        "INSERT INTO entries (symptom, environment, cause, fix, repro, domains, "
+        "failed_approaches, source, trigger_type, task_id, created_by, created_by_model, "
+        "redaction_report, prompt_version_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (
             proposal.symptom,
             Jsonb(proposal.environment),
@@ -33,6 +34,9 @@ def insert_entry(
             proposal.fix,
             proposal.repro,
             list(proposal.domains),
+            list(proposal.failed_approaches),
+            proposal.source,
+            TRIGGER_OF_SOURCE[proposal.source],
             proposal.task_id,
             created_by,
             created_by_model,
@@ -41,6 +45,26 @@ def insert_entry(
         ),
     )
     return returned_id(cursor.fetchone())
+
+
+def set_derived(
+    conn: Connection, entry_id: UUID, anchors: list[dict[str, str | None]], signature: str | None
+) -> None:
+    """Store what code derives from the entry's text: its anchors and error signature hash."""
+    conn.execute(
+        "UPDATE entries SET anchors = %s, error_signature_hash = %s WHERE id = %s",
+        (Jsonb(anchors), signature, entry_id),
+    )
+
+
+def derivable_entries(conn: Connection) -> list[dict[str, Any]]:
+    """Every entry that still has its text, with what is derived from it, locked for an update."""
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            "SELECT id, symptom, fix, environment, anchors, error_signature_hash FROM entries "
+            "WHERE deleted_at IS NULL ORDER BY created_at, id FOR UPDATE"
+        )
+        return cursor.fetchall()
 
 
 def approved_fixes(conn: Connection) -> list[str]:
@@ -84,10 +108,13 @@ def scan_row(conn: Connection, entry_id: UUID) -> dict[str, Any]:
 
 _SCAN_COLUMNS = (
     "SELECT id, status::text AS status, symptom, environment, cause, fix, repro, domains, "
-    "task_id, risk_report, provisional AND NOT human_reviewed AS unreviewed FROM entries e "
+    "task_id, failed_approaches, risk_report, provisional AND NOT human_reviewed AS unreviewed "
+    "FROM entries e "
 )
 _SCANNABLE = (
-    _SCAN_COLUMNS + "WHERE e.status = 'pending' OR {searchable} ORDER BY created_at, id"
+    _SCAN_COLUMNS
+    + "WHERE (e.status = 'pending' AND e.deleted_at IS NULL) OR {searchable} "
+    + "ORDER BY created_at, id"
 ).replace("{searchable}", _SEARCHABLE)
 _SCANNABLE_LOCKED = _SCANNABLE + " FOR UPDATE"
 
@@ -112,7 +139,8 @@ def importable_entries(conn: Connection, statuses: list[str]) -> list[dict[str, 
             "SELECT e.id, e.symptom, e.environment, e.cause, e.fix, e.repro, e.domains, "
             "e.status::text, e.created_at, m.name FROM entries e "
             "JOIN models m ON m.id = e.created_by_model "
-            "WHERE e.status::text = ANY(%s) AND e.status <> 'rejected' AND {} "
+            "WHERE e.status::text = ANY(%s) AND e.status <> 'rejected' AND e.deleted_at IS NULL "
+            "AND {} "
             "ORDER BY e.created_at"
         ).format(WRITTEN_HERE),
         (statuses,),

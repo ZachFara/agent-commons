@@ -101,11 +101,12 @@ jobs:
           if ! gcloud storage ls "gs://$BUCKET/monthly/$(date -u +%Y-%m)-*" >/dev/null 2>&1; then
             gcloud storage cp commons.dump.age counts.json "gs://$BUCKET/monthly/$stamp/"
           fi
-      - name: Apply retention
+      - name: Apply retention and refresh the public package list
         run: |
           URL="$(gcloud secrets versions access latest --secret agent-commons-production-database-url)"
           echo "::add-mask::$URL"
           COMMONS_DATABASE_URL="$URL" uv run commons retain
+          COMMONS_DATABASE_URL="$URL" uv run commons admin refresh-packages
 
   drill:
     needs: backup
@@ -179,6 +180,12 @@ jobs:
           "$PG/pg_restore" --no-owner --no-privileges --exit-on-error -d "$SCRATCH" commons.dump
           uv run python tools/backup_counts.py compare "$SCRATCH" counts.json
           COMMONS_DATABASE_URL="$SCRATCH" uv run commons migrate
+      # Decision 2026-12-19-MIT-968-deletion: a restore re-applies deletions made since the dump.
+      - name: Re-apply production's deletions
+        run: |
+          BACKUP_URL="$(gcloud secrets versions access latest --secret agent-commons-production-backup-url)"
+          echo "::add-mask::$BACKUP_URL"
+          COMMONS_DATABASE_URL="$SCRATCH" uv run commons admin replay-deletions --from "$BACKUP_URL"
 
   # Decision 0028: a failed run emails the owner when the oldest review waits over 3 days.
   review-queue:

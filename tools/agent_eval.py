@@ -8,15 +8,21 @@ Usage:
   uv run python tools/agent_eval.py check [--on-host]     # scenarios fail then pass as designed
   uv run python tools/agent_eval.py run [--scenario NAME ...] [--runs N] [--model MODEL]
                                          [--condition NAME] [--no-hooks] [--concurrency N]
-                                         [--skill]
+                                         [--skill] [--capture]
+  uv run python tools/agent_eval.py pulls [--path mcp|skill ...] [--scenario NAME ...] [--runs N]
+                                           [--condition NAME]
   uv run python tools/agent_eval.py report [--condition NAME ...]
   uv run python tools/agent_eval.py search [--configs N] [--runs N] [--scenario NAME ...]
   uv run python tools/agent_eval.py arms [--scenario NAME ...] [--arm ARM ...] [--runs N]
                                          [--model MODEL ...] [--condition NAME]
-                                         [--store NAME [--seed-wave]]
+                                         [--store NAME [--seed-wave]] [--smoke]
   uv run python tools/agent_eval.py counterfactuals --condition NAME --store NAME
   uv run python tools/agent_eval.py compare --condition NAME
+  uv run python tools/agent_eval.py review-sheet --store NAME  # pending entries, upstream fixes
+  uv run python tools/agent_eval.py screen --scenario TASK [--runs N]  # after `check` passes
   uv run python tools/agent_eval.py effects [--condition NAME]
+  uv run python tools/agent_eval.py flags DIRECTORY        # scan saved GitHub-task transcripts
+  uv run python tools/agent_eval.py clear SESSION --reason TEXT  # count a flagged session again
 
 Sessions use the signed-in Claude Code account (subscription usage, not API billing).
 """
@@ -41,18 +47,20 @@ from typing import TYPE_CHECKING, Any
 import psycopg
 
 from commons.service import agent_text
+from commons.service.reviews import PENDING_LIMIT, pending
 from commons.store.counterfactuals import CounterfactualRun, known_entries, record_run
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))  # the eval package lives under tools/, which isn't installed
 
-from tools.eval import container, repos, runner  # noqa: E402
+from tools.eval import container, github_tasks, holdout, leaks, repos, runner, screen  # noqa: E402
 from tools.eval.scenarios import SCENARIOS  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from tools.eval.model import Scenario
+    from commons.domain.reviews import PendingEntry
+    from tools.eval.model import GitHubTask, Scenario
 
 RESULTS = REPO / ".scratch" / "eval"
 
@@ -124,11 +132,32 @@ def run(args: argparse.Namespace) -> int:
     agent_text.resolve(args.variant)  # fail before starting sessions, not inside each one
     names = args.scenario or sorted(SCENARIOS)
     jobs = [
-        runner.Job(SCENARIOS[name], index, args.variant, skill=args.skill)
+        runner.Job(SCENARIOS[name], index, args.variant, skill=args.skill, capture=args.capture)
         for name in names
         for index in range(1, args.runs + 1)
     ]
     return run_jobs(jobs, args)
+
+
+# Pull paths, each measured with every push path off (MIT-955): the path, and whether its
+# sessions load the skill. The skill reaches Commons through the MCP tools, so `skill` is
+# `mcp` plus the skill. The subagent path waits on MIT-954.
+PULL_PATHS = {"mcp": False, "skill": True}
+KNOWN_ENTRY = sorted(name for name in SCENARIOS if name.startswith("known-"))
+
+
+def pulls(args: argparse.Namespace) -> int:
+    """Run the known-entry scenarios once per pull path, hooks off, as `<condition>-<path>`."""
+    status = 0
+    for path in args.path or list(PULL_PATHS):
+        jobs = [
+            runner.Job(SCENARIOS[name], index, args.variant, skill=PULL_PATHS[path])
+            for name in args.scenario or KNOWN_ENTRY
+            for index in range(1, args.runs + 1)
+        ]
+        condition = {"condition": f"{args.condition}-{path}", "no_hooks": True}
+        status |= run_jobs(jobs, argparse.Namespace(**{**vars(args), **condition}))
+    return status
 
 
 def wording_search(args: argparse.Namespace) -> int:
@@ -161,9 +190,15 @@ def arms(args: argparse.Namespace) -> int:
     """Run each task under each arm: Commons and Context7, Context7, Commons, and blind.
 
     With `--store NAME` the sessions build on an experiment store: with `--seed-wave` they all
-    write into it, otherwise each runs in its own clone of it.
+    write into it, otherwise each runs in its own clone of it. With `--smoke` they are the
+    smoke-test tasks (`SMOKE_TASKS`) under `SMOKE_CONDITION`, which no verdict reads.
     """
-    names = args.scenario or sorted(SCENARIOS)
+    if args.smoke:
+        if args.scenario:
+            print("--smoke runs the smoke-test tasks: name no --scenario", file=sys.stderr)
+            return 2
+        args = argparse.Namespace(**{**vars(args), "condition": SMOKE_CONDITION})
+    names = (github_tasks.SMOKE_TASKS if args.smoke else args.scenario) or sorted(SCENARIOS)
     chosen = args.arm or list(runner.ARMS)
     models = args.model or ["sonnet"]
     jobs = plan_arms(names, chosen, args.runs, models)
@@ -230,7 +265,7 @@ def plan_configs(named: list[str] | None, count: int, seed: int) -> list[str]:
 
 def finished(transcripts: Path, condition: str, job: runner.Job) -> bool:
     """Whether a job already has a clean result for the same text, skill and arm (`--resume`)."""
-    path = transcripts / f"{condition}-{job.scenario.name}-{job.index}.json"
+    path = transcripts / f"{runner.stem(condition, job.scenario.name, job.index)}.json"
     if not path.exists():
         return False
     saved = json.loads(path.read_text(encoding="utf-8"))
@@ -240,6 +275,7 @@ def finished(transcripts: Path, condition: str, job: runner.Job) -> bool:
         and saved.get("model", "") in {job.model, ""}
         and saved.get("skill", False) == job.skill
         and saved.get("arm", "commons") == job.arm  # results from before arms ran the commons
+        and saved.get("capture", False) == job.capture
     )
 
 
@@ -285,16 +321,127 @@ def run_jobs(jobs: list[runner.Job], args: argparse.Namespace) -> int:
     ):
         append_ledger([result])
         results.append(result)
-    failed = sum(bool(r.failures(SCENARIOS[r.scenario])) for r in results)
+    # A session flagged as a possible leak is held out of every count until it is cleared.
+    kept = [r for r in results if counted(asdict(r))]
+    failed = sum(bool(r.failures(SCENARIOS[r.scenario])) for r in kept)
     cost = sum(r.cost_usd for r in results)
     errors = sum(r.error is not None for r in results)
     print(
-        f"\n{len(results)} sessions, {failed} missed expectations, {errors} errored; "
+        f"\n{len(results)} sessions, {failed} missed expectations, {errors} errored, "
+        f"{len(results) - len(kept)} held as possible leaks; "
         f"API-equivalent cost ${cost:.2f}; results in {transcripts}"
     )
-    for line in passing_tokens([asdict(r) for r in results if r.error is None]):
+    for line in passing_tokens([asdict(r) for r in kept if r.error is None]):
+        print(line)
+    sessions = [
+        (
+            transcripts / f"{runner.stem(r.condition, r.scenario, r.index)}.jsonl",
+            [asdict(flag) for flag in r.flags],
+        )
+        for r in results
+    ]
+    for line in flag_report(sessions):
         print(line)
     return 1 if errors else 0
+
+
+def flag_report(sessions: list[tuple[Path, list[dict[str, Any]]]]) -> list[str]:
+    """Return the report of flagged sessions: per flag, its level, rule, tool and transcript."""
+    flagged = [(path, found) for path, found in sessions if found]
+    if not flagged:
+        return ["no session flagged"]
+    lines = [
+        (
+            f"{len(flagged)} flagged sessions: a leak isn't counted until cleared "
+            "(`clear SESSION --reason TEXT`); read each transcript"
+        )
+    ]
+    for path, found in flagged:
+        lines += [
+            f"  {flag['level']:<6} {flag['rule']:<12} {flag['tool']:<12} {path}\n"
+            f"         {flag['excerpt']}"
+            for flag in found
+        ]
+    return lines
+
+
+def leaked(row: dict[str, Any]) -> bool:
+    """Whether a ledger line or saved result has a leak-level flag."""
+    return any(flag.get("level") == leaks.LEAK for flag in row.get("flags") or [])
+
+
+def counted(row: dict[str, Any]) -> bool:
+    """Whether a session counts: not marked `invalid`, and no leak flag unless `cleared`."""
+    return not row.get("invalid") and (not leaked(row) or bool(row.get("cleared")))
+
+
+def flags(args: argparse.Namespace) -> int:
+    """Scan a directory's saved GitHub-task transcripts again and print the flag report."""
+    directory = Path(args.directory)
+    if not directory.is_dir():
+        print(f"no directory {directory}", file=sys.stderr)
+        return 2
+    sessions = []
+    for transcript in sorted(directory.glob("*.jsonl")):
+        task = transcript_task(transcript)
+        if task is not None:
+            calls = runner.tool_uses(runner.read_transcript(transcript))
+            found = leaks.scan(calls, task, leaks.distribution(task, None))
+            sessions.append((transcript, [asdict(flag) for flag in found]))
+    print(f"{len(sessions)} GitHub-task transcripts scanned in {directory}")
+    for line in flag_report(sessions):
+        print(line)
+    return 0
+
+
+def transcript_task(transcript: Path) -> "GitHubTask | None":
+    """Return the GitHub task of a saved transcript, by its result; None for any other."""
+    saved = transcript.with_suffix(".json")
+    if not saved.is_file():
+        return None
+    scenario = SCENARIOS.get(str(json.loads(saved.read_text(encoding="utf-8")).get("scenario")))
+    return scenario.repo if scenario is not None else None
+
+
+def clear(args: argparse.Namespace) -> int:
+    """Count a session flagged as a leak again, after a human read its transcript.
+
+    The ledger stays append-only: a line `{"clears": SESSION, "reason": ...}`, which also names
+    the session's condition, scenario and run, marks the latest earlier line of that session
+    `cleared` when the ledger is read: the one whose transcript is on disk. The saved result is
+    marked too, for `report`.
+    """
+    reason = " ".join(args.reason.split())
+    rows = [row for row in _ledger_lines() if session_name(row) == args.session]
+    if not reason:
+        print("say why the session is cleared: --reason TEXT", file=sys.stderr)
+        return 2
+    if not rows or not leaked(rows[-1]):
+        print(f"the latest ledger line of {args.session} has no leak flag", file=sys.stderr)
+        return 2
+    record = {
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "clears": args.session,
+        **{key: rows[-1][key] for key in ("condition", "scenario", "run")},
+        "reason": reason,
+    }
+    with LEDGER.open("a", encoding="utf-8") as ledger:
+        ledger.write(json.dumps(record) + "\n")
+    mark_cleared(RESULTS / str(rows[-1]["condition"]) / f"{args.session}.json", reason)
+    print(f"cleared {args.session}: {reason}")
+    return 0
+
+
+def mark_cleared(saved: Path, reason: str) -> None:
+    """Mark a saved result `cleared`, if it is still there."""
+    if saved.is_file():
+        result = json.loads(saved.read_text(encoding="utf-8"))
+        saved.write_text(json.dumps({**result, "cleared": reason}, indent=1), encoding="utf-8")
+
+
+def session_name(row: dict[str, Any]) -> str:
+    """Return the session a ledger line records, as its transcript's stem."""
+    return runner.stem(str(row["condition"]), str(row["scenario"]), int(row["run"]))
 
 
 def passing_tokens(rows: list[dict[str, Any]]) -> list[str]:
@@ -350,11 +497,26 @@ def append_ledger(results: list[runner.Result]) -> None:
                 "wall_clock_seconds": result.wall_clock_seconds,
                 "retrievals": [asdict(retrieval) for retrieval in result.retrievals],
                 # Never the whole patch: it stays next to the transcript (`runner.save_result`).
-                "patch_excerpt": runner.patch_excerpt(result.patch),
+                "patch_excerpt": runner.excerpt(result.patch),
                 "patch_truncated": result.patch_truncated,
                 "patch_hash": result.patch_hash,
                 "repeat": result.repeat,
+                "grader_version": result.grader_version,
+                "flags": [asdict(flag) for flag in result.flags],
+                "task_ids": result.task_ids,
             }
+            if result.capture:  # the forks' outcomes beside the agent's own proposals (MIT-947)
+                line["captures"] = [
+                    {
+                        "status": c.status,
+                        "proposals": len(c.proposals),
+                        "good_proposals": sum(
+                            p.on_topic and p.cause_right and p.pinned for p in c.proposals
+                        ),
+                        "cost": c.cost,
+                    }
+                    for c in result.captures
+                ]
             ledger.write(json.dumps(line) + "\n")
 
 
@@ -364,26 +526,29 @@ def by_variant() -> int:
         print("no trials logged yet")
         return 0
     lines = _ledger_lines()
-    # A line marked `invalid` stays in the ledger as a record but is never counted.
-    rows = [row for row in lines if not row.get("invalid")]
-    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    # A line marked `invalid`, or flagged as a leak and not cleared, stays in the ledger as a
+    # record but is never counted.
+    rows = [row for row in lines if counted(row)]
+    groups: dict[tuple[str, str, str, str, int], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         # The text fingerprint covers the server's text only, so the skill is its own group,
-        # and a line from before arms ran with the commons alone.
+        # and a line from before arms ran with the commons alone. Each grader version is its
+        # own group too, so no `good` figure mixes two graders.
         variant = f"{row['variant']}+skill" if row.get("skill") else row["variant"]
-        groups[(row.get("arm", "commons"), variant, row["text"], row["trigger"])].append(row)
+        arm = row.get("arm", "commons")
+        groups[(arm, variant, row["text"], row["trigger"], grader_version(row))].append(row)
     if skipped := len(lines) - len(rows):
-        print(f"({skipped} trials marked invalid are not counted)")
+        print(f"({skipped} trials marked invalid or held as possible leaks are not counted)")
     print(
         f"{'arm':<8} {'variant':<10} {'text':<13} {'trigger':<18} {'n':>3} "
-        f"{'search':>7} {'propose':>8} {'good':>5} {'fixed':>6}"
+        f"{'search':>7} {'propose':>8} {'good':>5} {'fixed':>6} {'grader':>6}"
     )
-    for (arm, variant, text, trigger), group in sorted(groups.items()):
+    for (arm, variant, text, trigger, version), group in sorted(groups.items()):
         good = sum(int(r["good_proposals"]) for r in group)
         print(
             f"{arm:<8} {variant:<10} {text:<13} {trigger:<18} {len(group):>3} "
             f"{_rate(group, 'searched'):>7} {_rate(group, 'proposed'):>8} {good:>5} "
-            f"{_rate(group, 'tests_pass'):>6}"
+            f"{_rate(group, 'tests_pass'):>6} {f'v{version}':>6}"
         )
     for line in passing_tokens(rows):
         print(line)
@@ -391,13 +556,32 @@ def by_variant() -> int:
 
 
 def _ledger_lines() -> list[dict[str, Any]]:
-    return [json.loads(line) for line in LEDGER.read_text(encoding="utf-8").splitlines() if line]
+    """Return the ledger's session lines, with `cleared` set where a clearing line says.
+
+    A clearing line clears one session line: the latest before it with that stem. A condition
+    run again reuses its stems (and overwrites their transcripts), so an older line of the same
+    stem is another session that nobody read, and stays held.
+    """
+    if not LEDGER.exists():
+        return []
+    sessions: list[dict[str, Any]] = []
+    for row in (
+        json.loads(line) for line in LEDGER.read_text(encoding="utf-8").splitlines() if line
+    ):
+        if "clears" not in row:
+            sessions.append(row)
+            continue
+        earlier = [r for r in sessions if session_name(r) == row["clears"]]
+        if earlier:
+            earlier[-1]["cleared"] = row["reason"]
+    return sessions
 
 
 def effects(args: argparse.Namespace) -> int:
     """Pool a wording search by option and model: each session counts for every option it showed.
 
     Configs are ranked by their worse model, since the text has to work for every model.
+    Each grader version is pooled and ranked on its own, never with another.
     """
     rows = [
         row
@@ -405,11 +589,19 @@ def effects(args: argparse.Namespace) -> int:
         if row["condition"] == args.condition
         and row["variant"].startswith("w-")
         and row.get("arm", "commons") == "commons"  # Context7 alongside is another treatment
-        and not row.get("invalid")  # kept in the ledger as a record, never counted
+        and counted(row)  # an `invalid` or uncleared leak line is a record, never counted
     ]
     if not rows:
         print(f"no wording trials for condition {args.condition}")
         return 0
+    for version, graded in by_grader(rows).items():
+        print(f"== {args.condition}: {len(graded)} sessions, grader v{version}")
+        _effects_of(graded)
+    return 0
+
+
+def _effects_of(rows: list[dict[str, Any]]) -> None:
+    """Print the per-option and per-config lines of one grader version's wording trials."""
     models = sorted({str(row.get("model") or "sonnet") for row in rows})
     print("per option (pooled over every config that showed it)")
     for key, size in agent_text.SURFACES.items():
@@ -426,7 +618,6 @@ def effects(args: argparse.Namespace) -> int:
 
     for config in sorted(configs, key=worst, reverse=True):
         print(_effect_line(config, [row for row in rows if row["variant"] == config], models))
-    return 0
 
 
 def option_of(variant: str, key: str) -> int:
@@ -498,24 +689,45 @@ HEADER = (
 )
 
 
+def grader_version(row: Row) -> int:
+    """Return the grader version a result was graded by; a result without one is version 1."""
+    return int(row.get("grader_version") or 1)
+
+
+def by_grader(rows: list[Row]) -> dict[int, list[Row]]:
+    """Split results by grader version, so no figure mixes two graders."""
+    groups: dict[int, list[Row]] = defaultdict(list)
+    for row in rows:
+        groups[grader_version(row)].append(row)
+    return dict(sorted(groups.items()))
+
+
 def report(args: argparse.Namespace) -> int:
-    """Summarize saved results per scenario and condition."""
+    """Summarize saved results per condition, grader version, and scenario."""
     conditions = args.condition or sorted(p.name for p in RESULTS.iterdir() if p.is_dir())
     for condition in conditions:
-        rows: list[Row] = [
+        saved: list[Row] = [
             json.loads(path.read_text(encoding="utf-8"))
             for path in sorted((RESULTS / condition).glob("*.json"))
         ]
-        if not rows:
-            continue
-        print(f"\n== {condition}: {len(rows)} sessions")
-        by_scenario: dict[str, list[Row]] = defaultdict(list)
-        for row in rows:
-            by_scenario[str(row["scenario"])].append(row)
-        print(HEADER)
-        for name, group in sorted(by_scenario.items()):
-            print(f"{name:<26} {_scenario_line(group)}")
+        rows = [row for row in saved if counted(row)]
+        if held := len(saved) - len(rows):
+            print(f"\n({condition}: {held} sessions held as possible leaks are not counted)")
+        for version, graded in by_grader(rows).items():
+            print(f"\n== {condition}: {len(graded)} sessions, grader v{version}")
+            _report_scenarios(graded)
     return 0
+
+
+def _report_scenarios(rows: list[Row]) -> None:
+    by_scenario: dict[str, list[Row]] = defaultdict(list)
+    for row in rows:
+        by_scenario[str(row["scenario"])].append(row)
+    print(HEADER)
+    for name, group in sorted(by_scenario.items()):
+        print(f"{name:<26} {_scenario_line(group)}")
+    for name in sorted(by_scenario.keys() & holdout.RETIRED.keys()):
+        print(f"{name} is retired, not measured: {holdout.RETIRED[name]}")
 
 
 def _scenario_line(group: list[Row]) -> str:
@@ -542,10 +754,8 @@ USED = ("yes", "partial")
 
 
 def condition_rows(condition: str) -> list[Row]:
-    """Return the ledger's counted lines for one condition (a line marked `invalid` is not)."""
-    if not LEDGER.exists():
-        return []
-    return [r for r in _ledger_lines() if r["condition"] == condition and not r.get("invalid")]
+    """Return the ledger's counted lines for one condition (`counted`)."""
+    return [r for r in _ledger_lines() if r["condition"] == condition and counted(r)]
 
 
 def _arm(row: Row) -> str:
@@ -635,6 +845,12 @@ SECONDARY = (("commons", "none"), ("context7", "none"))
 PASS_MARGIN = 0.10  # continue on a pass rate at least 10 points higher...
 TOKEN_MARGIN = 0.80  # ...or tokens per success at least 20% lower...
 PASS_FLOOR = -0.05  # ...with a pass rate no more than 5 points lower
+# Amended 2026-11-11: a same-task set is measured on entries its own tasks wrote, so its
+# verdict can only kill; only the folds can continue. The smoke test never enters a verdict.
+FOLDS_CONDITION = "github-arms"
+SAME_TASK_CONDITION = "github-arms-same-task"  # the same-task set paired with the folds
+SAME_TASK_CONDITIONS = (SAME_TASK_CONDITION, "github-same10")  # github-same10: seeded on itself
+SMOKE_CONDITION = "github-smoke"
 BOOTSTRAP_SEED = 20261107
 BOOTSTRAP_RESAMPLES = 10_000
 HERD = 2  # failed sessions of one task sharing a wrong patch, at least
@@ -654,11 +870,6 @@ class Comparison:
     ratio_high: float
 
 
-def _tokens(row: Row) -> int:
-    """All of a session's tokens: input, cache creation, cache read, and output."""
-    return int(row.get("tokens_in") or 0) + int(row.get("tokens_out") or 0)
-
-
 def task_totals(rows: list[Row], arm: str) -> dict[str, Totals]:
     """Return each task's (sessions, passes, tokens) in one arm."""
     totals: dict[str, Totals] = {}
@@ -668,7 +879,7 @@ def task_totals(rows: list[Row], arm: str) -> dict[str, Totals]:
             totals[str(row["scenario"])] = (
                 sessions + 1,
                 passes + bool(row["tests_pass"]),
-                tokens + _tokens(row),
+                tokens + screen.session_tokens(row),
             )
     return totals
 
@@ -752,6 +963,54 @@ def verdict(comparison: Comparison) -> str:
     return "kill" if no_pass_margin and no_token_margin else "inconclusive"
 
 
+def same_task_verdict(comparison: Comparison) -> str:
+    """Return kill or not decided: a same-task set can only kill, by the fold verdict's rule.
+
+    Its sessions could find entries their own task's sessions wrote, so a win there is inflated
+    and never continues; a loss even with that help still kills.
+    """
+    return "kill" if verdict(comparison) == "kill" else "not decided"
+
+
+def combined_verdict(folds: str, same_task: str) -> str:
+    """Kill if the folds or the same-task set kill; continue only if the folds continue."""
+    if "kill" in {folds, same_task}:
+        return "kill"
+    return "continue" if folds == "continue" else "inconclusive"
+
+
+def condition_verdict(condition: str, comparison: Comparison | None) -> str:
+    """Return the verdict of one condition's primary comparison, by the condition's kind."""
+    if condition == SMOKE_CONDITION:
+        return "none (the smoke test never enters a verdict)"
+    if condition in SAME_TASK_CONDITIONS:
+        return same_task_verdict(comparison) if comparison else "not decided (nothing to compare)"
+    return verdict(comparison) if comparison else "inconclusive (nothing to compare)"
+
+
+def combined_lines(condition: str) -> list[str]:
+    """Return the combined verdict of the folds and the same-task set, per grader version.
+
+    One line per grader version both conditions have counted rows of, printed under either
+    condition's report; none before both have rows.
+    """
+    if condition not in {FOLDS_CONDITION, SAME_TASK_CONDITION}:
+        return []
+    folds = by_grader(condition_rows(FOLDS_CONDITION))
+    same = by_grader(condition_rows(SAME_TASK_CONDITION))
+    lines = []
+    for version in sorted(folds.keys() & same.keys()):
+        fold = compare_arms(folds[version], *PRIMARY)
+        alone = compare_arms(same[version], *PRIMARY)
+        fold_verdict = verdict(fold) if fold else "inconclusive"
+        same_verdict = same_task_verdict(alone) if alone else "not decided"
+        lines.append(
+            f"combined verdict, grader v{version}: {combined_verdict(fold_verdict, same_verdict)} "
+            f"({FOLDS_CONDITION} {fold_verdict}, {SAME_TASK_CONDITION} {same_verdict})"
+        )
+    return lines
+
+
 def _used(row: Row) -> bool:
     return any(r.get("used") in USED for r in row.get("retrievals") or [])
 
@@ -778,8 +1037,8 @@ def herded(rows: list[Row]) -> int:
 def arm_line(arm: str, model: str, rows: list[Row]) -> str:
     """One arm and model: sessions, pass rate, tokens, wall clock, and the commons counts."""
     passes = sum(bool(row["tests_pass"]) for row in rows)
-    per_success = _per_success(sum(_tokens(row) for row in rows), passes)
-    median_tokens = statistics.median(_tokens(row) for row in rows)
+    per_success = _per_success(sum(screen.session_tokens(row) for row in rows), passes)
+    median_tokens = statistics.median(screen.session_tokens(row) for row in rows)
     median_seconds = statistics.median(float(row.get("wall_clock_seconds") or 0) for row in rows)
     line = (
         f"{arm:<9} {model[:16]:<16} {len(rows):>4} {_with_interval(passes, len(rows)):<18} "
@@ -809,12 +1068,31 @@ def _comparison_lines(label: str, comparison: Comparison | None) -> list[str]:
 
 
 def compare(args: argparse.Namespace) -> int:
-    """Print the arms report of one condition: per arm, the comparisons, verdict, and herding."""
+    """Print the arms report of one condition: per arm, the comparisons, verdict, and herding.
+
+    Each grader version gets a report of its own, verdict included, and none is pooled.
+    """
     rows = condition_rows(args.condition)
     if not rows:
         print(f"no trials for condition {args.condition}")
         return 0
-    print(f"== {args.condition}: {len(rows)} sessions")
+    groups = by_grader(rows)
+    if len(groups) > 1:
+        versions = ", ".join(f"v{version}" for version in groups)
+        print(
+            f"{args.condition} holds results of graders {versions}: each is reported on its "
+            "own, with its own verdict, and never pooled"
+        )
+    for version, graded in groups.items():
+        _compare_one(args.condition, version, graded)
+    for line in combined_lines(args.condition):
+        print(line)
+    return 0
+
+
+def _compare_one(condition: str, version: int, rows: list[Row]) -> None:
+    """Print the arms report of one condition's results of one grader version."""
+    print(f"== {condition}: {len(rows)} sessions, grader v{version}")
     print(
         f"{'arm':<9} {'model':<16} {'n':>4} {'pass (95%)':<18} {'tok/success':>12} "
         f"{'median tok':>11} {'median s':>9}  {'search':>7} {'found':>7} {'used':>7} "
@@ -831,7 +1109,9 @@ def compare(args: argparse.Namespace) -> int:
     primary = compare_arms(rows, *PRIMARY)
     for line in _comparison_lines(f"primary: {PRIMARY[0]} vs {PRIMARY[1]}", primary):
         print(line)
-    print(f"verdict: {verdict(primary) if primary else 'inconclusive (nothing to compare)'}")
+    if condition in SAME_TASK_CONDITIONS:
+        print("same-task set: its verdict can only be kill or not decided")
+    print(f"verdict: {condition_verdict(condition, primary)}")
     for treated, control in SECONDARY:
         label = f"secondary: {treated} vs {control}"
         for line in _comparison_lines(label, compare_arms(rows, treated, control)):
@@ -839,7 +1119,6 @@ def compare(args: argparse.Namespace) -> int:
     print("\nherding")
     for line in herding_lines(rows):
         print(line)
-    return 0
 
 
 def herding_lines(rows: list[Row]) -> list[str]:
@@ -854,6 +1133,81 @@ def herding_lines(rows: list[Row]) -> list[str]:
             f"  {arm:<9} {failed} failed{used if runner.has_commons(arm) else ''}; "
             f"share their task's top wrong patch {herded(mine)}/{failed} ({share:.0%})"
         )
+    return lines
+
+
+# ---------------------------------------------------------------- review sheet (the store review)
+REVIEW_STEP = (
+    "Check each fix against its task's upstream fix: reject a workaround with that reason "
+    "(`commons review`), or edit it."
+)
+
+
+def ledger_tasks() -> dict[str, str]:
+    """Map every task id a ledger line records to that line's task (scenario) name."""
+    return {
+        str(task_id): str(row["scenario"])
+        for row in _ledger_lines()
+        for task_id in row.get("task_ids") or []
+    }
+
+
+def review_sheet(args: argparse.Namespace) -> int:
+    """Print a store's pending entries, each next to the upstream fix of the task that wrote it.
+
+    Read only. An entry's task id is matched against the task ids ledger lines record; an entry
+    no line claims, or a line from before task ids were recorded, prints "task unknown".
+    """
+    try:
+        url = runner.local_url(args.store)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
+    try:
+        with psycopg.connect(url) as conn:
+            conn.set_read_only(True)
+            entries = pending(conn)
+            task_of: dict[uuid.UUID, str | None] = dict(
+                conn.execute(
+                    "SELECT id, task_id::text FROM entries WHERE id = ANY(%s)",
+                    ([entry.entry_id for entry in entries],),
+                ).fetchall()
+            )
+    except psycopg.OperationalError:
+        print(f"no experiment store {args.store} on {runner.ADMIN_URL}", file=sys.stderr)
+        return 2
+    for line in sheet_lines(args.store, entries, task_of, ledger_tasks()):
+        print(line)
+    return 0
+
+
+def sheet_lines(
+    store: str,
+    entries: "list[PendingEntry]",
+    task_of: dict[uuid.UUID, str | None],
+    tasks: dict[str, str],
+) -> list[str]:
+    """Return the review sheet: per pending entry, its text and its task's issue and fix."""
+    limit = f" (the first {PENDING_LIMIT})" if len(entries) == PENDING_LIMIT else ""
+    lines = [f"{len(entries)} pending entries in {store}{limit}. {REVIEW_STEP}"]
+    for entry in entries:
+        name = tasks.get(str(task_of.get(entry.entry_id)))
+        scenario = SCENARIOS.get(name) if name else None
+        lines += [
+            "",
+            f"entry {entry.entry_id}",
+            f"  task     {name or 'task unknown'}",
+            f"  symptom  {entry.symptom}",
+            f"  cause    {entry.cause}",
+            f"  fix      {entry.fix}",
+        ]
+        if scenario is not None and scenario.repo is not None:
+            lines += [
+                f"  upstream fix  {scenario.repo.fix_url}",
+                f"  issue         {scenario.repo.issue_url}",
+            ]
+        elif name:
+            lines.append("  no upstream fix: not a GitHub task")
     return lines
 
 
@@ -880,6 +1234,118 @@ def arms_options(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Write every session into the store itself (creating it if needed).",
     )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help=f"Run the smoke-test tasks under condition {SMOKE_CONDITION}, which no verdict reads.",
+    )
+
+
+def arms_report_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    """Add `compare` (the arms report) and `review-sheet` (the store review's sheet)."""
+    commands.add_parser(
+        "compare", help="The arms report: per arm, paired comparisons, verdict, herding."
+    ).add_argument("--condition", required=True)
+    commands.add_parser(
+        "review-sheet", help="A store's pending entries next to their tasks' upstream fixes."
+    ).add_argument("--store", required=True)
+
+
+def screen_task(args: argparse.Namespace) -> int:
+    """Screen a new GitHub task for difficulty, after `check` passes for it.
+
+    Runs the none arm on Sonnet `--runs` times, under a condition no verdict reads, and prints
+    PASS (exit 0), FAIL (exit 1), or REFUSED (exit 2): with fewer than one run or no reference
+    in the ledger it refuses before any session starts, and it refuses a run with an errored
+    or held session.
+    """
+    if args.runs < 1:
+        print(f"REFUSED {args.scenario}: --runs must be at least 1", file=sys.stderr)
+        return 2
+    today = datetime.now(UTC).date().isoformat()
+    reference = screen.reference_median([row for row in _ledger_lines() if counted(row)])
+    if reference is None:
+        for line in screen.report(args.scenario, screen.screen([], reference), today):
+            print(line, file=sys.stderr)
+        return 2
+    before = len(_ledger_lines())
+    jobs = plan_arms([args.scenario], [screen.SCREEN_ARM], args.runs, [screen.SCREEN_MODEL])
+    run_jobs(jobs, args)
+    runs = [
+        row
+        for row in _ledger_lines()[before:]  # the ledger is append-only: this run's lines
+        if row["condition"] == screen.SCREEN_CONDITION and row["scenario"] == args.scenario
+    ]
+    kept = [row for row in runs if counted(row)]
+    if len(kept) < args.runs:
+        print(
+            f"REFUSED {args.scenario}: {len(kept)} of {args.runs} sessions finished and count "
+            "(the others errored or are held as possible leaks); read them, then screen again",
+            file=sys.stderr,
+        )
+        return 2
+    result = screen.screen(kept, reference)
+    for line in screen.report(args.scenario, result, today):
+        print(line)
+    return 0 if result.verdict == "PASS" else 1
+
+
+def screen_options(parser: argparse.ArgumentParser) -> None:
+    """Add the `screen` command's options; the rest of `run_jobs`'s are fixed."""
+    tasks = sorted(name for name, scenario in SCENARIOS.items() if scenario.repo)
+    parser.add_argument("--scenario", required=True, choices=tasks)
+    parser.add_argument("--runs", type=int, default=screen.SCREEN_RUNS)
+    parser.set_defaults(
+        condition=screen.SCREEN_CONDITION,
+        model=screen.SCREEN_MODEL,
+        resume=False,
+        no_hooks=False,
+        concurrency=screen.SCREEN_RUNS,
+    )
+
+
+def run_options(parser: argparse.ArgumentParser) -> None:
+    """Add the `run` command's options."""
+    parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS))
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--condition", default="baseline")
+    parser.add_argument("--no-hooks", action="store_true")
+    parser.add_argument(
+        "--skill",
+        action="store_true",
+        help="Load client/plugin's skill (--plugin-dir), without the plugin's duplicate hooks.",
+    )
+    parser.add_argument(
+        "--resume", action="store_true", help="Skip sessions that already have a clean result."
+    )
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument(
+        "--variant", default="baseline", help="COMMONS_INSTRUCTIONS_VARIANT for the sessions."
+    )
+    parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="After each session, fork it at every recovery its hooks stored (MIT-947).",
+    )
+
+
+def pulls_options(parser: argparse.ArgumentParser) -> None:
+    """Add the `pulls` command's options."""
+    parser.add_argument("--path", action="append", choices=sorted(PULL_PATHS))
+    parser.add_argument("--scenario", action="append", choices=KNOWN_ENTRY)
+    parser.add_argument("--runs", type=int, default=3, help="Pull paths vary run to run.")
+    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--condition", default="pull")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--variant", default="baseline")
+
+
+def clear_options(parser: argparse.ArgumentParser) -> None:
+    """Add the `clear` command's options: which session, and why."""
+    parser.add_argument("session", help="The transcript's stem: <condition>-<task>-<index>.")
+    parser.add_argument("--reason", required=True, help="Why it is no leak.")
 
 
 def main() -> int:
@@ -893,23 +1359,11 @@ def main() -> int:
         action="store_true",
         help="Run GitHub tasks' install and tests on this machine, as you, not in containers.",
     )
-    run_parser = commands.add_parser("run")
-    run_parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS))
-    run_parser.add_argument("--runs", type=int, default=1)
-    run_parser.add_argument("--model", default="sonnet")
-    run_parser.add_argument("--condition", default="baseline")
-    run_parser.add_argument("--no-hooks", action="store_true")
-    run_parser.add_argument(
-        "--skill",
-        action="store_true",
-        help="Load client/plugin's skill (--plugin-dir), without the plugin's duplicate hooks.",
-    )
-    run_parser.add_argument(
-        "--resume", action="store_true", help="Skip sessions that already have a clean result."
-    )
-    run_parser.add_argument("--concurrency", type=int, default=4)
-    run_parser.add_argument(
-        "--variant", default="baseline", help="COMMONS_INSTRUCTIONS_VARIANT for the sessions."
+    run_options(commands.add_parser("run"))
+    pulls_options(
+        commands.add_parser(
+            "pulls", help="Known-entry scenarios with one pull path on and no hooks, per path."
+        )
     )
     search_parser = commands.add_parser(
         "search", help="Balanced random wording configs, each repeated on every scenario."
@@ -940,28 +1394,42 @@ def main() -> int:
     )
     counterfactuals_parser.add_argument("--condition", required=True)
     counterfactuals_parser.add_argument("--store", required=True)
-    compare_parser = commands.add_parser(
-        "compare", help="The arms report: per arm, paired comparisons, verdict, herding."
-    )
-    compare_parser.add_argument("--condition", required=True)
+    arms_report_commands(commands)
     effects_parser = commands.add_parser("effects", help="Pool a wording search by option.")
     effects_parser.add_argument("--condition", default="wording")
-    report_parser = commands.add_parser("report")
-    report_parser.add_argument("--condition", action="append")
+    commands.add_parser("report").add_argument("--condition", action="append")
     commands.add_parser(
         "trials", help="Summarize docs/eval/trials.jsonl per variant and text hash."
+    )
+    commands.add_parser(
+        "flags", help="Scan saved GitHub-task transcripts for leaks and print the report."
+    ).add_argument("directory", help="A results directory, e.g. .scratch/eval/<condition>.")
+    clear_options(
+        commands.add_parser(
+            "clear", help="Count a session flagged as a leak again, after reading its transcript."
+        )
+    )
+    screen_options(
+        commands.add_parser(
+            "screen", help="Screen a new GitHub task for difficulty, after `check` passes for it."
+        )
     )
     args = parser.parse_args()
     commands_by_name: dict[str, Callable[[argparse.Namespace], int]] = {
         "check": lambda args: check(on_host=args.on_host),
         "run": run,
+        "pulls": pulls,
         "trials": lambda _args: by_variant(),
         "search": wording_search,
         "arms": arms,
         "counterfactuals": counterfactuals,
         "compare": compare,
+        "review-sheet": review_sheet,
         "effects": effects,
         "report": report,
+        "flags": flags,
+        "clear": clear,
+        "screen": screen_task,
     }
     return commands_by_name[args.command](args)
 

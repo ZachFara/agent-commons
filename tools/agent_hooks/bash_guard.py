@@ -18,13 +18,14 @@ Denied (exit code 2, reason on stderr):
   `XDG_CONFIG_HOME` assignment on the line. Those assignments are denied before `git commit`,
   `push` and `merge` too, whose hooks a config file may skip; `X+=`, `printf -v X`, `read X`
   and a `source`d file that sets one count as assignments.
-- a Linear issue ID agents don't own (any `MIT-<n>` or `P-MIT-<n>` outside
-  `.agents/owned-issues.txt`) in GitHub-visible text: `git commit` messages (`-m`, `-F`
-  files), `gh pr create|edit|merge` titles, bodies and body files, new branch names (`git
-  switch -c`, `git checkout -b`, `git branch`, `git worktree add -b`), pushed refspecs and the
-  head of `gh pr create` (`--head`, else the current branch). Linear's GitHub integration links
-  a PR to every issue its title, body or head branch names, and moves that issue as the PR
-  opens and merges. `--base` is allowed: Linear doesn't link the base branch.
+- a Cairn issue key agents haven't created or claimed (any `MIT-<n>`, or a `P-MIT-<n>` Linear
+  project reference, outside `.agents/cairn-owned-issues.txt` and `.agents/claimed-issues.txt`) in
+  GitHub-visible text: `git commit` messages (`-m`, `-F` files), `gh pr create|edit|merge`
+  titles, bodies and body files, new branch names (`git switch -c`, `git checkout -b`, `git
+  branch`, `git worktree add -b`), pushed refspecs and the head of `gh pr create` (`--head`,
+  else the current branch). Agents claim one of Zach's tickets by moving it to In Progress
+  (cairn_guard, record_issue); his other tickets stay out of the public repo's history.
+  `--base` is allowed.
 - text the guard can't read: shell substitution (`$(...)`, backticks, `$NAME`) in a title,
   body, message, `--head`, `git push` argument or `gh api graphql` argument; brace or glob
   expansion (`{a,b}`, `{a..b}`, `*`, `?`, `[`) in a pushed refspec or `--head`; an unquoted
@@ -33,6 +34,8 @@ Denied (exit code 2, reason on stderr):
   `gh pr create --fill` or without an explicit title and body; a current branch it can't read
   when that branch is pushed or is the PR head; and a directory (`git -C`, `env -C`, `sudo -D`)
   the shell expands, or, for the wrappers, one that isn't there.
+- Cairn writes through the `taskapp` CLI that cairn_guard wouldn't allow as MCP calls, and every
+  taskapp write it can't map onto one (cairn_guard.check_taskapp); reads pass.
 
 Comments are dropped where bash drops them (strip_comments), then commands are split into
 simple commands on `;`, `&&`, `||`, `|`, newlines and `$(`; each
@@ -62,7 +65,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from tools.agent_hooks import state
+from tools.agent_hooks import cairn_guard, state
 
 # Checked against the whole command, heredoc bodies included.
 CREDENTIALS = (
@@ -151,8 +154,8 @@ MERGE_WITH_VALUE = frozenset(
     | {"--match-head-commit", "-R", "--repo"}
 )
 API_FIELDS = ("-f", "-F", "--field", "--raw-field", "--input")
-# A Linear issue ID, also inside a longer word (`feature/MIT-575-x`). `P-MIT-29` is a project
-# reference, denied like an ID: Linear may link the issue inside it.
+# An issue key, also inside a longer word (`feature/MIT-575-x`). `P-MIT-29` is an old Linear
+# project reference, denied like a key: it names the issue inside it.
 ISSUE_ID = re.compile(r"(?<![a-z])(?:p-)?mit-\d+", re.IGNORECASE)
 # Brace and glob expansion in a branch name or refspec. shlex drops quotes, so quoted text
 # matches too; branch names never hold these (`HEAD@{1}` has no `,` or `..`), and a `*`
@@ -222,6 +225,7 @@ class Shell(NamedTuple):
     expands: bool = False  # an unquoted heredoc substitutes `$...` or backticks into its body
     heredoc_stdin: bool = False  # a heredoc, and no pipe, feeds this simple command's stdin
     sets_git_config: bool = False  # the line, or one wrapping it, sets GIT_CONFIG_VARIABLES
+    agent_type: str = ""  # the hook event's agent_type: cairn_guard gives coders no Cairn writes
 
 
 class SimpleCommand(NamedTuple):
@@ -470,26 +474,26 @@ def has_short_flag(
 
 
 def foreign_ids(texts: Iterable[str]) -> list[str]:
-    """Return the issue IDs in `texts` that are not on the owned list linear_guard uses."""
+    """Return the issue keys in `texts` that agents neither created nor claimed."""
     found = {match.upper() for text in texts for match in ISSUE_ID.findall(text)}
     if not found:
         return []
-    owned = state.owned_issues()
+    owned = state.owned_issues() | state.claimed_issues()
     return sorted(issue for issue in found if issue.lower() not in owned)
 
 
 def check_ids(texts: Iterable[str], where: str) -> str | None:
-    """Deny GitHub-visible text that names an issue agents don't own."""
+    """Deny GitHub-visible text that names an issue agents neither created nor claimed."""
     if not (foreign := foreign_ids(texts)):
         return None
-    advice = "write it without the ID (Linear links PR text to that ticket)"
+    advice = "write it without the ID, or claim the ticket first (set it In Progress in Cairn)"
     if any(issue.startswith("P-") for issue in foreign):
         advice += "; name the project by name"
-    return f"{where} names {', '.join(foreign)}, which agents don't own: {advice}"
+    return f"{where} names {', '.join(foreign)}, which agents haven't created or claimed: {advice}"
 
 
 def check_message(values: list[str], files: list[str], shell: Shell, where: str) -> str | None:
-    """Deny message text the guard can't read, then text that names an issue agents don't own.
+    """Deny message text the guard can't read, then keys agents neither created nor claimed.
 
     `values` are inline texts, `files` the files they are read from (`-` is stdin, which only
     a heredoc may feed). The command line's heredoc bodies are checked with them.
@@ -899,15 +903,22 @@ def check_eval(args: list[str], shell: Shell) -> str | None:
 
 def check_xargs(args: list[str], shell: Shell) -> str | None:
     """Check the command xargs runs."""
-    start = next((i for i, arg in enumerate(args) if arg in {"git", "gh", *SHELLS}), len(args))
+    programs = {"git", "gh", "taskapp", *SHELLS}
+    start = next((i for i, arg in enumerate(args) if arg in programs), len(args))
     if start == len(args):
         return None
     return reason_to_deny(shlex.join(args[start:]), shell.cwd, outer=shell)
 
 
+def check_taskapp(args: list[str], shell: Shell) -> str | None:
+    """Check a Cairn `taskapp` command with cairn_guard's rules."""
+    return cairn_guard.check_taskapp(args, shell.agent_type)
+
+
 PROGRAMS: dict[str, Check] = {
     "git": check_git,
     "gh": check_gh,
+    "taskapp": check_taskapp,
     "eval": check_eval,
     "xargs": check_xargs,
     **dict.fromkeys(SHELLS, check_shell),
@@ -981,7 +992,9 @@ def heredocs(command: str, outer: Shell | None) -> tuple[str, list[str], bool]:
     return text, bodies, expands
 
 
-def reason_to_deny(command: str, cwd: str, outer: Shell | None = None) -> str | None:
+def reason_to_deny(
+    command: str, cwd: str, outer: Shell | None = None, agent_type: str = ""
+) -> str | None:
     """Return why a Bash command is denied, or None if it is allowed.
 
     `outer` is the command line a wrapper (`bash -c`, a heredoc fed to a shell) runs this in.
@@ -993,7 +1006,8 @@ def reason_to_deny(command: str, cwd: str, outer: Shell | None = None) -> str | 
     commands = simple_commands(text)
     reasons = [scan(CREDENTIALS, command), scan(BYPASSES, text)]
     config = (outer is not None and outer.sets_git_config) or sets_git_config(text, commands, cwd)
-    shell = Shell(cwd, tuple(bodies), expands, sets_git_config=config)
+    agent_type = outer.agent_type if outer is not None else agent_type
+    shell = Shell(cwd, tuple(bodies), expands, sets_git_config=config, agent_type=agent_type)
     if bodies and any(program(simple.words) in SCRIPT_RUNNERS for simple in commands):
         reasons.extend(reason_to_deny(body, cwd, outer=shell) for body in bodies)
     reasons.extend(check_simple(simple, shell) for simple in commands)
@@ -1005,7 +1019,8 @@ def main() -> int:
     event = state.read_event()
     command = str(state.tool_input(event).get("command", ""))
     try:
-        reason = reason_to_deny(command, str(event.get("cwd") or "."))
+        cwd, agent_type = str(event.get("cwd") or "."), str(event.get("agent_type") or "")
+        reason = reason_to_deny(command, cwd, agent_type=agent_type)
     except ValueError as error:  # shlex: unbalanced quotes
         reason = f"could not parse the command ({error}); simplify it"
     return 0 if reason is None else state.deny(reason)

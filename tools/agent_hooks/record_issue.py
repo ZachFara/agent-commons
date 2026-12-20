@@ -1,51 +1,61 @@
-"""PostToolUse on Linear issue creation: add the new issue to the owned list.
+"""PostToolUse on Cairn's create_issue and update_issue: keep the agents' issue lists.
 
-linear_guard lets agents update and comment only on issues in `.agents/owned-issues.txt`, so
-every issue an agent creates is recorded here, by identifier (MIT-123) and UUID.
+cairn_guard lets agents change and comment on the issues in `.agents/cairn-owned-issues.txt`, so
+every issue an agent creates is recorded there by key (MIT-123). An update that sets status
+In Progress claims the issue: its key goes to `.agents/claimed-issues.txt`, which allows
+comments on it and lets bash_guard pass its key in PR text. Both keys come from Cairn's
+response (the issue it actually created or changed), never from the agent's arguments.
 
-The MCP response shape isn't documented, so the parser searches the whole response, including
-JSON inside text content blocks. If it finds no issue, it saves the raw response next to the
-owned list and exits 2, so the agent sees the problem instead of losing write access silently.
+The parser searches the whole response, including JSON inside text content blocks. If a
+response holds no key, it saves the raw response next to the owned list and exits 2, so the
+agent sees the problem instead of losing write access silently.
 
 Entry script: .claude/hooks/record_issue.sh. Tests: server/tests/test_agent_hooks.py.
 """
 
 import json
 import sys
+from pathlib import Path
 
 from tools.agent_hooks import state
 
 
-def created_issue(response: object) -> list[str]:
-    """Return the identifier and UUID of the issue in a save_issue response."""
+def issue_key(response: object) -> list[str]:
+    """Return the key of the issue in a create_issue or update_issue response (an `Issue`)."""
     for node in state.walk(response):
-        if not isinstance(node, dict):
-            continue
-        identifier = node.get("identifier", node.get("id"))
-        if isinstance(identifier, str) and state.IDENTIFIER.match(identifier):
-            uuid = node.get("uuid", node.get("id"))
-            extra = [uuid] if isinstance(uuid, str) and state.UUID.match(uuid) else []
-            return [identifier, *extra]
+        if isinstance(node, dict):
+            key = node.get("key")
+            if isinstance(key, str) and state.IDENTIFIER.fullmatch(key):
+                return [key]
     return []
 
 
-def main() -> int:
-    """Record a newly created issue; ignore updates (they carry an `id`)."""
-    event = state.read_event()
-    if "id" in state.tool_input(event):
+def record_from(response: object, path: Path) -> int:
+    """Record the response's issue key in `path`; exit 2 if it holds none."""
+    if keys := issue_key(response):
+        state.record(path, keys)
         return 0
-    response = event.get("tool_response")
-    references = created_issue(response)
-    if references:
-        state.record(references)
-        return 0
-    owned = state.owned_path()
-    unparsed = owned.parent / "record_issue-unparsed.json"
+    unparsed = path.parent / "record_issue-unparsed.json"
     unparsed.write_text(json.dumps(response, indent=2), encoding="utf-8")
     return state.deny(
-        f"could not find the new issue's ID in the response (saved to {unparsed}). "
-        f"Add it by hand: echo MIT-<number> >> {owned}, then fix the parser."
+        f"could not find the issue's key in the response (saved to {unparsed}). "
+        f"Add it by hand: echo MIT-<number> >> {path}, then fix the parser."
     )
+
+
+def main() -> int:
+    """Record a newly created issue, or the claim an In Progress update makes."""
+    event = state.read_event()
+    response = event.get("tool_response")
+    if str(event.get("tool_name", "")).endswith("__update_issue"):
+        patch = state.tool_input(event).get("patch")
+        if (
+            isinstance(patch, dict)
+            and state.normalized(patch.get("status_id")) in state.IN_PROGRESS
+        ):
+            return record_from(response, state.claimed_path())
+        return 0
+    return record_from(response, state.owned_path())
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from uuid import UUID
 from commons.domain.reporters import PrivacyDefault
 
 # Mirrors the Postgres enum task_event_kind.
-TaskEventKind = Literal["test_run", "file_change"]
+TaskEventKind = Literal["test_run", "file_change", "command_run", "prompt"]
 
 # A runner must stand alone as a word at a command position: `cat pytest.ini` doesn't count.
 _START = r"(?:^|[\s(/])"
@@ -31,10 +31,11 @@ BUILTIN_TEST_RUNNERS: tuple[str, ...] = tuple(
     )
 )
 
-# Installing a test runner is not running tests.
-_INSTALL = re.compile(
+# Installing a test runner is not running tests; the install push path (MIT-952) reads it too.
+INSTALL = re.compile(
     r"\b(?:pip[0-9.]* install|uv (?:pip install|add|tool install)|npm (?:i|install|add)|"
-    r"(?:yarn|pnpm|bun) add|brew install|apt(?:-get)? install|cargo install|go (?:get|install))\b"
+    r"(?:yarn|pnpm|bun|poetry) add|brew install|apt(?:-get)? install|cargo (?:install|add)|"
+    r"go (?:get|install))\b"
 )
 _SEGMENTS = re.compile(r"&&|\|\||[;|\n]")
 _SEPARATORS = re.compile(r"(&&|\|\||[;|\n])")
@@ -121,8 +122,12 @@ class ToolUse:
     new_text: str | None  # text an edit introduced
     exit_code: int | None  # Bash only; None if unknown (e.g. interrupted)
     old_text: str | None = None  # text an edit replaced: evidence of acting on a fix too
-    output: str | None = None  # Bash only; read for the runner's summary, never stored
+    output: str | None = None  # Bash only; read for summary, test ids, error signature; not stored
+    output_cut: bool = False  # `output` is the tail of a longer output
     doc_lookup: DocLookup | None = None  # Context7 query-docs only
+    description: str | None = None  # Bash only: what the agent said the command does
+    project_dir: str | None = None  # paths under it stay in a command's key, made relative
+    agent_id: str | None = None  # the subagent that made the call; None for the main agent
 
 
 # The outcomes token columns are int4. Cache reads re-read the context on every call, so a long
@@ -139,6 +144,11 @@ class TaskCost:
     wall_clock_seconds: float
 
 
+def is_install_command(command: str) -> bool:
+    """Return whether a shell command installs packages (pip, uv add, npm install...)."""
+    return INSTALL.search(command) is not None
+
+
 def is_test_command(command: str, extra_patterns: Sequence[str] = ()) -> bool:
     """Return whether any segment of a shell command runs tests."""
     return any(_runs_tests(segment, extra_patterns) for segment in _SEGMENTS.split(command))
@@ -146,7 +156,7 @@ def is_test_command(command: str, extra_patterns: Sequence[str] = ()) -> bool:
 
 def _runs_tests(segment: str, extra_patterns: Sequence[str]) -> bool:
     patterns = (*BUILTIN_TEST_RUNNERS, *extra_patterns)
-    return not _INSTALL.search(segment) and any(re.search(p, segment.strip()) for p in patterns)
+    return not INSTALL.search(segment) and any(re.search(p, segment.strip()) for p in patterns)
 
 
 def observed_exit_code(

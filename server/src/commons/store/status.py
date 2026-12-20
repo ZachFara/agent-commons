@@ -5,14 +5,16 @@ from psycopg.rows import class_row
 from commons.domain.entries import EntryStatus
 from commons.domain.status import StoreStatus, TopEntry
 from commons.store.connection import Connection
+from commons.store.holdout import pushes_without_holdout
 from commons.store.outcome_stats import OUTCOME_STATS, OUTCOME_STATS_PARAMS
+from commons.store.recoveries import recovery_counts
 from commons.store.reviews import IN_QUEUE
 
 # The inner join keeps only entries with a known result, so used_outcomes is at least 1.
 _TOP_ENTRIES = """
 SELECT e.id AS entry_id, e.symptom, o.used_outcomes, o.successes
 FROM entries e JOIN ({stats}) o ON o.entry_id = e.id
-WHERE e.status = 'approved'
+WHERE e.status = 'approved' AND e.deleted_at IS NULL
 ORDER BY o.successes::float / o.used_outcomes DESC, o.used_outcomes DESC, e.created_at DESC
 LIMIT %(limit)s
 """.replace("{stats}", OUTCOME_STATS)
@@ -45,4 +47,6 @@ def store_status(conn: Connection, top_limit: int) -> StoreStatus:
         tasks_30d=tasks,
         outcomes_30d=outcomes,
         top_entries=top,
+        pushes_without_holdout_30d=pushes_without_holdout(conn),
+        recoveries_30d=recovery_counts(conn, 30),
     )

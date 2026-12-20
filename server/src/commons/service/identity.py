@@ -11,15 +11,18 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from commons.domain.errors import NotInitializedError, NotPermittedError
+from commons.domain.injection import InjectionConfig, injection_config
+from commons.domain.recoveries import CaptureConfig, capture_config
+from commons.domain.replay import ReplayConfig, replay_config
 from commons.domain.reporters import PrivacyDefault, validate_pseudonym
-from commons.store.connection import Connection
+from commons.privacy.redaction import scrub
+from commons.store.connection import Connection, database_label
 from commons.store.models import model_id
 from commons.store.reporters import find_reporter, pseudonym_of, upsert_reporter
-
-UNKNOWN_MODEL = "unknown"
 
 # Hosted mode (decision 0018): identity comes only from the request's API key, never from a
 # config file on the server. The entry point sets _HOSTED; each request sets _REQUEST_REPORTER.
@@ -37,6 +40,11 @@ def serving_hosted() -> Iterator[None]:
         yield
     finally:
         _HOSTED.reset(token)
+
+
+def is_hosted() -> bool:
+    """Whether this process serves a hosted (shared) store rather than a local one."""
+    return _HOSTED.get()
 
 
 @contextmanager
@@ -137,6 +145,21 @@ def configured_test_runners() -> list[str]:
     return [r for r in runners if isinstance(r, str)] if isinstance(runners, list) else []
 
 
+def configured_injection() -> InjectionConfig:
+    """Return the config's `injection` section over the defaults (MIT-950)."""
+    return injection_config(read_config().get("injection"))
+
+
+def configured_capture() -> CaptureConfig:
+    """Return the config's `capture` section over the defaults (MIT-945)."""
+    return capture_config(read_config().get("capture"))
+
+
+def configured_replay() -> ReplayConfig:
+    """Return the config's `replay` section over the defaults (MIT-961); off unless set."""
+    return replay_config(read_config().get("replay"))
+
+
 def current_reporter(conn: Connection) -> UUID:
     """Return the calling reporter: the request's key holder, else this machine's identity."""
     if (requested := _REQUEST_REPORTER.get()) is not None:
@@ -157,7 +180,7 @@ def current_reporter(conn: Connection) -> UUID:
 
 def current_model(conn: Connection, model: str | None) -> UUID:
     """Return the model row for the calling model (decision 0009), or `unknown`."""
-    return model_id(conn, (model or "").strip() or UNKNOWN_MODEL)
+    return model_id(conn, model)
 
 
 def current_pseudonym(conn: Connection) -> str:
@@ -191,3 +214,24 @@ def hosted_server_or_none() -> tuple[str, str] | None:
         return hosted_server()
     except NotInitializedError:
         return None
+
+
+def store_label(server: str | None) -> str:
+    """Name a store without its secrets: `hosted at <host>` or `local database <name> on <host>`.
+
+    `server` is a hosted server's URL, or None for the local database. Neither the API key nor
+    a password in either URL is shown, and the result goes through `redact` as well.
+    """
+    if server is None:
+        return scrub(f"local database {database_label()}")
+    address = urlsplit(server).netloc.rpartition("@")[2] or server
+    return scrub(f"hosted at {address}")
+
+
+def active_store() -> str | None:
+    """Name the store this machine's commands and new sessions use; None without a config."""
+    try:
+        server = hosted_server()
+    except NotInitializedError:
+        return None
+    return store_label(None if server is None else server[0])

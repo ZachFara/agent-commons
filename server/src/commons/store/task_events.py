@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from commons.domain.anchors import Anchor
 from commons.domain.observations import TaskEventKind
 from commons.domain.outcomes import ObservedRun
 from commons.store.connection import Connection
@@ -33,11 +34,22 @@ def add_task_event(
 def test_runs(conn: Connection, task_id: UUID) -> list[ObservedRun]:
     """The task's test runs, oldest first."""
     rows = conn.execute(
-        "SELECT data->>'command', (data->>'exit_code')::int, created_at FROM task_events "
+        "SELECT data->>'command', (data->>'exit_code')::int, created_at, "
+        "(data->>'at')::timestamptz, data->'failed_tests', data->'passed_tests' FROM task_events "
         "WHERE task_id = %s AND kind = 'test_run' ORDER BY created_at",
         (task_id,),
     ).fetchall()
-    return [ObservedRun(command=command, exit_code=code, at=at) for command, code, at in rows]
+    return [
+        ObservedRun(
+            command=command,
+            exit_code=code,
+            at=at,
+            client_at=client_at,
+            failed_tests=frozenset(failed or ()),
+            passed_tests=frozenset(passed or ()),
+        )
+        for command, code, at, client_at, failed, passed in rows
+    ]
 
 
 @dataclass(frozen=True)
@@ -49,18 +61,37 @@ class TaskRetrieval:
     fix: str
     retrieved_at: datetime
     reported: bool
+    quoted_change: str | None = None  # the agent's claim to check (model E)
+    injected: bool = True  # false when the holdout withheld it: the agent never saw it
+    holdout_rate: float | None = None  # the holdout drew it at this rate; None if no draw
+    # only the SessionStart index or the Stop pointer named it: the agent never saw the entry
+    pointer_only: bool = False
+    anchors: list[Anchor] = field(default_factory=list)  # what the fix points to (model A)
+    # the entry's first retrieval actually shown (injected, not a pointer); the event rule
+    # judges from it (model A). None: never shown
+    shown_at: datetime | None = None
 
 
 def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
-    """Each entry the task's reporter retrieved in this task, at its earliest retrieval."""
+    """Each entry the task's reporter retrieved in this task, at its earliest retrieval.
+
+    An entry the holdout withheld and that was later shown (by `search`, say) has both: the
+    held-out row is its counterfactual arm and the shown one is the retrieval it is credited on.
+    """
     with conn.cursor(row_factory=class_row(TaskRetrieval)) as cursor:
         cursor.execute(
-            "SELECT DISTINCT ON (r.entry_id) r.id AS retrieval_id, r.entry_id, e.fix, "
-            "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported "
+            "SELECT DISTINCT ON (r.entry_id, r.injected) r.id AS retrieval_id, r.entry_id, e.fix, "
+            "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported, "
+            "o.evidence->'applied'->>'quoted_change' AS quoted_change, r.injected, "
+            "r.holdout_rate, "
+            "bool_and(r.path IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
+            "AS pointer_only, e.anchors, min(r.created_at) FILTER (WHERE r.injected "
+            "AND r.path NOT IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
+            "AS shown_at "
             "FROM retrievals r JOIN tasks t ON t.id = r.task_id AND t.reporter_id = r.reporter_id "
             "JOIN entries e ON e.id = r.entry_id "
             "LEFT JOIN outcomes o ON o.retrieval_id = r.id "
-            "WHERE r.task_id = %s ORDER BY r.entry_id, r.created_at, r.rank_position",
+            "WHERE r.task_id = %s ORDER BY r.entry_id, r.injected, r.created_at, r.rank_position",
             (task_id,),
         )
         return cursor.fetchall()
@@ -101,3 +132,39 @@ def acted_in_turn(conn: Connection, task_id: UUID, since: datetime | None) -> bo
         {"t": task_id, "since": since},
     ).fetchone()
     return bool(row and row[0])
+
+
+def last_command_run(conn: Connection, task_id: UUID, key: str) -> UUID | None:
+    """Return the task's latest command_run event for this command key, if any."""
+    row = conn.execute(
+        "SELECT id FROM task_events WHERE task_id = %s AND kind = 'command_run' "
+        "AND data->>'key' = %s ORDER BY created_at DESC LIMIT 1",
+        (task_id, key),
+    ).fetchone()
+    return None if row is None else returned_id(row)
+
+
+@dataclass(frozen=True)
+class FailingCheck:
+    """A command whose latest run in the task failed, with that run's error signature."""
+
+    key: str
+    signature: dict[str, object]
+
+
+def still_failing(conn: Connection, task_id: UUID) -> FailingCheck | None:
+    """Return the check that failed most recently and has not passed since, with its signature.
+
+    None unless that run has an error signature (MIT-943 puts one on failed command runs).
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT ON (data->>'key') data->>'key', (data->>'exit_code')::int, "
+        "data->'error_signature', created_at FROM task_events "
+        "WHERE task_id = %s AND kind = 'command_run' ORDER BY data->>'key', created_at DESC",
+        (task_id,),
+    ).fetchall()
+    failing = [row for row in rows if row[1] not in {0, None} and isinstance(row[2], dict)]
+    if not failing:
+        return None
+    key, _, signature, _ = max(failing, key=lambda row: row[3])
+    return FailingCheck(key, signature)

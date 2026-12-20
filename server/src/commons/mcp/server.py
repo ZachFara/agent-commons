@@ -6,16 +6,18 @@ import os
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
 from fastmcp.prompts import Prompt
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.tools import Tool
-from pydantic import Field
+from fastmcp.utilities.json_schema import dereference_refs
+from pydantic import BaseModel, Field
 
 from commons.domain.entries import Proposal
-from commons.domain.outcomes import OutcomeKind, Report
+from commons.domain.models import model_name
+from commons.domain.outcomes import Applied, OutcomeKind, Report
 from commons.domain.prompts import PromptVersion, prompt_version
 from commons.domain.reviews import PendingEntry, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
@@ -42,9 +44,24 @@ SERVICE = "commons-mcp"
 
 TaskIdArg = Annotated[uuid.UUID, Field(description="The current task id.")]
 EntryIdArg = Annotated[uuid.UUID, Field(description="The entry's id.")]
+
+
+class AppliedArg(BaseModel):
+    """`report`'s optional claim of what was applied (attribution model E)."""
+
+    entry_id: uuid.UUID = Field(description="The id of the entry you applied.")
+    quoted_change: str = Field(
+        description="One line you changed or command you ran because of it, quoted exactly."
+    )
+
+
 ModelArg = Annotated[
     str | None,
     Field(description="Your exact model id, e.g. claude-opus-5-5. Omit if unknown."),
+]
+ViaArg = Annotated[
+    Literal["subagent"] | None,
+    Field(description="Omit. Only the commons-researcher subagent passes 'subagent'."),
 ]
 
 
@@ -80,6 +97,9 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             str | None, Field(description="Minimal failing case that passes with the fix.")
         ] = None,
         model: ModelArg = None,
+        failed_approaches: Annotated[
+            list[str] | None, Field(description="Optional. Fixes you tried that did not work.")
+        ] = None,
     ) -> dict[str, Any]:
         proposal = Proposal(
             symptom=symptom,
@@ -89,6 +109,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             domains=tuple(domains),
             repro=repro,
             task_id=task_id,
+            failed_approaches=tuple(failed_approaches or ()),
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             result = proposals.propose(conn, proposal, model, prompt=version)
@@ -109,12 +130,16 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         ] = None,
         limit: Annotated[int, Field(description=f"Results to return, 1-{MAX_LIMIT}.")] = 5,
         model: ModelArg = None,
+        via: ViaArg = None,
     ) -> dict[str, Any]:
         request = SearchRequest(query=query, task_id=task_id, environment=environment, limit=limit)
         with structured_errors(), calling_reporter(), connection() as conn:
-            hits = search_service.search(conn, request, model, prompt=version)
-        note = UNTRUSTED_NOTE if hits else empty_note
-        return {"note": note, "data": [hit.as_json() for hit in hits], "store": _store()}
+            hits = search_service.search(conn, request, model, prompt=version, path=via or "search")
+        return {
+            "note": UNTRUSTED_NOTE if hits else empty_note,
+            "data": [hit.as_json() for hit in hits],
+            "store": _store(),
+        }
 
     def report(
         *,
@@ -131,6 +156,15 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             dict[str, Any] | None,
             Field(description="Optional supporting facts, e.g. the test command and its result."),
         ] = None,
+        applied: Annotated[
+            AppliedArg | None,
+            Field(
+                description=(
+                    "Optional, if you applied the entry: its id and a line you changed, "
+                    "checked against what you edited and ran."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         request = Report(
             task_id=task_id,
@@ -138,6 +172,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             agent_assessment=agent_assessment,
             outcome=outcome,
             evidence=evidence,
+            applied=None if applied is None else Applied(applied.entry_id, applied.quoted_change),
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             result = reports.report(conn, request)
@@ -185,7 +220,8 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             result = status_service.status(conn)
         return _status_json(result)
 
-    tools = _tools(shown, propose, search, report, approve, reject, pending, status)
+    others = (approve, reject, pending, status, _commons_get(connection, lambda: version))
+    tools = _tools(shown, propose, search, report, *others)
     prompts = _prompts()
     version = _prompt_version(shown, tools, prompts, empty_note)  # read by search and propose
     server = FastMCP(
@@ -197,6 +233,31 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         tools=tools,
     )
     return _with_prompts(server, prompts)
+
+
+def _commons_get(
+    connection: ConnectionFactory, served: Callable[[], PromptVersion]
+) -> Callable[..., dict[str, Any]]:
+    """Build `commons_get`; `served` returns the server's prompt version, hashed after the tools."""
+
+    def commons_get(
+        *,
+        entry_id: EntryIdArg,
+        task_id: TaskIdArg,
+        model: ModelArg = None,
+        via: ViaArg = None,
+    ) -> dict[str, Any]:
+        """Return one entry in full by its id, such as the id in a pushed "Commons C-..." line.
+
+        Gives its symptom, environment, cause, fix, repro and how it has held up.
+        """
+        path = via or "mcp_get"
+        with structured_errors(), calling_reporter(), connection() as conn:
+            hit = search_service.get(conn, entry_id, task_id, model, prompt=served(), path=path)
+        entry = {**hit.as_json(), "used_outcomes": hit.used_outcomes, "successes": hit.successes}
+        return {"note": UNTRUSTED_NOTE, "data": [entry], "store": _store()}
+
+    return commons_get
 
 
 def _tools(
@@ -261,16 +322,18 @@ def _prompt_version(
     }
     for tool in tools:
         surfaces[f"tool/{tool.name}/description"] = tool.description or ""
-        surfaces[f"tool/{tool.name}/input_schema"] = json.dumps(tool.parameters, sort_keys=True)
+        # FastMCP serves schemas with `$ref`s inlined (dereference_schemas), so hash them so.
+        served = dereference_refs(tool.parameters)
+        surfaces[f"tool/{tool.name}/input_schema"] = json.dumps(served, sort_keys=True)
         surfaces[f"tool/{tool.name}/_meta"] = json.dumps(tool.get_meta(), sort_keys=True)
     for prompt in prompts:
         surfaces[f"prompt/{prompt.name}/description"] = prompt.description or ""
     record = bool(prompts)
     if record:
         surfaces["record_prompt"] = agent_text.RECORD_PROMPT
-    turn_nudge = _switched_on("COMMONS_TURN_NUDGE")
-    if turn_nudge:
-        surfaces["turn_nudge"] = agent_text.TURN_NUDGE
+    turn_nudge = agent_text.turn_nudge_setting()
+    if turn_nudge in agent_text.TURN_NUDGES:
+        surfaces["turn_nudge"] = agent_text.TURN_NUDGES[turn_nudge][0]
     if _switched_on(FEEDBACK_SETTING):
         surfaces["session_feedback"] = "on"
     label = agent_text.variant_label(turn_nudge=turn_nudge, record=record)
@@ -302,6 +365,9 @@ def _described(tool: Tool, role: str, shown: agent_text.Variant) -> Tool:
     return tool.model_copy(update={"parameters": {**tool.parameters, "properties": properties}})
 
 
+DECAYING_LISTED = 20
+
+
 def _status_json(result: StoreStatus) -> dict[str, Any]:
     return {
         "entries_by_status": result.entries_by_status,
@@ -319,6 +385,17 @@ def _status_json(result: StoreStatus) -> dict[str, Any]:
                 "used_outcomes": top.used_outcomes,
             }
             for top in result.top_entries
+        ],
+        "decaying": result.decay_counts(),
+        # Stale first; the counts above cover the rest, `commons report` lists every one.
+        # Model names are reporter text outside `data`: re-checked for rows stored before MIT-987.
+        "decaying_entries": [
+            {
+                "entry_id": str(flag.entry_id),
+                "kind": flag.kind,
+                "model": flag.model and model_name(flag.model),
+            }
+            for flag in result.decaying[:DECAYING_LISTED]
         ],
     }
 

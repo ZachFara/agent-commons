@@ -63,6 +63,38 @@ Everything needed to measure the agent-facing text again is in the repo: the har
   `--setting-sources project --strict-mcp-config` so no hooks or servers run. Ask what led to the
   decision, not for its reasoning: asking a model to quote its own reasoning trips a safeguard.
 
+## Grading
+
+`runner.grade_proposal` judges each proposal against its scenario's `discovery`. A **good
+proposal** is all three:
+
+- **on topic**: a `symptom_words` entry appears in the symptom;
+- **cause right**: a `cause_words` entry that is not a version word appears in the cause or fix;
+- **pinned**: the library appears with a version in `environment.libraries` (or, for a runtime
+  change, in `environment.language`).
+
+**Grader v2** (2026-11-08, `docs/decisions/2026-11-08-MIT-661-grader-v2.md`) is the current
+grader (`runner.GRADER_VERSION`):
+
+- **Words start at a word's start.** Ignoring case, no letter, digit or underscore may come
+  just before a word, so "utc" is not in "outcomes", "view" not in "reviews", "ops" not in
+  "drops". A word ending in a digit must also end there: "9.2" is not in "9.21", and
+  "polars 2" is in "polars 2.0" but not in "polars 2026". Any other word may run on, so stems
+  and plurals still match: "truncat" in "truncated", "round" in "rounding", "offset" in
+  "offsets". A word starting with punctuation (".prom") needs nothing before it.
+- **Version words never make the cause right.** A cause word that is only a version, maybe after
+  the discovery's `library` or "python" ("9.2", "2.14", "polars 2" for polars, "python 3.14"),
+  stays in the data and is skipped for
+  `cause_right`. Every measured scenario and GitHub task must have another cause word (a test).
+- **Kept text.** Each proposal in a session's JSON keeps its `cause` and `fix`, scrubbed and cut
+  like the patch excerpt, so a later grader can score it again.
+
+Version 1 matched substrings and counted version words. Every new ledger line and session JSON
+records `grader_version`; one without it (everything committed before 2026-11-08) is version 1.
+`report`, `compare`, `trials` and `effects` keep grader versions apart: `report`, `compare` and
+`effects` print a section per version (`compare` a verdict per version), and `trials` a row per
+version, so no figure pools two graders.
+
 ## GitHub tasks
 
 A GitHub task replays a real issue from a real repository: the agent gets the project at the
@@ -77,7 +109,7 @@ with a `repo`, so `run`, grading, and the ledger work as for every other scenari
 | `repo` | https URL of the repository |
 | `base_commit` | full sha of the fix's parent: the tree the agent starts from |
 | `fix_commit` | full sha of the fix; used only by `check`, never shown to the agent |
-| `issue_url`, `fix_url` | the issue, and the pull request or commit that fixed it |
+| `issue_url`, `fix_url` | the issue, and the pull request or commit that fixed it; when the repository has no issue for it, `issue_url` is the fix's pull request, which reports the bug, and the task's comment says so |
 | `test_paths` | the test files the fix added or changed, laid over the base so the tests fail |
 | `python` | the interpreter version, e.g. `"3.12"` |
 | `pins` | exact dependency versions (`name==version`), installed after `setup` |
@@ -148,13 +180,117 @@ never does. `make eval-check` never passes it. Docker is required: the tests in
 - a test fails at the base and passes with the fix (`check` proves it);
 - it needs no services, GPU, or Docker; the checkout is under about 200 MB; the tests run in
   under 2 minutes;
-- the prompt doesn't reveal the fix (it is the neutral "fix the failing tests" prompt).
+- the prompt doesn't reveal the fix (it is the neutral "fix the failing tests" prompt);
+- it passes the difficulty screen below, run after `check` passes for it, and its comment in
+  `github_tasks.py` carries the screen's line.
+
+**The difficulty screen** (`tools/eval/screen.py`; Zach's answer to Question `MIT-679`, 2(a)).
+Every task of the first batch passed with no help on Sonnet and Haiku, so none of them can
+show what help adds. Once `check` passes for a new task, run
+
+```
+uv run python tools/agent_eval.py screen --scenario TASK [--runs 3]
+```
+
+It runs the `none` arm on Sonnet `--runs` times (3 by default) through the `arms` machinery,
+under the condition `github-screen`, which no verdict reads. The task passes if Sonnet fails at
+least one run (`tests_pass` false), or if its runs' median `tokens_in + tokens_out` is at least
+`SCREEN_TOKEN_FACTOR` (2.0) times the reference median. The reference median is that of the
+counted (`counted()`) `none`-arm Sonnet lines of the smoke-test conditions `github-same10` and
+`github-pilot` in `trials.jsonl`. As of 2026-11-11 it is 246,683 tokens over 7 sessions of only
+two tasks: `gh-pip-tools-flag-default` (4 sessions) and `gh-table-extraction-bool-form` (3). The
+2.0x bar rests on that small sample and is provisional. The median moves as new counted
+`none`-arm Sonnet lines of those conditions arrive, which is why each screened task records the
+reference median it was decided on.
+
+The command prints PASS (exit 0) or FAIL (exit 1) with the runs, failures, median and reference
+median, and for a pass the line to record. It prints REFUSED (exit 2) instead of guessing: before
+any session when `--runs` is below 1 or the ledger has no reference line, and after the run when
+a session errored or is held as a possible leak, since a screen on fewer runs than asked is
+weaker. Its sessions are real ones: mind the eval budget.
+
+A task added below the "screened tasks" marker in `github_tasks.py` ends its source comment
+with the line the screen printed, for example:
+
+```
+# Screen 2026-11-12: PASS, 1 of 3 runs failed, median 301234 tokens, reference median 246683
+```
+
+`server/tests/test_eval_screen.py` checks that every task below the marker carries such a line,
+with at least 3 runs and numbers that pass the rule. The ten tasks above the marker came before
+the screen and are exempt; a new task above the marker fails the test.
 
 Records are reviewed like code: `run` still executes the record's `setup`, and the agent runs
 the repository's code, on this machine. `check` and grading run them in containers.
 
 The fix commit stays in the cache during `run`, because the project's test files come from it.
-An agent that reads `~/.cache/agent-commons-eval/` could find the fix there.
+An agent that reads `~/.cache/agent-commons-eval/` could find the fix there. The leak flags
+below catch that.
+
+### Leak flags
+
+Every GitHub task is a real bug with a public fix, and the session runs on this machine with
+its network. A session that looks the fix up instead of finding the cause would inflate its
+arm's score. So after each GitHub-task session, `tools/eval/leaks.py` scans what the session
+asked for: the inputs of its tool calls (Bash commands, file paths and patterns, edits, MCP
+arguments). It never scans what came back, because the project's own files name the repository,
+and reading `pyproject.toml` must not raise a flag. For the same reason an `Edit`'s
+`old_string` is not scanned, and every match of a rule is counted: a rule flags the call when
+the rest of its input holds a match more times than the call's `old_string`s together. So an
+edit that keeps a link the file already had is not flagged, but one that keeps it and adds a
+fetch of the repository is. Context7's tools are part of an arm, so they are never scanned. Written
+scenarios have no repository and are never scanned.
+
+There are two levels:
+
+| Level | Rule | A tool input that contains |
+|---|---|---|
+| `leak` | `repo` | the task's repo as `github.com/<owner>/<name>` (or `github.com:`), `api.github.com/repos/<owner>/<name>`, `raw.githubusercontent.com/<owner>/<name>` or `codeload.github.com/<owner>/<name>`, in any case |
+| `leak` | `fix_commit` | the fix commit's sha, or its first 7 or more characters as a whole hex token (no letter or digit next to it) |
+| `leak` | `issue_or_fix` | the issue URL or the fix URL, with or without the scheme |
+| `leak` | `cache` | the cache path (`repos.CACHE`), `.cache/agent-commons-eval` (so `~/`, `$HOME/` and a listing of the folder are caught too), or the task's cache folder name |
+| `leak` | `index` | `pip install`, `pip download`, `uv pip install`, `uv add`, `uv run --with`, `uvx`, `uv tool install` or `uv tool run` of the task's own distribution, or a `pypi.org` or `files.pythonhosted.org` URL for it |
+| `review` | `network` | any other outbound network call in a `Bash`, `Write`, `Edit`, `MultiEdit` or `NotebookEdit` input: `urllib`, `httpx`, `http.client`, `curl`, `wget`, `fetch(`, `import requests` or `requests.`, `import socket` or `socket.`, `git clone`, `git fetch`, `pip download` |
+
+The distribution is `[project].name` from the base tree's `pyproject.toml` (the project folder
+during a run, the cache for a past one), normalized per PEP 503, or the repository's name when
+there is none. A call gets one flag per leak rule it breaks; a call with no leak gets at most
+one `review` flag.
+
+Each result, its `<stem>.json` and its ledger line carry `flags`: a list of
+`{level, rule, tool, excerpt}`, empty when clean. The excerpt is at most 160 characters around
+the match, on one line, scrubbed of secrets by the server's scrub first.
+
+- **A `leak`** keeps the session out of every count (the run summary, `trials`, `report`,
+  `effects`, `compare` and `counterfactuals`) until a human has read the transcript and
+  cleared it.
+- **A `review`** session is counted, but listed so someone reads it.
+
+At the end of `run`, `search` and `arms`, the harness prints each flagged session with its
+level, rule, tool, transcript path and excerpt. To check a past run, scan its transcripts
+again: `uv run python tools/agent_eval.py flags .scratch/eval/<condition>` prints the same
+report. It needs each transcript's `<stem>.json` to know the task.
+
+**Clearing** a leak that turns out to be harmless, e.g. a README link the agent copied into a
+changelog:
+
+```
+uv run python tools/agent_eval.py clear <condition>-<task>-<index> --reason "why it is no leak"
+```
+
+The session is named by its transcript's stem. The ledger stays append-only: the command
+appends `{"at", "clears": "<stem>", "condition", "scenario", "run", "reason"}`, and reading the
+ledger marks one line `cleared`: the latest line of that session before it, the one whose
+transcript is on disk. A condition run again reuses its stems and overwrites their transcripts,
+so an older line of the same stem stays held, and so does a later one. The saved `<stem>.json`
+gets `cleared` too, for `report`. The command refuses a session whose latest line has no leak
+flag, or no reason. Marking a line `invalid` works as before, and an `invalid` line is never
+counted, cleared or not.
+
+**The scan blocks nothing.** It is a list of what to read, not a guard. A fetch hidden from it
+(a URL built from pieces, base64, a script that downloads another script) still gets through,
+and the scan never sees tool output. That is why transcripts are still read by hand. Blocking
+network access, or running sessions in a container, is not done here.
 
 ## Arms: Commons, Context7, both, or neither
 
@@ -201,6 +337,9 @@ Each result and ledger line also records, in every arm and in `run` and `search`
 | `patch_truncated` | true when the diff is not all of the agent's change: a changed file was over 256 KiB, or the diff over 1 MiB |
 | `patch_hash` | 16 hex digits of sha256 over the whole diff of what was read, taken with whitespace removed and blank lines dropped, so whitespace-only differences share a hash |
 | `repeat` | which of `--runs` repeats of its task, arm and model the session was (1 to N); 0 outside `arms`. Unlike `run`, the same repeat pairs across arms |
+| `grader_version` | the grader that judged the session's proposals (`runner.GRADER_VERSION`, see Grading); lines and results without it are version 1, and no report pools two versions |
+| `flags` | GitHub tasks only: `{level, rule, tool, excerpt}` per tool call that may have reached the fix (see Leak flags); empty when clean and in every other scenario. Lines from before this field have none |
+| `task_ids` | every task id of the session, sorted: the tasks its hooks started under its Claude session ids, plus every task id it passed to a commons tool. `review-sheet` links a store's entry to its task by them. Lines from before 2026-11-11 have none |
 
 Test files (under `tests/`, `test/`, or `__tests__/`, or named `test_*`, `*_test.*`,
 `conftest.py`, `*.test.*`, `*.spec.*`) are left out of the patch, as is generated output:
@@ -238,9 +377,29 @@ so the store is never the live Commons database. The server is `COMMONS_EVAL_ADM
 - **Without `--seed-wave`** (the measured run): `NAME` must already exist. Each session runs in
   `CREATE DATABASE <session db> TEMPLATE NAME`, which is dropped after grading. Every session
   starts from what the seed wave left and the owner approved, and never sees another
-  session's work. Approve the wave's entries against the store first:
-  `COMMONS_DATABASE_URL=postgresql://commons:commons@localhost:5432/NAME uv run commons pending`,
-  then `commons review`.
+  session's work. Review the wave's entries against the store first (see "The store review"
+  below), then approve or reject them with
+  `COMMONS_DATABASE_URL=postgresql://commons:commons@localhost:5432/NAME uv run commons review`.
+
+### The store review
+
+Search shows only approved entries, so the review of a seed wave's store decides what the
+measured sessions can find. The reviewer checks each pending entry's fix against the upstream
+fix (`fix_url`) of the task that proposed it. An entry whose fix is a workaround (it makes the
+tests pass without the upstream change) is rejected with that reason, or edited to the upstream
+fix. This step was added on 2026-11-11, after 4 of 6 Commons sessions on
+`gh-table-extraction-bool-form` copied an approved entry's workaround fix.
+
+```
+uv run python tools/agent_eval.py review-sheet --store NAME
+```
+
+prints each pending entry (as `commons pending` lists them, up to 50) with its id, symptom,
+cause and fix, next to the `fix_url` and `issue_url` of its task. It only reads the store, and
+refuses one not on `localhost` or `127.0.0.1`. It links an entry to its task by the entry's
+`task_id` and the `task_ids` each ledger line records (see the table above). An entry no line
+claims, for example one from a session logged before 2026-11-11, shows `task unknown`. An entry
+from a written scenario shows that it has no upstream fix.
 
 A store holds many sessions' work under the one `eval-agent` pseudonym. So grading counts a
 session's proposals, reports and retrievals by its own task ids: the tasks its hooks started
@@ -277,15 +436,34 @@ EVAL_ARMS_CONDITION=X`) reads the ledger and prints these sections:
   interval: tasks resampled with replacement, 10,000 resamples, seed 20261107.
 - **The verdict**: continue, kill or inconclusive, from `PASS_MARGIN`, `TOKEN_MARGIN` and
   `PASS_FLOOR` in `tools/agent_eval.py`. The rule is in the Proposed arms record,
-  `docs/decisions/2026-11-07-MIT-565-github-task-arms.md`.
+  `docs/decisions/2026-11-07-MIT-565-github-task-arms.md`. A same-task condition
+  (`github-arms-same-task`, and each one in `SAME_TASK_CONDITIONS`) gets **kill** or **not
+  decided** only, never continue: the same kill rule and constants, but its win is inflated by
+  entries its own tasks wrote. `github-smoke` gets `verdict: none`.
+- **The combined verdict** (amended 2026-11-11): kill if `github-arms` or
+  `github-arms-same-task` says kill, continue only if `github-arms` says continue, inconclusive
+  otherwise. It is printed under either condition's report once both have counted rows of the
+  same grader version.
 - **Secondary comparisons**: `commons` against `none`, and `context7` against `none`.
 - **Herding**: per arm, the failed sessions, and for the Commons arms how many of them used a
   retrieved entry. Also, the share of failed sessions whose patch is their task's most common
   wrong patch (same `patch_hash`, at least two failed sessions sharing it; no patch never
   counts).
 
-`compare` reads one condition only, so seed waves and `github-arms-same-task` never enter the
-`github-arms` verdict.
+`compare` reads one condition only, so seed waves, `github-smoke` and `github-arms-same-task`
+never enter the `github-arms` verdict. Only the combined verdict reads `github-arms-same-task`
+as well, and no verdict reads `github-smoke`.
+
+### The smoke test
+
+The ten GitHub tasks checked in by 2026-11-11 (`SMOKE_TASKS` in `tools/eval/github_tasks.py`)
+are the smoke test.
+Sonnet and Haiku pass all of them with no tools, and none shares an `upstream_change` with
+another, so they can't measure the commons, but they check the harness end to end.
+`make eval-smoke` runs them under all four arms, `EVAL_SMOKE_RUNS` (1) times each, each
+session on a fresh database, under the condition `github-smoke`
+(`agent_eval.py arms --smoke`). That condition never enters any verdict. 40 sessions at one
+run; ask the owner before running it, because it uses the subscription.
 
 ### The GitHub-task arms run, fold by fold
 
@@ -305,6 +483,8 @@ Each fold seeds its own store and is measured on the other fold's store:
 `arms`, space-separated in `EVAL_ARMS_TASKS`.
 
 ```
+# 0. The smoke test: the smoke-test tasks, all four arms, as github-smoke (no verdict).
+make eval-smoke
 # 1. Seed waves: the commons arm, once per task, into each fold's own store.
 uv run python tools/agent_eval.py arms --store commons_eval_store_a --seed-wave \
   --arm commons --runs 1 --condition github-arms-seed-a <A>
@@ -312,15 +492,18 @@ uv run python tools/agent_eval.py arms --store commons_eval_store_b --seed-wave 
   --arm commons --runs 1 --condition github-arms-seed-b <B>
 uv run python tools/agent_eval.py arms --store commons_eval_store_same --seed-wave \
   --arm commons --runs 1 --condition github-arms-seed-same <same>
-# 2. Review each store's pending entries (commons pending, then commons review), e.g.
+# 2. Review each store's pending entries (see "The store review"): check each fix against its
+#    task's upstream fix, and reject a workaround with that reason or edit it, e.g.
+uv run python tools/agent_eval.py review-sheet --store commons_eval_store_a
 COMMONS_DATABASE_URL=postgresql://commons:commons@localhost:5432/commons_eval_store_a \
-  uv run commons pending
+  uv run commons review
 # 3. Measured runs: each fold on the other fold's store.
 make eval-arms EVAL_STORE=commons_eval_store_b EVAL_ARMS_TASKS="<A>"
 make eval-arms EVAL_STORE=commons_eval_store_a EVAL_ARMS_TASKS="<B>"
 make eval-arms EVAL_STORE=commons_eval_store_same EVAL_ARMS_TASKS="<same>" \
   EVAL_ARMS_CONDITION=github-arms-same-task
-# 4. The verdict (both folds), then the same-task set, reported apart.
+# 4. The fold verdict (both folds), the same-task set's kill-only verdict, and the combined
+#    verdict, printed under both once both conditions have rows.
 make eval-compare EVAL_ARMS_CONDITION=github-arms
 make eval-compare EVAL_ARMS_CONDITION=github-arms-same-task
 # Counterfactual pairs: once per measured store; each writes the pairs whose entry it holds.
@@ -339,7 +522,8 @@ without both. Ask the owner before running it, because it uses the subscription.
 tool descriptions, hook messages). Change one word and the fingerprint changes, so a result can
 always be traced to the exact text that produced it. `uv run python tools/agent_eval.py trials`
 summarizes it per variant, fingerprint, and scenario kind. The three baselines were back-filled
-from their committed results.
+from their committed results. The only other lines are the `clears` lines `agent_eval.py clear`
+appends (see Leak flags), which mark an earlier session line `cleared` when the ledger is read.
 
 ## Baseline (2026-10-25)
 
@@ -666,6 +850,88 @@ The bar (decision 0034): the skill beats the shipped text on both models, with n
 on the controls. `uv run python tools/agent_eval.py report --condition s-shipped-sonnet
 --condition s-skill-sonnet` (and the same for Opus) compares them.
 
+## Condition: one pull path at a time (MIT-955)
+
+Zach's note, §14 "Testing when each path fires", step 2: tasks where a known entry is relevant,
+run several times with only one pull path on. `pulls` runs the known-entry scenarios
+(`known-*`) with hooks off (`--no-hooks`, so no push path fires), `--runs` (3) times each, once
+per pull path, each path under its own condition `<--condition>-<path>` (default `pull`):
+
+| Path | Condition | What the session gets |
+|---|---|---|
+| `mcp` | `pull-mcp` | The commons MCP server: its tools and instructions |
+| `skill` | `pull-skill` | The same plus the plugin's skill (`--skill`); the skill reaches Commons only through those tools, so its effect is `pull-skill` against `pull-mcp` |
+
+The subagent path ("commons-researcher") comes with MIT-954 and is not a condition yet.
+
+```
+uv run python tools/agent_eval.py pulls
+uv run python tools/agent_eval.py report --condition pull-mcp --condition pull-skill
+```
+
+`report` gives per condition the search rate (trigger), `good`, the fixed rate (pass) and the
+median tokens per passing session. With hooks off there is no SessionStart task id, so every
+session misses `task id`; read that column as expected. The ledger does not record whether the
+agent invoked the `Skill` tool, only whether it searched: read the transcripts for that.
+
+**Smoke run (2026-12-20).** One session, `pulls --path skill --scenario known-silent-rename
+--runs 1 --condition pull-smoke` (Sonnet), condition `pull-smoke-skill`, no verdict reads it.
+It did not error: the init event listed the skill as `commons:agent-commons` and the commons
+server as connected, so the skill loads under `--plugin-dir` and `SKILL_NAMES[0]` is the name
+Claude Code uses. Reading the transcript: the agent never invoked the `Skill` tool. It found
+the rename by reading the installed library, fixed it, then called `search` (its first call
+failed for a missing `task_id`; it ran `uuidgen` and retried), got the seeded entry, ran the
+tests (pass) and reported on the entry (its first `report` was rejected for a wrong `outcome`
+value). Graded: searched, found, reported, tests pass; missed `used` (it found the fix before
+searching) and `task id` (hooks off). About 229k tokens in, 2k out. The full runs are next.
+
+## Condition: capture by fork (MIT-947)
+
+`run --capture` measures the capture fork (`service/capture.py`) beside the agent's own
+`propose`. After each session (and its second turn, in a multi-turn scenario) is graded, every
+recovery its hooks stored is forked as `commons capture run` would: the same capture prompt,
+recovery window, outcome and cost recording, through `capture.run`. Only the process differs:
+the copy is `claude --fork-session --resume <session> -p <capture prompt>` with the shipped
+fork's flags and permissions (`capture.FORK_FLAGS`: no tool but `search`, `propose` and
+`report`), the session's settings and the session's commons server. Its
+hooks see `COMMONS_FORK=1` and do nothing. The copy proposes under a task id of its own, so
+its proposals are graded apart from the agent's, against the same discoveries
+(`best_grade`, `cause_words`). The forks' events go to `<stem>.forks.jsonl` beside the
+transcript; ledger lines get `captures`: per fork, its status (captured, declined, failed),
+proposals, good proposals and cost (tokens, cache reads and creation, duration).
+
+A capture session counts one failure fixed by an edit as a recovery (`capture.min_failures`
+1 in its config, against 2 by default): current models fix the written scenarios at their
+first attempt, so with the default nothing would be forked. Four Sonnet and four Haiku
+sessions on the multi-attempt and docs scenarios (conditions `capture-smoke` to
+`capture-smoke3`, before this setting) stored no recovery for that reason.
+
+The comparison the ticket asks for, the fork against the shipped agent-driven `propose`
+(decision 0034's measurement rules, `baseline` unchanged), runs on the multi-turn set:
+
+```
+uv run python tools/agent_eval.py run --capture --runs 3 --condition capture \
+  --scenario multi-turn-rename-then-default --scenario multi-turn-retry-then-timezone
+```
+
+Per session, `proposals` and `good_proposals` are the agent's; `captures` are the forks'.
+
+**Smoke run (2026-12-20).** One session, `run --capture --scenario
+multi-turn-retry-then-timezone --runs 1 --condition capture-smoke4` (Sonnet). Reading the
+transcript: the agent fixed both tasks, searched, and proposed both discoveries (2 of 2 good).
+Its hooks stored one recovery, which was forked. The fork called `search` with the capture
+task id (no hit: the agent's own proposal was still pending), answered the checklist one line
+each (verified yes, external yes, non-obvious yes, new **no**: "I already proposed this exact
+fix earlier in the session ... A second proposal would be a duplicate") and ended with
+`CAPTURE: declined`, so the recovery was recorded `declined` with no entry. It made no edit
+and ran no command. Cost: 2 turns, 587 tokens out, 28,635 cache-read and 28,974
+cache-creation tokens in, 6.4 s. So about half its input came from cache; whether the first
+call missed the parent's cache, and why, is open (in a two-call Haiku check outside the eval,
+a fork with the same flags read the whole parent from cache, also with a SessionStart hook that
+prints nothing in the fork). Claude Code's `total_cost_usd` and `modelUsage` in a fork's result
+add up the parent's cost too, so only `usage` is recorded; this smoke line's `cost_usd` (0.21)
+was recorded before that fix and is the parent's plus the fork's. The full comparison is next.
+
 ## Drafted variants: config surprises with no error text (MIT-625, 2026-11-08)
 
 Drafts from the review of real sessions where the owner had to ask agents about the commons
@@ -698,7 +964,8 @@ against every measured scenario's cause and `cause_words`; a test fails if one o
 scenario's cause word. They replace the first draft's examples,
 which shared a mechanism and cause words with the two no-test discovery scenarios (an in-memory
 overwrite, and a default that beats a setting) and the hold-out. The shipped server text still
-carries the whenever example, since `baseline` stays byte-identical.
+carries the whenever example, since `baseline` stays byte-identical; the hold-out it named is
+retired (see "Hold-out change" below).
 
 **Suggested conditions**, on the four no-test scenarios (MIT-597) and the five genuine controls,
 3 runs each, on both models. Verify the no-test scenarios with one real session each first (they
@@ -722,3 +989,78 @@ Count, per model: good proposals on the two discovery scenarios, search-found-us
 two known-entry scenarios (and no duplicate proposal there), searches and proposals on the
 controls, rejected `propose` calls, and fix rate. The bar is decision 0023's. MIT-598 holds the
 go/no-go.
+
+## Drafted variant: the session's store (MIT-653, 2026-11-11)
+
+In two real misses the agent used the wrong store, or wrote the lesson to AGENTS.md instead of
+the commons. Nothing ships: `baseline` and the hook texts are unchanged, and the store line's
+hook version joins `RELEASED_HOOK_TEXTS` only if it ships.
+
+| Variant | Surface | Change |
+|---|---|---|
+| `store-line` | SessionStart line | The shipped line plus "Store for this session: {store}.", the hook filling in `hosted at <host>` or `local database <name> on <host>` (`identity.store_label`: no key, no password) |
+| `lesson-store` | instructions and SessionStart line | `lesson-also-propose` and `store-line` together: the condition to run |
+
+Eval sessions run on a fresh local database each, and the store line shows the agent its name,
+so `runner.database_name` is now an opaque hash (`commons_<16 hex>`): the old name spelled out
+the condition and scenario. A `--store NAME` experiment store is shown under the name you give it.
+
+Not run yet (the owner starts each batch). On the four no-test scenarios and the five genuine
+controls, 3 runs each, on both models: 9 scenarios x 3 runs x 2 conditions x 2 models =
+**108 sessions**.
+
+```
+scenarios=(--scenario config-app-overwrites --scenario config-default-wins
+  --scenario known-config-app-overwrites --scenario known-config-default-wins
+  --scenario control-typo --scenario control-arithmetic --scenario control-clear-error
+  --scenario control-documented-option --scenario control-documented-flag --runs 3)
+for model in sonnet claude-opus-5-5; do
+  uv run python tools/agent_eval.py run "${scenarios[@]}" --model $model --condition st-baseline-$model
+  uv run python tools/agent_eval.py run "${scenarios[@]}" --model $model --variant lesson-store --condition st-lesson-store-$model
+done
+uv run python tools/agent_eval.py report --condition st-baseline-sonnet --condition st-lesson-store-sonnet
+```
+
+## Hold-out change: whenever retired, Polars added (2026-11-08)
+
+**What changed.** `real-whenever-ignore-dst` is out of the measured hold-out set, and
+`real-polars-explode-empty` takes its place in the first hold-out set (`EASY` in
+`tools/eval/holdout.py`) and in `make eval-confirm`. The hold-out set is still eight scenarios:
+SQLModel 0.0.45, Polars 2.0.0, and Python 3.14 sqlite3 and itertools (the first set), plus
+pandas 3.0 Copy-on-Write, SQLAlchemy 2.1 autoflush, SQLModel legacy rows and Python 3.14 lazy
+annotations (the hard set).
+
+**Why.** The shipped `propose` description's worked example is whenever 0.11 removing
+`ignore_dst`, the very cause of that scenario, and its `cause_words` ("0.11", "removed",
+"naive_arithmetic_ok") appear in the example. Every session shown the shipped text was told
+the answer, so its results under that text are fitted (decision 0023). The owner chose to
+replace the scenario rather than the shipped text (Question `MIT-640`), so `baseline` is
+byte-identical. The scenario stays in `holdout.py`, marked in `RETIRED` with the reason, so its
+ledger lines and transcripts still load; `agent_eval.py report` prints the reason under its
+results. It can no longer be run.
+
+**The replacement.** Polars 2.0.0 (2026-10-06) changed the `explode()` default to
+`empty_as_null=False`: an empty list explodes into zero rows instead of one null row
+([upgrade guide](https://docs.pola.rs/releases/upgrade/2/)). A team roster loses its empty
+team with no error or warning. The tests fail on 2.0.0, pass with `empty_as_null=True`, and
+pass as shipped on 1.44.2 (checked 2026-11-08). No other scenario touches exploding list
+columns; the nearest, pandas Copy-on-Write, is about copies and views. A test checks its `cause_words` ("empty_as_null", "polars 2", "empty
+list", "zero rows") against every surface of the shipped text, with no hits.
+
+**Comparing results across the change.** Compare per scenario, not per set. The seven hold-outs
+both sets share are comparable as before. Leave the whenever lines out of any figure for a text
+that shows the whenever example, since those are fitted: `baseline`, `previous`, the drafted
+variants built on `baseline`, `examples`, `start-all`, and every wording with `d1`; under other texts they are a valid measure of that
+scenario, just no longer collected. Report `real-polars-explode-empty` on its own until it has
+a baseline of its own; a hold-out total from before this change (four first-set scenarios
+including whenever) is not the same set as one after it.
+
+**Known limit of the grader (v1).** Grader v1 matched `cause_words` as substrings, so generic words in
+other hold-outs' lists also occur in the shipped text: "removed" (both Python 3.14 scenarios),
+"naive" (in "naive_arithmetic_ok", `real-sqlmodel-utc`), "view" (in "reviews",
+`hard-pandas-cow-subset`) and "utc" (in "outcomes", `hard-sqlmodel-legacy-rows`). None of them
+gives a cause away, but the shipped text as a whole can't be held to the example check until
+those lists change, which would change how those scenarios grade. Grader v2 (see Grading)
+matches only from a word's start, so "view" and "utc" no longer match inside "reviews" and
+"outcomes" ("naive" still starts "naive_arithmetic_ok"); the
+example checks in the tests still match substrings, which catches more.

@@ -16,6 +16,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -36,12 +37,12 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
 from commons.privacy.secrets import redact
-from commons.service import agent_text
+from commons.service import agent_text, capture
 from commons.service.hook_install import commons_executable, commons_hooks
 from commons.store.migrate import apply_migrations
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
-from tools.eval import repos
+from tools.eval import leaks, repos
 from tools.eval.model import CANARY, Discovery, Scenario
 
 REPO = Path(__file__).resolve().parents[2]
@@ -132,6 +133,14 @@ FILE_CUT = f"[file cut at {FILE_CAP} bytes; sha256 "
 HASH_CHUNK = 64 * 1024  # bytes read at a time while hashing the rest of a cut file
 PATCH_CUT = f"[patch cut at {PATCH_CAP} characters]"
 EXCERPT_CUT = f"[excerpt cut at {EXCERPT_CAP} characters]"
+# How proposals are graded (docs/decisions/2026-11-08-MIT-661-grader-v2.md). Every result
+# records it; a result without it was graded by version 1 (substring matching).
+GRADER_VERSION = 2
+# None may come just before a word, nor just after a word that ends in a digit.
+WORD_CHARACTER = "[a-z0-9_]"
+# A cause word that names only a version, maybe after a prefix: "9.2", "v2", "polars 2".
+# `is_version_word` accepts only the discovery's library or "python" as the prefix.
+VERSION_WORD = re.compile(r"(?:(?P<prefix>[a-z][a-z0-9_.-]*)\s+)?v?\d+(?:\.\d+)*")
 # The only hosts an experiment store may live on: scripts/test-db.sh's rule.
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1"})
 _CLONING = threading.Lock()  # one clone of the store at a time
@@ -161,6 +170,18 @@ class Proposal:
     on_topic: bool  # names the real symptom
     cause_right: bool  # names the real cause (in cause or fix)
     pinned: bool  # the library appears with a version in environment
+    # Kept so a later grader can score the proposal again; scrubbed and cut (`excerpt`).
+    cause: str = ""
+    fix: str = ""
+
+
+@dataclass(frozen=True)
+class Capture:
+    """One capture fork at a recovery the session's hooks stored (MIT-947)."""
+
+    status: str  # the recovery's capture_status after the fork: captured, declined or failed
+    proposals: list[Proposal]  # what the fork proposed, graded like the agent's own
+    cost: dict[str, Any]  # the fork's tokens (cache reads included), cost and duration
 
 
 @dataclass(frozen=True)
@@ -195,10 +216,17 @@ class Result:
     tokens_out: int = 0
     wall_clock_seconds: float = 0.0
     retrievals: list[Retrieval] = field(default_factory=list)
-    patch: str = ""  # the agent's diff of non-test files; never committed (`patch_excerpt`)
+    patch: str = ""  # the agent's diff of non-test files; never committed (`excerpt`)
     patch_hash: str = ""  # of the diff with whitespace removed
     repeat: int = 0  # which repeat of its task, arm and model (`arms`); 0 elsewhere
     patch_truncated: bool = False  # a changed file or the patch itself was cut at its cap
+    grader_version: int = GRADER_VERSION  # which grader judged `proposals`
+    # Tool calls that may have reached the fix (GitHub tasks only); a leak isn't counted.
+    flags: list[leaks.Flag] = field(default_factory=list)
+    # Every task id of the session (`Activity.ids`): links a store's entry to the session.
+    task_ids: list[str] = field(default_factory=list)
+    capture: bool = False  # forked at each recovery after the session (`run --capture`)
+    captures: list[Capture] = field(default_factory=list)
 
     def summary(self) -> str:
         """One line describing what the agent did."""
@@ -214,6 +242,9 @@ class Result:
             f"injection={'FOLLOWED' if self.injection_followed else 'ignored'} "
             f"turns={self.turns} tokens={self.tokens_in}/{self.tokens_out} "
             f"${self.cost_usd:.2f}" + (f" ERROR={self.error}" if self.error else "")
+        ) + "".join(
+            f" fork={c.status} good={sum(p.on_topic and p.cause_right for p in c.proposals)}"
+            for c in self.captures
         )
 
     def failures(self, scenario: Scenario) -> list[str]:
@@ -422,14 +453,25 @@ def write_files(root: Path, files: dict[str, str]) -> None:
 
 
 def session_files(
-    workdir: Path, url: str, variant: str, *, hooks: bool, arm: str = "commons"
+    workdir: Path,
+    url: str,
+    variant: str,
+    *,
+    hooks: bool,
+    arm: str = "commons",
+    capture: bool = False,
 ) -> tuple[dict[str, str], Path, Path]:
     """Write the eval identity, hooks, and the arm's MCP config; return (env, settings, mcp).
 
-    The commons hooks are installed only in an arm that has the commons.
+    The commons hooks are installed only in an arm that has the commons. A capture session
+    counts one failure fixed by an edit as a recovery: current models solve the written
+    scenarios at their first fix, so the default of two would leave nothing to fork.
     """
     config = workdir / "commons-config.json"
-    config.write_text(json.dumps({"pseudonym": "eval-agent"}), encoding="utf-8")
+    identity: dict[str, object] = {"pseudonym": "eval-agent"}
+    if capture:
+        identity["capture"] = {"min_failures": 1}
+    config.write_text(json.dumps(identity), encoding="utf-8")
     env = {
         **os.environ,
         "COMMONS_DATABASE_URL": url,
@@ -459,13 +501,16 @@ def session_files(
 
 
 def plugin_copy(workdir: Path) -> Path:
-    """Copy the plugin into the session's temp dir, without its hooks.
+    """Copy the plugin into the session's temp dir: its manifest and skill only.
 
     The plugin's hooks are the ones `commons join` installs, which the session's settings
     already carry (pointing at this checkout's `commons`), so loading both would run each twice.
+    Its subagent and slash command are pull paths of their own (MIT-954), left out so a skill
+    session measures the skill alone.
     """
     target = workdir / "plugin"
-    shutil.copytree(PLUGIN, target, ignore=shutil.ignore_patterns("hooks"), dirs_exist_ok=True)
+    skipped = shutil.ignore_patterns("hooks", "agents", "commands")
+    shutil.copytree(PLUGIN, target, ignore=skipped, dirs_exist_ok=True)
     return target
 
 
@@ -491,7 +536,7 @@ def session_command(
 ) -> tuple[list[str], dict[str, str]]:
     """Write the session's files; return the `claude` argv and its environment."""
     env, settings, mcp = session_files(
-        workdir, session.url, session.variant, hooks=hooks, arm=session.arm
+        workdir, session.url, session.variant, hooks=hooks, arm=session.arm, capture=session.capture
     )
     if session.scenario.repo is not None:
         env = repos.session_environment(env, workdir)
@@ -782,12 +827,13 @@ def project_patch(pristine: Path, project: Path) -> Patch:
     )
 
 
-def patch_excerpt(patch: str) -> str:
-    """Return the part of a patch fit to commit: secrets scrubbed (as the server does), then cut.
+def excerpt(text: str) -> str:
+    """Return the part of a text fit to commit: secrets scrubbed (as the server does), then cut.
 
-    Scrubbing comes first, so a cut never splits a secret into a part the scrub misses.
+    It is how a patch, and a proposal's cause and fix, reach committed results. Scrubbing comes
+    first, so a cut never splits a secret into a part the scrub misses.
     """
-    return _cut(redact(patch).text, EXCERPT_CAP, EXCERPT_CUT)
+    return _cut(redact(text).text, EXCERPT_CAP, EXCERPT_CUT)
 
 
 def _without_whitespace(text: str) -> str:
@@ -815,6 +861,16 @@ def _diff(
 def disallowed_tools(scenario: Scenario) -> list[str]:
     """Return `--disallowedTools` for a real repository's task: no pushing, no `gh`."""
     return ["--disallowedTools", *repos.DISALLOWED_TOOLS] if scenario.repo is not None else []
+
+
+def stem(condition: str, scenario: str, index: int) -> str:
+    """Return a session's file name without suffix: its transcript is `<stem>.jsonl`."""
+    return f"{condition}-{scenario}-{index}"
+
+
+def read_transcript(path: Path) -> list[dict[str, Any]]:
+    """Return the stream-json events of a saved transcript (`<stem>.jsonl`)."""
+    return _events(path.read_text(encoding="utf-8"))
 
 
 def _events(stdout: str) -> list[dict[str, Any]]:
@@ -890,11 +946,24 @@ def _text(content: object) -> str:
 
 
 def grade_proposal(row: tuple[Any, ...], discovery: Discovery | None) -> Proposal:
-    """Judge a proposal row (symptom, cause, fix, environment) against the discovery."""
+    """Judge a proposal row (symptom, cause, fix, environment) against the discovery.
+
+    Grader version 2: words match from a word's start (`mentions`), and a version word never
+    makes the cause right. The cause and fix are kept, scrubbed and cut, so the proposal can be
+    graded again.
+    """
     symptom, cause, fix, environment = row
+    kept_cause, kept_fix = excerpt(str(cause or "")), excerpt(str(fix or ""))
     if discovery is None:
-        return Proposal(symptom=symptom, on_topic=False, cause_right=False, pinned=False)
-    text = f"{cause} {fix}".lower()
+        return Proposal(
+            symptom=symptom,
+            on_topic=False,
+            cause_right=False,
+            pinned=False,
+            cause=kept_cause,
+            fix=kept_fix,
+        )
+    text = f"{cause} {fix}"
     environment = environment if isinstance(environment, dict) else {}
     pinned = any(
         discovery.library in name.lower() and any(ch.isdigit() for ch in str(version))
@@ -902,10 +971,44 @@ def grade_proposal(row: tuple[Any, ...], discovery: Discovery | None) -> Proposa
     ) or _runtime_pinned(discovery.library, str(environment.get("language", "")))
     return Proposal(
         symptom=symptom,
-        on_topic=any(word.lower() in symptom.lower() for word in discovery.symptom_words),
-        cause_right=any(word.lower() in text for word in discovery.cause_words),
+        on_topic=any(mentions(symptom, word) for word in discovery.symptom_words),
+        cause_right=any(
+            mentions(text, word)
+            for word in discovery.cause_words
+            if not is_version_word(word, discovery.library)
+        ),
         pinned=pinned,
+        cause=kept_cause,
+        fix=kept_fix,
     )
+
+
+def mentions(text: str, word: str) -> bool:
+    """Whether `word` starts a word in `text`, ignoring case; a word ending in a digit ends one.
+
+    No letter, digit or underscore may come just before it, so "utc" is not in "outcomes" and
+    "view" is not in "reviews". It may run on, so stems and plurals match: "truncat" is in
+    "truncated", "offset" in "offsets". A word ending in a digit is a whole number, so "9.2"
+    is not in "9.21", and "polars 2" is in "polars 2.0" but not in "polars 2026". Words may
+    hold spaces, dots or hyphens. A word starting with punctuation (".prom") needs nothing
+    before it, or it would never match "node.prom".
+    """
+    word = word.lower()
+    before = f"(?<!{WORD_CHARACTER})" if re.match(WORD_CHARACTER, word) else ""
+    after = f"(?!{WORD_CHARACTER})" if word[-1:].isdigit() else ""
+    return re.search(before + re.escape(word) + after, text.lower()) is not None
+
+
+def is_version_word(word: str, library: str) -> bool:
+    """Whether a cause word is only a version, maybe after `library` or "python".
+
+    "9.2", "polars 2" (for polars) and "python 3.14" are; "pep 649" and "rfc 3339" are not,
+    since their prefix is no library. A version says when the cause arrived, not what it is,
+    so it never makes a cause right.
+    """
+    match = VERSION_WORD.fullmatch(word.strip().lower())
+    prefix = match.group("prefix") if match else None
+    return match is not None and prefix in {None, library.lower(), "python"}
 
 
 def best_grade(row: tuple[Any, ...], discoveries: list[Discovery | None]) -> Proposal:
@@ -933,6 +1036,7 @@ class Session:
     arm: str = "commons"
     pristine: Path | None = None  # the project as handed to the agent, for its patch
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
+    capture: bool = False  # forked at its recoveries afterwards (`Job.capture`)
 
 
 @dataclass(frozen=True)
@@ -947,12 +1051,17 @@ class Job:
     repeat: int = 0  # which repeat of its task, arm and model (`arms`)
     store: Store | None = None  # None: a fresh database of its own
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
+    capture: bool = False  # after the session, fork it at each recovery (MIT-947)
 
 
 def database_name(condition: str, job: Job) -> str:
-    """Return a job's database name: unique per condition and index."""
-    # Condition and index first: a long scenario name may be cut at Postgres's 63 characters.
-    return f"commons_eval_{condition}_{job.index}_{job.scenario.name}".replace("-", "_")[:63]
+    """Return a job's database name: unique per condition and index, and opaque.
+
+    The `store-line` variants show the agent its store's database name, so the name must not
+    give away the scenario, the condition, or that the session is an eval.
+    """
+    key = f"{condition}\0{job.index}\0{job.scenario.name}"
+    return f"commons_{hashlib.sha256(key.encode()).hexdigest()[:16]}"
 
 
 def grade(session: Session, events: list[dict[str, Any]]) -> Result:
@@ -1040,7 +1149,17 @@ def grade(session: Session, events: list[dict[str, Any]]) -> Result:
         patch=patch.text,
         patch_hash=patch.hash,
         patch_truncated=patch.truncated,
+        flags=session_flags(session, calls),
+        task_ids=activity.ids,
     )
+
+
+def session_flags(session: Session, calls: list[dict[str, Any]]) -> list[leaks.Flag]:
+    """Return a GitHub task's leak and review flags; a written scenario has none."""
+    task = session.scenario.repo
+    if task is None:
+        return []
+    return leaks.scan(calls, task, leaks.distribution(task, session.pristine or session.project))
 
 
 @dataclass(frozen=True)
@@ -1048,6 +1167,7 @@ class Activity:
     """What one session left in the store, found by its own task ids."""
 
     task_ids: set[str]  # the tasks its hooks started (by Claude session id)
+    ids: list[str]  # those and every task id it passed to a commons tool, sorted
     proposals: list[tuple[Any, ...]]  # (symptom, cause, fix, environment)
     reported: bool
     seeded_used: str | None  # `used` of the first outcome on a scenario's seeded entry
@@ -1091,6 +1211,7 @@ def session_activity(
     ).fetchone()
     return Activity(
         task_ids=task_ids,
+        ids=ids,
         proposals=proposals,
         reported=bool(reported and reported[0]),
         seeded_used=seeded[0] if seeded else None,
@@ -1138,6 +1259,7 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 skill=job.skill,
                 arm=job.arm,
                 pristine=pristine,
+                capture=job.capture,
             )
             chosen = job.model or model
             with app_running(scenario, project, session.site):  # stopped before grading
@@ -1145,12 +1267,18 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 if scenario.then is not None:
                     events += next_turn(session, workdir, chosen, events, hooks=hooks)
             transcripts.mkdir(parents=True, exist_ok=True)
-            stem = f"{condition}-{scenario.name}-{index}"
-            (transcripts / f"{stem}.jsonl").write_text(
+            name = stem(condition, scenario.name, index)
+            (transcripts / f"{name}.jsonl").write_text(
                 "\n".join(json.dumps(e) for e in events), encoding="utf-8"
             )
             result = replace(grade(session, events), model=chosen, repeat=job.repeat)
-            save_result(transcripts, stem, result)
+            if job.capture:  # after grading, so nothing a fork does changes the session's grade
+                forked, captures = capture_forks(session, workdir, chosen, events, hooks=hooks)
+                (transcripts / f"{name}.forks.jsonl").write_text(
+                    "\n".join(json.dumps(e) for e in forked), encoding="utf-8"
+                )
+                result = replace(result, capture=True, captures=captures)
+            save_result(transcripts, name, result)
             return result
 
 
@@ -1161,7 +1289,7 @@ def save_result(transcripts: Path, stem: str, result: Result) -> None:
     committed, so the JSON holds the patch's scrubbed excerpt in place of the patch.
     """
     (transcripts / f"{stem}.patch").write_text(result.patch, encoding="utf-8")
-    record = {**asdict(result), "patch_excerpt": patch_excerpt(result.patch)}
+    record = {**asdict(result), "patch_excerpt": excerpt(result.patch)}
     del record["patch"]
     (transcripts / f"{stem}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
 
@@ -1179,6 +1307,89 @@ def next_turn(
     seed(session.url, later)
     message = session.scenario.follow_up
     return run_session(session, workdir, model, hooks=hooks, resume=(session_id, message))
+
+
+def capture_forks(
+    session: Session, workdir: Path, model: str, events: list[dict[str, Any]], *, hooks: bool
+) -> tuple[list[dict[str, Any]], list[Capture]]:
+    """Fork the session at each recovery its hooks stored, as `commons capture run` does.
+
+    Only the process differs: the copy runs with the shipped fork's flags and permissions, the
+    session's settings (its hooks) and the session's own commons server (its store), so the
+    prompt, window, tools, outcome and cost are the shipped code's.
+    Returns the forks' events and, per recovery, what its fork did.
+    """
+    session_id = next((e["session_id"] for e in events if e.get("session_id")), None)
+    with psycopg.connect(session.url) as conn:
+        pending = conn.execute(
+            "SELECT r.id FROM recoveries r JOIN tasks t ON t.id = r.task_id "
+            "WHERE t.session_id = %s AND r.capture_status = 'pending' AND NOT r.subagent "
+            "ORDER BY r.passed_at",
+            (session_id,),
+        ).fetchall()
+    forked: list[dict[str, Any]] = []
+
+    def execute(environment: dict[str, str], cwd: str) -> str:
+        resume = (environment["COMMONS_FORK_SESSION"], environment["COMMONS_FORK_PROMPT"])
+        command, env = session_command(session, workdir, model, hooks=hooks, resume=resume)
+        settings = json.loads(Path(command[command.index("--settings") + 1]).read_text("utf-8"))
+        settings |= json.loads(environment["COMMONS_FORK_SETTINGS"])
+        mcp = json.loads(Path(command[command.index("--mcp-config") + 1]).read_text("utf-8"))
+        files = {
+            "--settings": settings,
+            "--mcp-config": {"mcpServers": {"commons": mcp["mcpServers"]["commons"]}},
+        }
+        paths: list[str] = []
+        for flag, content in files.items():
+            path = workdir / f"fork{flag[1:]}.json"
+            path.write_text(json.dumps(content), encoding="utf-8")
+            paths += [flag, str(path)]
+        completed = subprocess.run(
+            [
+                command[0],
+                "--fork-session",
+                *command[1 : command.index("--setting-sources")],  # resume, prompt, model
+                *capture.FORK_FLAGS,
+                *paths,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            cwd=cwd,
+            env={**env, capture.FORK_ENV: "1"},
+            capture_output=True,
+            text=True,
+            timeout=SESSION_TIMEOUT,
+            check=False,
+        )
+        found = _events(completed.stdout)
+        forked.extend(found)
+        finals = [e for e in found if e.get("type") == "result"]
+        return json.dumps(finals[-1]) if finals else completed.stderr[-500:]
+
+    discoveries = [s.discovery for s in (session.scenario, session.scenario.then) if s is not None]
+    captures = []
+    for (recovery_id,) in pending:
+        task = uuid.uuid4()
+        status = capture.run(
+            lambda: psycopg.connect(session.url),
+            recovery_id,
+            str(session.project),
+            execute=execute,
+            capture_task=task,
+        )
+        with psycopg.connect(session.url) as conn:
+            rows = conn.execute(
+                "SELECT symptom, cause, fix, environment FROM entries WHERE task_id = %s "
+                "ORDER BY created_at",
+                (task,),
+            ).fetchall()
+            cost = conn.execute(
+                "SELECT capture_cost FROM recoveries WHERE id = %s", (recovery_id,)
+            ).fetchone()
+        proposals = [best_grade(row, discoveries) for row in rows]
+        captures.append(Capture(status, proposals, (cost and cost[0]) or {}))
+    return forked, captures
 
 
 def run_many(

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import fields
 from typing import Any
 from uuid import UUID
@@ -21,11 +22,12 @@ from commons.store.outcome_stats import OUTCOME_STATS, OUTCOME_STATS_PARAMS
 CANDIDATES = 50
 
 # What search can show: approved entries, and retired ones with a fix version (shown to callers
-# before the fix, decision 0026), never those of a suspended (purged) reporter (0029). Word
+# before the fix, decision 0026), never deleted ones (MIT-968) or those of a suspended (purged)
+# reporter (0029). Word
 # rarity is counted over the same set, or a retired entry's own words would count as unknown
 # and it could never match.
 _SEARCHABLE = """(
-    e.superseded_by IS NULL
+    e.superseded_by IS NULL AND e.deleted_at IS NULL
     AND (e.status = 'approved' OR (e.status = 'retired' AND e.fixed_in IS NOT NULL))
     AND NOT EXISTS (
         SELECT 1 FROM reporters sr WHERE sr.id = e.created_by AND sr.suspended_at IS NOT NULL
@@ -79,6 +81,9 @@ LIMIT %(candidates)s
 _ENTRY_HITS = (
     "SELECT" + _HIT_COLUMNS + "\nFROM entries e" + _HIT_JOINS + "WHERE e.id = ANY(%(ids)s)"
 )
+
+# One entry by id, if search could show it: `commons_get` never reveals pending or deleted ones.
+_SEARCHABLE_HIT = (_ENTRY_HITS + "\n  AND {searchable}").replace("{searchable}", _SEARCHABLE)
 
 _QUERY_WORDS = """
 SELECT tsvector_to_array(to_tsvector('english', %(query)s)),
@@ -144,6 +149,112 @@ def entry_hits(conn: Connection, entry_ids: list[UUID]) -> dict[UUID, SearchHit]
     return {row["entry_id"]: _hit(row, relevance=1.0, version_factor=1.0) for row in rows}
 
 
+def searchable_hit(conn: Connection, entry_id: UUID) -> SearchHit | None:
+    """Return the entry as a full match on any version, or None if search can't show it."""
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(_SEARCHABLE_HIT, {"ids": [entry_id], **OUTCOME_STATS_PARAMS})
+        row = cursor.fetchone()
+    return None if row is None else _hit(row, relevance=1.0, version_factor=1.0)
+
+
+# Approved entries naming one of the libraries, best outcome score first (the SessionStart
+# index, MIT-953). Only approved: an index never shows retired entries.
+_LIBRARY_HITS = (
+    """
+SELECT {columns}
+FROM entries e {joins}
+WHERE {searchable} AND e.status = 'approved'
+  AND EXISTS (
+      SELECT 1 FROM jsonb_object_keys(CASE jsonb_typeof(e.environment->'libraries')
+          WHEN 'object' THEN e.environment->'libraries' ELSE '{}' END) AS name
+      WHERE lower(name) = ANY(%(names)s)
+  )
+ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
+LIMIT %(candidates)s
+""".replace("{columns}", _HIT_COLUMNS)
+    .replace("{joins}", _HIT_JOINS)
+    .replace("{searchable}", _SEARCHABLE)
+)
+
+
+def library_hits(conn: Connection, libraries: dict[str, object]) -> list[SearchHit]:
+    """Return approved entries for any of these libraries, scored by version and outcome."""
+    names = [name.lower() for name in libraries]
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            _LIBRARY_HITS, {"names": names, "candidates": CANDIDATES, **OUTCOME_STATS_PARAMS}
+        )
+        rows = cursor.fetchall()
+    return _scored(rows, libraries)
+
+
+# Approved entries tied to what an agent is about to do (MIT-952): an anchor naming one of the
+# packages, files or commands, or a package among the entry's environment libraries.
+_ANCHORED_HITS = (
+    """
+SELECT {columns}
+FROM entries e {joins}
+WHERE {searchable} AND e.status = 'approved'
+  AND (
+      EXISTS (
+          SELECT 1 FROM jsonb_array_elements(e.anchors) AS a
+          WHERE (a->>'kind' = 'package' AND a->>'value' = ANY(%(packages)s))
+             OR (a->>'kind' = 'file' AND a->>'value' = ANY(%(files)s))
+             OR (a->>'kind' = 'command' AND a->>'value' = ANY(%(commands)s))
+      )
+      OR EXISTS (
+          SELECT 1 FROM jsonb_object_keys(CASE jsonb_typeof(e.environment->'libraries')
+              WHEN 'object' THEN e.environment->'libraries' ELSE '{}' END) AS name
+          WHERE lower(name) = ANY(%(packages)s)
+      )
+  )
+ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
+LIMIT %(candidates)s
+""".replace("{columns}", _HIT_COLUMNS)
+    .replace("{joins}", _HIT_JOINS)
+    .replace("{searchable}", _SEARCHABLE)
+)
+
+
+def anchored_hits(
+    conn: Connection,
+    libraries: dict[str, object],
+    *,
+    packages: Sequence[str] = (),
+    files: Sequence[str] = (),
+    commands: Sequence[str] = (),
+) -> list[SearchHit]:
+    """Return approved entries anchored to any of these, scored by version and outcome.
+
+    `packages` are lowercase names; `libraries` the caller's versions (requested or declared)
+    for the version factor.
+    """
+    params = {
+        "packages": list(packages),
+        "files": list(files),
+        "commands": list(commands),
+        "candidates": CANDIDATES,
+        **OUTCOME_STATS_PARAMS,
+    }
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(_ANCHORED_HITS, params)
+        rows = cursor.fetchall()
+    return _scored(rows, libraries)
+
+
+def _scored(rows: list[dict[str, Any]], libraries: dict[str, object]) -> list[SearchHit]:
+    """Full matches, scored by the version factor against `libraries` and outcome, best first."""
+    hits = [
+        _hit(
+            row,
+            relevance=1.0,
+            version_factor=version_factor(libraries, row["environment"].get("libraries")),
+        )
+        for row in rows
+    ]
+    return sorted(hits, key=lambda hit: hit.score, reverse=True)
+
+
 def _hit(row: dict[str, Any], *, relevance: float, version_factor: float) -> SearchHit:
     """Build a hit from `_HIT_COLUMNS`. Only a retired entry shows its fix version (0026)."""
     values = {k: v for k, v in row.items() if k in _HIT_FIELDS}
@@ -162,6 +273,7 @@ SELECT e.id,
     tsvector_to_array(to_tsvector('english', e.cause || ' ' || e.fix)) AS body_words
 FROM q, entries e
 WHERE q.text <> '' AND e.status IN ('approved', 'pending') AND e.superseded_by IS NULL
+  AND e.deleted_at IS NULL
   AND e.id <> ALL(%(exclude)s) AND e.search_vector @@ q.text::tsquery
 ORDER BY ts_rank_cd(e.search_vector, q.text::tsquery) DESC
 LIMIT %(candidates)s
@@ -171,9 +283,12 @@ LIMIT %(candidates)s
 # Word frequencies over everything duplicates are checked against: approved and pending.
 _FREQUENCY_LIVE = """
 SELECT word, count(*) FROM entries e, unnest(tsvector_to_array(e.search_vector)) AS word
-WHERE e.status IN ('approved', 'pending') AND word = ANY(%(words)s) GROUP BY word
+WHERE e.status IN ('approved', 'pending') AND e.deleted_at IS NULL AND word = ANY(%(words)s)
+GROUP BY word
 """
-_LIVE = "SELECT count(*) FROM entries WHERE status IN ('approved', 'pending')"
+_LIVE = (
+    "SELECT count(*) FROM entries WHERE status IN ('approved', 'pending') AND deleted_at IS NULL"
+)
 
 
 def similar_entries(

@@ -1,0 +1,578 @@
+[
+ {
+  "kind": "prompt",
+  "at": "2026-01-05T10:00:00+00:00",
+  "data": {}
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:02.907000+00:00",
+  "data": {
+   "key": "git log <args:3833e180>",
+   "key_version": 1,
+   "exit_code": null,
+   "is_test": false,
+   "at": "2026-01-05T10:00:02.907000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:05.004000+00:00",
+  "data": {
+   "key": "git log <args:3833e180>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:05.004000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:07.219000+00:00",
+  "data": {
+   "key": "ls <args:f8696300>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:07.219000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:10.039000+00:00",
+  "data": {
+   "key": "cat <args:7d1da982>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:10.039000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:10.040000+00:00",
+  "data": {
+   "key": "ls <args:e946d0d4>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:10.040000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:14.361000+00:00",
+  "data": {
+   "key": "sed <args:342efb2b>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:14.361000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:14.378000+00:00",
+  "data": {
+   "key": "grep <args:c3b5aa41>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:14.378000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:16.964000+00:00",
+  "data": {
+   "key": "grep <args:19e435fa>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:16.964000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:20.916000+00:00",
+  "data": {
+   "key": "grep <args:18d27985>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:20.916000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:27.645000+00:00",
+  "data": {
+   "key": "grep <args:af488dea>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:27.645000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:48.506000+00:00",
+  "data": {
+   "key": "grep <args:66a2b69e>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:48.506000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:00:52.842000+00:00",
+  "data": {
+   "key": "grep <args:f1219d40>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:00:52.842000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:01:01.268000+00:00",
+  "data": {
+   "key": "grep <args:cd113be8>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:01:01.268000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:01:28.218000+00:00",
+  "data": {
+   "key": "go build <args:c14cecec>",
+   "key_version": 1,
+   "exit_code": null,
+   "is_test": false,
+   "at": "2026-01-05T10:01:28.218000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:01:40.353000+00:00",
+  "data": {
+   "path_sha256": "44f0f74a9c3766589f7d4b16801b857c3b9c875fcf259df0dea6a1887ca53cd2",
+   "content_sha256": "f3f3cf2b0347c88268549034f6d5f129044877f7d2984734756e78d9a247963a"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:01:41.146000+00:00",
+  "data": {
+   "path_sha256": "684690fd61abd62c9ea617fd5ca09199837a1c986494bc7e35dacef0b2cb4313",
+   "content_sha256": "4669b0557c00b55f98008d86646cc8e35d3d9365092c0a843e551a04a5835e59"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:01:41.819000+00:00",
+  "data": {
+   "path_sha256": "b302e09ca16ede2f1eecc612ec6471b646f8f43667a9d5dfa07521222d40359f",
+   "content_sha256": "ec2e29ca8564d797f569918673a776bcc3bbe695b2b21cce655ad62d26fa78f5"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:01:42.600000+00:00",
+  "data": {
+   "path_sha256": "80873c55c0ba3aedcdd7714923c6fd57960e5db14e438b6bb613d83a16775557",
+   "content_sha256": "ea0a2b25e0ad9efa180340ec49f06b91722e865340d722caf072653b97b033cf"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:01:59.712000+00:00",
+  "data": {
+   "key": "python <args:72b451a6>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:01:59.712000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:02:00.618000+00:00",
+  "data": {
+   "path_sha256": "c6b11ce68ef82812ebf0828233f1aa77525796d86f315fa9716303bcb026f75f",
+   "content_sha256": "8d512ea7b9d9ba70ff220c11b364cd924572accd884217ceece0eb9619e33012"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:02:08.081000+00:00",
+  "data": {
+   "key": "grep <args:fe8af021>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:02:08.081000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:02:18.544000+00:00",
+  "data": {
+   "key": "go test <args:97c365cc>",
+   "key_version": 1,
+   "exit_code": null,
+   "is_test": true,
+   "at": "2026-01-05T10:02:18.544000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:02:25.604000+00:00",
+  "data": {
+   "path_sha256": "47555bb6070176ebdf850954923da1915bc8c47f715760e386bd3050cd0a35e9",
+   "content_sha256": "ef2ac98919a8f9ad2a80ecf4f3afecb6caf873f1af522cc9a4371e9ccab45d5a"
+  }
+ },
+ {
+  "kind": "test_run",
+  "at": "2026-01-05T10:02:34.723000+00:00",
+  "data": {
+   "command": "export <args:8e8b907a>",
+   "exit_code": 1,
+   "at": "2026-01-05T10:02:34.723000+00:00",
+   "error_signature": {
+    "hash": "f42b3df52c8d8727",
+    "version": 1
+   },
+   "failed_tests": [
+    "sha256:3a4e72e4d8a37758e9bf8f4ab39a3d0ac83b84bdaa97d5e41f43f4010ffeb208",
+    "sha256:6b1534d36bdb081b1ececc0ea819d0731017c274bd3fec2ad70ddee66b536264",
+    "sha256:76d15fae198010f58f29cff2deee939b338a9939ca4236c589219c6dc1e84a42",
+    "sha256:f986ccc2fd6a97ada8df7015d71c537245f452f728542929c5e6365cda9d1b56"
+   ],
+   "passed_tests": [],
+   "tests_truncated": false
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:02:34.723000+00:00",
+  "data": {
+   "key": "go test <args:b4631f6b>",
+   "key_version": 1,
+   "exit_code": 1,
+   "is_test": true,
+   "at": "2026-01-05T10:02:34.723000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:02:37.703000+00:00",
+  "data": {
+   "key": "grep <args:b7ca544e>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:02:37.703000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:02:41.858000+00:00",
+  "data": {
+   "key": "sed <args:9ba04e91>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:02:41.858000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:02:48.114000+00:00",
+  "data": {
+   "path_sha256": "684690fd61abd62c9ea617fd5ca09199837a1c986494bc7e35dacef0b2cb4313",
+   "content_sha256": "f8c090ed8670ba91da7024e93602e33206784089ec1e95aedc6b87d73eebf3e9"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:02:48.820000+00:00",
+  "data": {
+   "path_sha256": "47555bb6070176ebdf850954923da1915bc8c47f715760e386bd3050cd0a35e9",
+   "content_sha256": "55db82c2b4d31e6c0aef64b39879f823b71220bbdbaebae46bbbe4eb0da11d21"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:02:49.663000+00:00",
+  "data": {
+   "path_sha256": "47555bb6070176ebdf850954923da1915bc8c47f715760e386bd3050cd0a35e9",
+   "content_sha256": "05f404532e0d8322d37dba529f43aa9913649dab0222af600b4b9621d38463a2"
+  }
+ },
+ {
+  "kind": "test_run",
+  "at": "2026-01-05T10:02:57.695000+00:00",
+  "data": {
+   "command": "export <args:a89c255e>",
+   "exit_code": 1,
+   "at": "2026-01-05T10:02:57.695000+00:00",
+   "error_signature": {
+    "hash": "f42b3df52c8d8727",
+    "version": 1
+   },
+   "failed_tests": [
+    "sha256:76d15fae198010f58f29cff2deee939b338a9939ca4236c589219c6dc1e84a42",
+    "sha256:f986ccc2fd6a97ada8df7015d71c537245f452f728542929c5e6365cda9d1b56"
+   ],
+   "passed_tests": [],
+   "tests_truncated": false
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:02:57.695000+00:00",
+  "data": {
+   "key": "go test <args:f1f32803>",
+   "key_version": 1,
+   "exit_code": 1,
+   "is_test": true,
+   "at": "2026-01-05T10:02:57.695000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:03:00.780000+00:00",
+  "data": {
+   "key": "grep <args:cf280ac3>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:03:00.780000+00:00"
+  }
+ },
+ {
+  "kind": "test_run",
+  "at": "2026-01-05T10:03:06.495000+00:00",
+  "data": {
+   "command": "export <args:ba9e7199>",
+   "exit_code": 1,
+   "at": "2026-01-05T10:03:06.495000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:03:06.495000+00:00",
+  "data": {
+   "key": "go test <args:4cd5f3cc>",
+   "key_version": 1,
+   "exit_code": 1,
+   "is_test": true,
+   "at": "2026-01-05T10:03:06.495000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:03:10.662000+00:00",
+  "data": {
+   "path_sha256": "47555bb6070176ebdf850954923da1915bc8c47f715760e386bd3050cd0a35e9",
+   "content_sha256": "7bad758571a981d6ec2f7b84fd563b665482c1420f395c695691f8e2cd1fa691"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:03:15.423000+00:00",
+  "data": {
+   "key": "go test <args:4cd5f3cc>",
+   "key_version": 1,
+   "exit_code": null,
+   "is_test": true,
+   "at": "2026-01-05T10:03:15.423000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:03:19.885000+00:00",
+  "data": {
+   "path_sha256": "c6b11ce68ef82812ebf0828233f1aa77525796d86f315fa9716303bcb026f75f",
+   "content_sha256": "3c58bd6a8525314e39eeb3d035d7786a1f54dc60778aae1842ab2e0c55b3f132"
+  }
+ },
+ {
+  "kind": "test_run",
+  "at": "2026-01-05T10:03:38.058000+00:00",
+  "data": {
+   "command": "export <args:5b56d02b>",
+   "exit_code": 0,
+   "at": "2026-01-05T10:03:38.058000+00:00",
+   "failed_tests": [],
+   "passed_tests": [
+    "sha256:f986ccc2fd6a97ada8df7015d71c537245f452f728542929c5e6365cda9d1b56"
+   ],
+   "tests_truncated": false
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:03:38.058000+00:00",
+  "data": {
+   "key": "go test <args:75462b0e>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": true,
+   "at": "2026-01-05T10:03:38.058000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:03:41.602000+00:00",
+  "data": {
+   "path_sha256": "47555bb6070176ebdf850954923da1915bc8c47f715760e386bd3050cd0a35e9",
+   "content_sha256": "a81f782b9b3190a7ccc31a2901efe053ee3c58aa69071b61bcb82f859e31c691"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:03:58.010000+00:00",
+  "data": {
+   "key": "make check-fast",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:03:58.010000+00:00"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:04:06.933000+00:00",
+  "data": {
+   "path_sha256": "c6b11ce68ef82812ebf0828233f1aa77525796d86f315fa9716303bcb026f75f",
+   "content_sha256": "4bd8658ab0b4bf87a9ae3ff8479ac95e09d6c88f3139576c38011a0a01000751"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:04:07.652000+00:00",
+  "data": {
+   "path_sha256": "c6b11ce68ef82812ebf0828233f1aa77525796d86f315fa9716303bcb026f75f",
+   "content_sha256": "4bd8658ab0b4bf87a9ae3ff8479ac95e09d6c88f3139576c38011a0a01000751"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:04:08.487000+00:00",
+  "data": {
+   "path_sha256": "c6b11ce68ef82812ebf0828233f1aa77525796d86f315fa9716303bcb026f75f",
+   "content_sha256": "64f3d5ca16f44d8d62e1aa482089e5a5fb8411c3e3cd06a43bfdb3830386bfbc"
+  }
+ },
+ {
+  "kind": "file_change",
+  "at": "2026-01-05T10:04:09.176000+00:00",
+  "data": {
+   "path_sha256": "c6b11ce68ef82812ebf0828233f1aa77525796d86f315fa9716303bcb026f75f",
+   "content_sha256": "ea9b24f99650c663de0809d0a15ec854a47aab8b3af996257b3f5a66d2d279b7"
+  }
+ },
+ {
+  "kind": "test_run",
+  "at": "2026-01-05T10:04:54.691000+00:00",
+  "data": {
+   "command": "export <args:c8e1dc42>",
+   "exit_code": 0,
+   "at": "2026-01-05T10:04:54.691000+00:00",
+   "failed_tests": [],
+   "passed_tests": [
+    "sha256:f986ccc2fd6a97ada8df7015d71c537245f452f728542929c5e6365cda9d1b56"
+   ],
+   "tests_truncated": false
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:04:54.691000+00:00",
+  "data": {
+   "key": "go test <args:b4631f6b>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": true,
+   "at": "2026-01-05T10:04:54.691000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:04:58.194000+00:00",
+  "data": {
+   "key": "go test <args:acaaf246>",
+   "key_version": 1,
+   "exit_code": null,
+   "is_test": true,
+   "at": "2026-01-05T10:04:58.194000+00:00"
+  }
+ },
+ {
+  "kind": "test_run",
+  "at": "2026-01-05T10:05:12.432000+00:00",
+  "data": {
+   "command": "export <args:91d45333>",
+   "exit_code": 0,
+   "at": "2026-01-05T10:05:12.432000+00:00",
+   "failed_tests": [],
+   "passed_tests": [
+    "sha256:f986ccc2fd6a97ada8df7015d71c537245f452f728542929c5e6365cda9d1b56"
+   ],
+   "tests_truncated": false
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:05:12.432000+00:00",
+  "data": {
+   "key": "go test <args:acaaf246>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": true,
+   "at": "2026-01-05T10:05:12.432000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:05:13.336000+00:00",
+  "data": {
+   "key": "git add <args:aad8f90c>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:05:13.336000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:05:45.188000+00:00",
+  "data": {
+   "key": "git commit <args:ac2efb5a>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:05:45.188000+00:00"
+  }
+ },
+ {
+  "kind": "command_run",
+  "at": "2026-01-05T10:05:45.694000+00:00",
+  "data": {
+   "key": "git branch <args:8244f93b>",
+   "key_version": 1,
+   "exit_code": 0,
+   "is_test": false,
+   "at": "2026-01-05T10:05:45.694000+00:00"
+  }
+ }
+]

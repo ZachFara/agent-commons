@@ -6,18 +6,33 @@ sends only derived data to a backend: the local database, or a hosted server.
 
 import hashlib
 import json
+import re
+import subprocess
+import sys
+import tomllib
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
 import httpx2
 
-from commons.domain.errors import NotInitializedError, NotPermittedError, RateLimitedError
+from commons.domain.commands import KEY_VERSION, MAX_KEY_LENGTH, command_key, cut_words
+from commons.domain.errors import (
+    InvalidInputError,
+    NotInitializedError,
+    NotPermittedError,
+    RateLimitedError,
+)
+from commons.domain.event_rule import anchors_touched_at
+from commons.domain.injection import Cue
+from commons.domain.lockfiles import is_lockfile, parse_lockfile
+from commons.domain.matcher import description_words
 from commons.domain.observations import (
+    MAX_COMMAND_LENGTH,
     MAX_TOKENS,
     DocLookup,
     TaskCost,
@@ -27,19 +42,51 @@ from commons.domain.observations import (
     observed_exit_code,
 )
 from commons.domain.prompts import PromptVersion
-from commons.domain.usage import ArtifactFrequencies, Evidence, UseObservation, observe_use
+from commons.domain.reporters import PrivacyDefault
+from commons.domain.retries import CommandRun, fixed_failing_command
+from commons.domain.survival import SurvivalVerdict, fix_lines
+from commons.domain.test_results import parse_test_results
+from commons.domain.usage import (
+    ArtifactFrequencies,
+    Evidence,
+    UseObservation,
+    is_prose,
+    observe_use,
+    quote_match,
+)
+from commons.privacy.command_runs import program_words, shared_command_run
+from commons.privacy.environment import public_names, shared_libraries
+from commons.privacy.error_signatures import error_signature, shared_signature
+from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
-from commons.service import contributors, hooks
+from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
+from commons.service import agent_text, capture, contributors, hooks, survival
+from commons.service.environments import registry_packages
 from commons.service.hooks import StopResult
-from commons.service.identity import configured_test_runners
+from commons.service.identity import (
+    configured_capture,
+    configured_injection,
+    configured_test_runners,
+    read_config,
+)
+from commons.service.injection import inject_for_session
 from commons.service.local_state import (
     append_spool,
     bind_privacy_mode,
     bound_privacy_mode,
     cached_frequencies,
+    cached_libraries,
+    cached_public_packages,
+    claim_refresh,
+    count_skipped_injection,
+    install_key,
     prune_spools,
     read_spool,
     save_frequencies,
+    save_libraries,
+    save_public_packages,
+    session_salt,
+    state_dir,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -60,6 +107,7 @@ class HookBackend(Protocol):
         test_run: dict[str, object] | None,
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
+        command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         ...
@@ -74,6 +122,8 @@ class HookBackend(Protocol):
         model: str | None,
         used: dict[UUID, UseObservation],
         cost: dict[UUID, TaskCost],
+        *,
+        fixed_failing_command: bool | None = None,
     ) -> StopResult | None:
         """Record the turn's observations."""
         ...
@@ -82,8 +132,20 @@ class HookBackend(Protocol):
         """How common each fix artifact is across the store (decision 0036)."""
         ...
 
+    def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+        """Store a retrieval's survival verdict (model H)."""
+        ...
+
     def feedback(self) -> str | None:
         """Return a "since your last session" line, when the store turned that on (0035)."""
+        ...
+
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Record that the user submitted a prompt: a task-segment boundary (MIT-953)."""
+        ...
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Return what a push path shows for the cue, rendered by the store, or None."""
         ...
 
 
@@ -105,10 +167,11 @@ class LocalBackend:
         test_run: dict[str, object] | None,
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
+        command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         with self._connection() as conn:
-            hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup)
+            hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup, command_run)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
         """Entries retrieved in the session's task."""
@@ -121,20 +184,52 @@ class LocalBackend:
         model: str | None,
         used: dict[UUID, UseObservation],
         cost: dict[UUID, TaskCost],
+        *,
+        fixed_failing_command: bool | None = None,
     ) -> StopResult | None:
         """Record the turn's observations."""
         with self._connection() as conn:
-            return hooks.finish_turn(conn, session_id, model, used, cost=cost)
+            seen = hooks.TurnSeen(
+                cost=cost,
+                fixed_failing_command=fixed_failing_command is True,
+                capture=configured_capture().for_session(session_id),
+            )
+            return hooks.finish_turn(conn, session_id, model, used, seen)
+
+    def fork_recoveries(self, task_id: UUID, session_id: str, cwd: str | None) -> None:
+        """Start a capture fork for the task's new recoveries, if the session's config says so."""
+        config = configured_capture().for_session(session_id)
+        capture.fork_at_stop(self._connection, task_id, cwd, config)
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
         with self._connection() as conn:
             return hooks.artifact_frequencies(conn)
 
+    def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+        """Store a retrieval's survival verdict (model H)."""
+        with self._connection() as conn:
+            hooks.record_survival(conn, session_id, retrieval_id, verdict)
+
     def feedback(self) -> str | None:
         """Ask the local store for a feedback line (off unless enabled here)."""
         with self._connection() as conn:
             return contributors.session_feedback(conn)
+
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Record that the user submitted a prompt: its hash and time only."""
+        with self._connection() as conn:
+            hooks.record_prompt(conn, session_id, prompt)
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Decide and log the injection on the local store, with this machine's config."""
+        with self._connection() as conn:
+            shown = inject_for_session(conn, session_id, cue, configured_injection())
+        return None if shown is None else shown.text
+
+
+# Test-run fields sent beside `test_run`, under these body keys.
+_BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
 
 
 class RemoteBackend:
@@ -144,8 +239,13 @@ class RemoteBackend:
         """Use `client`, already pointed at the server with the API key."""
         self._client = client
 
-    def _post(self, step: str, body: dict[str, Any]) -> dict[str, Any]:
-        response = self._client.post(f"/api/hooks/{step}", json=body)
+    def _post(
+        self, step: str, body: dict[str, Any], timeout: float | None = None
+    ) -> dict[str, Any]:
+        wait = httpx2.USE_CLIENT_DEFAULT if timeout is None else timeout
+        # build_request, not post(timeout=...): Starlette's TestClient refuses a timeout there.
+        request = self._client.build_request("POST", f"/api/hooks/{step}", json=body, timeout=wait)
+        response = self._client.send(request)
         if response.status_code == httpx2.codes.UNAUTHORIZED:
             reason = _error_message(response) or "unknown API key"
             msg = f"The hosted server rejected the API key ({reason}). Run `commons join` again."
@@ -182,17 +282,38 @@ class RemoteBackend:
         test_run: dict[str, object] | None,
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
+        command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
+        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them.
+        agent = (command_run or file_change or {}).get("agent_id")
+        file_change, command_run = _without_agent(file_change), _without_agent(command_run)
         body: dict[str, Any] = {
             "session_id": session_id,
             "test_run": test_run,
             "file_change": file_change,
         }
+        if test_run is not None:
+            # Older servers accept exactly {command, exit_code} in test_run, so the run's
+            # time and error signature go beside it, where they don't look.
+            body["test_run"] = {k: v for k, v in test_run.items() if k not in _BESIDE_TEST_RUN}
+            body.update(_beside_test_run(test_run, bound_privacy_mode(session_id)))
+        if test_run is not None and "tests_truncated" in test_run:
+            # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
+            keys = (*TEST_ID_KEYS, "tests_truncated")
+            body["test_run"] = {k: v for k, v in body["test_run"].items() if k not in keys}
+            if (secret := install_key()) is not None:  # no whole key: the ids stay here
+                shared = shared_test_run(test_run, bound_privacy_mode(session_id), secret)
+                body["test_results"] = {k: shared[k] for k in keys}
         if doc_lookup is not None:  # servers from before MIT-622 never see the key
             if bound_privacy_mode(session_id) != "full_trace":  # the query stays here (0016)
                 doc_lookup = replace(doc_lookup, query=None)
             body["doc_lookup"] = asdict(doc_lookup)
+        # Servers from before MIT-942 never read the key; with no whole install key, no run.
+        if command_run is not None and (secret := install_key()) is not None:
+            body.update(_command_run_fields(session_id, command_run, secret))
+        if agent is not None:
+            body["agent_id"] = agent
         self._post("tool-use", body)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
@@ -205,6 +326,9 @@ class RemoteBackend:
                 fix=item["fix"],
                 retrieved_at=datetime.fromisoformat(item["retrieved_at"]),
                 reported=item["reported"],
+                quoted_change=item.get("quoted_change"),  # absent from servers before MIT-962
+                anchors=item.get("anchors", []),  # absent from servers before MIT-959
+                shown_at=datetime.fromisoformat(item["shown_at"]) if item.get("shown_at") else None,
             )
             for item in items
         ]
@@ -215,15 +339,32 @@ class RemoteBackend:
         model: str | None,
         used: dict[UUID, UseObservation],
         cost: dict[UUID, TaskCost],
+        *,
+        fixed_failing_command: bool | None = None,
     ) -> StopResult | None:
-        """Record the turn's observations, with when matched work happened (0036)."""
-        body = {
+        """Record the turn's observations, with when matched work happened (0036).
+
+        `fixed_failing_command` is sent only when the hook observed it (None: not observed,
+        the default); servers from before MIT-652 ignore it, as they ignore any key they
+        don't read.
+        """
+        body: dict[str, Any] = {
             "session_id": session_id,
             "model": model,
             "used": {str(retrieval): seen.used for retrieval, seen in used.items()},
             "matched_at": {
                 str(retrieval): seen.matched_at.isoformat() if seen.matched_at else None
                 for retrieval, seen in used.items()
+            },
+            "quote_match": {
+                str(retrieval): seen.quote_match
+                for retrieval, seen in used.items()
+                if seen.quote_match is not None
+            },
+            "anchors_at": {
+                str(retrieval): seen.anchors_at.isoformat() if seen.anchors_at else None
+                for retrieval, seen in used.items()
+                if seen.anchors_checked
             },
             "cost": {
                 str(retrieval): {
@@ -234,6 +375,10 @@ class RemoteBackend:
                 for retrieval, spent in cost.items()
             },
         }
+        if fixed_failing_command is not None:
+            body["fixed_failing_command"] = fixed_failing_command
+        # Servers before MIT-945 ignore it; only a local store forks, so the server gets detection.
+        body["capture"] = configured_capture().for_session(session_id).detection()
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -243,7 +388,19 @@ class RemoteBackend:
             fixed_failing_tests=bool(result.get("fixed_failing_tests")),
             searched=bool(result.get("searched")),
             nudge=result.get("nudge") if isinstance(result.get("nudge"), str) else None,
+            fixed_test_ids=frozenset(result.get("fixed_test_ids") or ()),  # since MIT-944
         )
+
+    def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+        """Send a retrieval's survival verdict (model H): its three values only."""
+        body = {
+            "session_id": session_id,
+            "retrieval_id": str(retrieval_id),
+            "landed": verdict.landed,
+            "reverted": verdict.reverted,
+            "survived_days": verdict.survived_days,
+        }
+        self._post("survival", body)
 
     def feedback(self) -> str | None:
         """Ask the server for a feedback line; None from servers without it."""
@@ -253,10 +410,100 @@ class RemoteBackend:
             return None
         return line if isinstance(line, str) else None
 
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Send that the user submitted a prompt: its hash and time only."""
+        self._post("prompt", {"session_id": session_id, **prompt})
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Have the server decide and render the injection, under this machine's config.
+
+        A push must never hold the agent up: past INJECT_TIMEOUT it is skipped and counted.
+        The SessionStart index is off here unless the config turns it on (DESIGN.md §5's
+        defaults), and the cue is cut to what the session's privacy mode lets leave (MIT-994).
+        """
+        injection = read_config().get("injection")
+        if cue.path == "session_index" and not (
+            isinstance(injection, dict) and "session_index" in injection
+        ):
+            return None
+        shared = self._shared_cue(cue, bound_privacy_mode(session_id))
+        if shared is None:
+            return None
+        body = {
+            "session_id": session_id,
+            "path": shared.path,
+            "query": shared.query,
+            "environment": shared.environment,
+            "signature": shared.signature,
+            "check": shared.check,
+            "injection": injection,
+        }
+        try:
+            context = self._post("inject", body, INJECT_TIMEOUT).get("context")
+        except httpx2.TimeoutException:
+            count_skipped_injection(cue.path)
+            return None
+        return context if isinstance(context, str) else None
+
+    def _shared_cue(self, cue: Cue, mode: PrivacyDefault) -> Cue | None:
+        """Return the cue as `mode` lets it leave, or None if nothing of it may.
+
+        Local sends nothing. Libraries keep only plain version specs, and outside full_trace
+        only public names; the index's query is those names. Only full_trace sends a cue's
+        text as it is; every other mode sends only what `_entry_query` allows (MIT-1007).
+        """
+        if mode == "local":
+            return None
+        full = mode == "full_trace"
+        environment = dict(cue.environment or {})
+        libraries = environment.pop("libraries", None)
+        kept: dict[str, str] = {}
+        if isinstance(libraries, dict) and libraries:
+            kept = shared_libraries(libraries, None if full else self.public_packages())
+        if kept:
+            environment["libraries"] = kept
+        if cue.path == "session_index":
+            query = " ".join(kept) or None
+        else:
+            query = cue.query if full else _entry_query(cue)
+        if query is None:
+            return None
+        check = cue.check if full else None  # a whole command key
+        return replace(cue, query=query, environment=environment or None, check=check)
+
+    def public_packages(self) -> frozenset[str]:
+        """Return the names both this store and the registries call public, each fetched daily.
+
+        The store's list is cached under its own URL and can only narrow the client's own, so
+        no store can widen what leaves for itself or another (MIT-1003).
+        """
+        store = str(self._client.base_url)
+        names = cached_public_packages(store)
+        if names is None:
+            try:
+                sent = self._post("public-packages", {}, INJECT_TIMEOUT).get("names")
+            except httpx2.HTTPError:  # older servers, or slow: no library name leaves
+                return frozenset()
+            if (names := public_names(sent)) is None:
+                return frozenset()
+            save_public_packages(store, names)
+        return names & registry_names() if names else names
+
     def mine(self) -> list[dict[str, Any]]:
         """Return the key holder's entries, from the server (`commons mine`)."""
         entries: list[dict[str, Any]] = self._post("mine", {})["entries"]
         return entries
+
+    def delete_mine(self, entry_id: UUID | None) -> int:
+        """Erase one of the key holder's entries, or all of them (`commons delete-mine`)."""
+        body: dict[str, Any] = {"all": True} if entry_id is None else {"entry_id": str(entry_id)}
+        try:
+            deleted: int = self._post("delete-mine", body)["deleted"]
+        except httpx2.HTTPStatusError as error:
+            if error.response.status_code != httpx2.codes.BAD_REQUEST:
+                raise
+            raise InvalidInputError(_error_message(error.response) or "refused") from error
+        return deleted
 
     def similar(self, text: str) -> list[tuple[str, float]]:
         """Return the server's live entries most like `text` (for imports, decision 0031)."""
@@ -281,6 +528,52 @@ class RemoteBackend:
         return frequencies
 
 
+def _entry_query(cue: Cue) -> str | None:
+    """Return what of a cue's text may leave outside full_trace; None if the cue may not leave.
+
+    Deny by default: a failure sends its error type (its template can hold paths and hosts),
+    an install its program and subcommand. A prompt (the user's words), an edit (a file path)
+    and any path added later send nothing. Stop and compaction carry no text: the server
+    finds their cue in the store.
+    """
+    if cue.path in {"stop", "compaction"}:
+        return ""
+    if cue.path in {"failure", "test_output"}:
+        return cue.error_type or None
+    if cue.path == "install":
+        return program_words(cue.query) or None
+    return None
+
+
+def _command_run_fields(
+    session_id: str, command_run: dict[str, object], secret: bytes
+) -> dict[str, object]:
+    """Return a command run's body fields as the session's privacy mode keeps them.
+
+    Outside full_trace the key goes as a keyed hash, the description not at all (MIT-983).
+    Older servers check command_run's keys exactly, so the description's word hashes go
+    beside it (MIT-946).
+    """
+    run = {k: v for k, v in command_run.items() if k != "description_words"}
+    mode = bound_privacy_mode(session_id)
+    fields: dict[str, object] = {"command_run": shared_command_run(run, mode, secret)}
+    if "description_words" in command_run:
+        fields["description_words"] = command_run["description_words"]
+    return fields
+
+
+def _beside_test_run(test_run: dict[str, object], mode: PrivacyDefault) -> dict[str, object]:
+    """Return a run's time and error signature, the signature as the mode lets it leave."""
+    beside = {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
+    if isinstance(found := beside.get("test_run_error_signature"), dict):
+        beside["test_run_error_signature"] = shared_signature(found, mode)
+    return beside
+
+
+def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
+    return None if record is None else {k: v for k, v in record.items() if k != "agent_id"}
+
+
 def remote_client(url: str, key: str) -> httpx2.Client:
     """Return an HTTP client for a hosted server, authenticated with the API key."""
     return httpx2.Client(
@@ -289,6 +582,45 @@ def remote_client(url: str, key: str) -> httpx2.Client:
 
 
 REMOTE_TIMEOUT = 10.0
+INJECT_TIMEOUT = 1.5  # seconds; a push arrives while the agent waits on its tool call
+REGISTRIES = "registries"  # the client's own public list's cache, beside each store's
+
+
+def registry_names() -> frozenset[str]:
+    """Return the registries' top lists as this client last fetched them; empty until it has.
+
+    The download (about 1.3 MB) never runs inside a hook, which the agent waits on: a missing
+    or day-old cache starts a detached refresh and this cue shares no library name (MIT-1003).
+    """
+    if (cached := cached_public_packages(REGISTRIES)) is not None:
+        return cached
+    if claim_refresh(REGISTRIES):
+        launch_registry_refresh()
+    return frozenset()
+
+
+def launch_registry_refresh() -> None:
+    """Run refresh_registries in the background; the hook doesn't wait for it.
+
+    Hooks run in the user's project, and `python -m` puts the working directory first on
+    sys.path, so a checkout with its own `commons/` package would run its code: hence `-I`
+    (isolated mode) and a working directory of our own.
+    """
+    here = state_dir()
+    here.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [sys.executable, "-I", "-m", "commons.service.hook_client"],
+        cwd=here,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def refresh_registries() -> None:
+    """Fetch the registries' top lists into this client's cache, for registry_names."""
+    save_public_packages(REGISTRIES, frozenset(registry_packages()))
 
 
 def on_session_start(
@@ -300,14 +632,20 @@ def on_session_start(
 
 
 def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
-    """Spool scrubbed text locally; send only the test run, file hashes and doc lookup.
+    """Spool scrubbed text locally; send only derived runs, file hashes and doc lookups.
 
-    A doc lookup is not spooled: its library and redacted query go to the backend, which
-    keeps the query only in full_trace mode. A hosted backend sends the query only when the
-    session's task is full_trace. The tool's response is never read.
+    A failed test run carries its output's error signature, never the output.
+
+    A Bash call sends its command's key (MIT-942), and the test run when it ran tests; the
+    command and the agent's description of it are spooled, and the description goes up only
+    toward full_trace, which the backend enforces. A test run's output is read for its summary
+    and test ids, which leave the machine hashed outside full_trace (MIT-944). A doc lookup is
+    not spooled: its library and redacted query go to the backend, which keeps the query only
+    in full_trace mode. A hosted backend sends the query only when the session's task is
+    full_trace.
     """
     if use.command is not None:
-        append_spool(use.session_id, {"tool": use.tool_name, "command": scrub(use.command)})
+        append_spool(use.session_id, _command_record(use))
     where = {"path": use.file_path} if use.file_path else {}
     if use.new_text is not None:
         append_spool(use.session_id, {"tool": use.tool_name, "text": scrub(use.new_text), **where})
@@ -315,22 +653,204 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
         append_spool(
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
-    test_run: dict[str, object] | None = None
-    if use.command is not None and _is_test(use.command):
-        code = observed_exit_code(
-            use.command, use.exit_code, use.output or "", configured_test_runners()
-        )
-        if code is not None:
-            test_run = {"command": scrub(command_tail(use.command)), "exit_code": code}
-    file_change: dict[str, object] | None = None
-    if use.file_path is not None and use.new_text is not None:
-        file_change = {
-            "path_sha256": _sha256(use.file_path),
-            "content_sha256": _sha256(use.new_text),
-        }
+    test_run, command_run = _runs(use) if use.command is not None else (None, None)
+    file_change = _file_change(use)
     lookup = _scrubbed(use.doc_lookup)
-    if test_run is not None or file_change is not None or lookup is not None:
-        backend.tool_use(use.session_id, test_run, file_change, lookup)
+    if any(part is not None for part in (test_run, command_run, file_change, lookup)):
+        backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
+
+
+def _file_change(use: ToolUse) -> dict[str, object] | None:
+    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945)."""
+    if use.file_path is None or use.new_text is None:
+        return None
+    change: dict[str, object] = {
+        "path_sha256": _sha256(use.file_path),
+        "content_sha256": _sha256(use.new_text),
+    }
+    if use.agent_id is not None:
+        change["agent_id"] = use.agent_id
+    return change
+
+
+def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+    """Return a Bash call's test run (None unless tests ran with a known result) and command run.
+
+    The command run is None when this install has no whole key to hash its key with.
+
+    A test command's exit code is the runner's, read past a masking pipe; any other's is the
+    shell's. Both carry this machine's clock, the one `matched_at` uses.
+    """
+    command = use.command or ""
+    at = datetime.now(UTC).isoformat()
+    runners = configured_test_runners()
+    is_test = is_test_command(command, runners)
+    code = (
+        observed_exit_code(command, use.exit_code, use.output or "", runners)
+        if is_test
+        else use.exit_code
+    )
+    test_run: dict[str, object] | None = None
+    if is_test and code is not None:
+        test_run = {"command": scrub(command_tail(command)), "exit_code": code, "at": at}
+        found = error_signature(use.output or "") if code != 0 else None
+        if found is not None:
+            test_run["error_signature"] = found.as_json()
+        tests = parse_test_results(use.output or "", cut=use.output_cut)
+        if tests is not None:
+            test_run["failed_tests"] = tests.ids("failed", "error")
+            test_run["passed_tests"] = tests.ids("passed")
+            test_run["tests_truncated"] = tests.truncated
+    secret = install_key()
+    if secret is None:
+        return test_run, None
+    key = command_key(command, use.project_dir, runners, secret)
+    command_run: dict[str, object] = {
+        "key": cut_words(scrub(key), MAX_KEY_LENGTH),  # scrubbed whole, so no secret is cut
+        "key_version": KEY_VERSION,
+        "exit_code": code,
+        "is_test": is_test,
+        "at": at,
+    }
+    if use.description:
+        description = scrub(use.description)
+        command_run["description_sha256"] = keyed_hash(description, secret)
+        command_run["description"] = cut_words(description, MAX_COMMAND_LENGTH)
+        # keyed word hashes, in every mode: the matcher's description overlap (MIT-946)
+        words = description_words(use.description, session_salt(use.session_id))
+        command_run["description_words"] = words
+    if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
+        command_run["agent_id"] = use.agent_id
+    return test_run, command_run
+
+
+def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
+    """Return the push cue for a failed Bash call, or a test run that failed behind exit 0.
+
+    The cue is the output's error signature: its hash, its type, template and library as the
+    text to match, and the locked versions of the libraries the output names. None when the
+    call was interrupted, nothing failed, or the output shows no error.
+    """
+    command, output = use.command, use.output or ""
+    if command is None or (failed and use.exit_code is None):
+        return None
+    if not failed:
+        runners = configured_test_runners()
+        if not is_test_command(command, runners) or not observed_exit_code(
+            command, use.exit_code, output, runners
+        ):
+            return None
+    found = error_signature(output)
+    if found is None:
+        return None
+    template = _PLACEHOLDER.sub(" ", found.message_template)
+    query = " ".join(part for part in (found.error_type, template, found.library) if part)
+    named = _named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
+    return Cue(
+        "failure" if failed else "test_output",
+        query,
+        {"libraries": named} if named else None,
+        signature=found.hash,
+        error_type=found.error_type,
+    )
+
+
+_PLACEHOLDER = re.compile(r"<\w+>")  # what message_template put in place of literal values
+
+
+def _locked_libraries(session_id: str, project_dir: str | None) -> dict[str, str]:
+    """Return the repo's locked versions, read on the session's first failure and kept."""
+    if (cached := cached_libraries(session_id)) is not None:
+        return cached
+    locked: dict[str, str] = {}
+    root = Path(project_dir) if project_dir else None
+    for path in sorted(root.iterdir()) if root is not None and root.is_dir() else []:
+        if not is_lockfile(path.name) or not path.is_file():
+            continue
+        try:
+            locked.update(parse_lockfile(path.name, path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # a malformed lockfile gives no versions, never a failed hook
+    save_libraries(session_id, locked)
+    return locked
+
+
+def _named_libraries(locked: dict[str, str], output: str) -> dict[str, str]:
+    """Return the locked libraries the output names; only these leave the machine."""
+    text = output.lower()
+    return {
+        name: version
+        for name, version in locked.items()
+        if any(
+            re.search(rf"(?<![\w.@-]){re.escape(spelling)}(?![\w-])", text)
+            for spelling in {name, name.replace("-", "_")}
+        )
+    }
+
+
+def _command_record(use: ToolUse) -> dict[str, object]:
+    """Spool a Bash call's scrubbed text and description; its exit code for the nudge (MIT-652)."""
+    record: dict[str, object] = {"tool": use.tool_name, "command": scrub(use.command or "")}
+    if use.description:
+        record["description"] = scrub(use.description)
+    if _observing_commands():
+        record["exit_code"] = use.exit_code
+    return record
+
+
+def on_prompt(backend: HookBackend, session_id: str, prompt: str) -> None:
+    """Record a prompt as a task-segment boundary; only its hash leaves the machine."""
+    at = datetime.now(UTC).isoformat()
+    backend.prompt(session_id, {"prompt_sha256": _sha256(prompt), "at": at})
+
+
+# A PEP 508 requirement's name, then its version spec (extras and markers are dropped).
+_REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)")
+
+
+def repo_libraries(project_dir: str | None) -> dict[str, str]:
+    """Return the direct dependencies the repo declares, by name, with their version specs.
+
+    Read from pyproject.toml's `[project] dependencies` and package.json's `dependencies` and
+    `devDependencies`. shortcut: no lockfiles, so specs not installed versions; swap in the
+    lockfile reader once the failure path has one.
+    """
+    if not project_dir:
+        return {}
+    root = Path(project_dir)
+    try:
+        return {**_pyproject_libraries(root / "pyproject.toml"), **_package_libraries(root)}
+    except (OSError, ValueError):  # unreadable or malformed manifests: no index, never a crash
+        return {}
+
+
+def _pyproject_libraries(path: Path) -> dict[str, str]:
+    project = (
+        tomllib.loads(path.read_text(encoding="utf-8")).get("project") if path.is_file() else None
+    )
+    specs = project.get("dependencies") if isinstance(project, dict) else None
+    matches = [
+        _REQUIREMENT.match(spec)
+        for spec in (specs if isinstance(specs, list) else [])
+        if isinstance(spec, str)
+    ]
+    return {match[1].lower(): match[2].strip() for match in matches if match}
+
+
+def _package_libraries(root: Path) -> dict[str, str]:
+    path = root / "package.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    groups = (
+        [data.get(group) for group in ("dependencies", "devDependencies")]
+        if isinstance(data, dict)
+        else []
+    )
+    return {
+        str(name).lower(): str(spec)
+        for named in groups
+        if isinstance(named, dict)
+        for name, spec in named.items()
+    }
 
 
 def _scrubbed(lookup: DocLookup | None) -> DocLookup | None:
@@ -340,30 +860,93 @@ def _scrubbed(lookup: DocLookup | None) -> DocLookup | None:
     return replace(lookup, query=scrub(lookup.query))
 
 
-def on_stop(backend: HookBackend, session_id: str, transcript: str | None) -> StopResult | None:
+def on_stop(
+    backend: HookBackend, session_id: str, transcript: str | None, cwd: str | None = None
+) -> StopResult | None:
     """Compute `used` from the local spool and cost from the transcript; record the turn.
 
-    Only the derived numbers leave the machine (decision 0016).
+    Only the derived numbers leave the machine (decision 0016). Used fixes' work in the git
+    repo at `cwd` is remembered here, to judge its survival later (model H). Under
+    COMMONS_TURN_NUDGE=commands only (an eval condition, MIT-652), so does whether a command
+    failed and later worked in this turn: what the spool holds after the last turn's end,
+    which this then marks.
     """
     lines = _transcript_lines(Path(transcript)) if transcript else []
     records = read_spool(session_id)
+    retried = None
+    if _observing_commands():
+        retried = fixed_failing_command(_turn_commands(records))
+        append_spool(session_id, {TURN_END: True})
     retrieved = backend.retrievals(session_id)
     frequencies = backend.artifact_frequencies() if retrieved else ArtifactFrequencies()
-    used = {
-        item.retrieval_id: observe_use(item.fix, _evidence(records, item.retrieved_at), frequencies)
-        for item in retrieved
-    }
+    used = {item.retrieval_id: _observe(item, records, frequencies) for item in retrieved}
     messages = _assistant_usage(lines)
     cost = {
         item.retrieval_id: spent
         for item in retrieved
         if (spent := _cost_after(messages, item.retrieved_at)) is not None
     }
-    return backend.stop(session_id, _observed_model(lines), used, cost)
+    result = backend.stop(
+        session_id, _observed_model(lines), used, cost, fixed_failing_command=retried
+    )
+    fixes = {
+        item.retrieval_id: (
+            item.retrieved_at,
+            fix_lines(item.fix, _code_written(records, item.retrieved_at), frequencies),
+        )
+        for item in retrieved
+        if used[item.retrieval_id].used in {"yes", "partial"}
+    }
+    survival.remember(session_id, cwd, fixes)
+    if result is not None and isinstance(backend, LocalBackend):
+        backend.fork_recoveries(result.task_id, session_id, cwd)
+    return result
 
 
-def _is_test(command: str) -> bool:
-    return is_test_command(command, configured_test_runners())
+TURN_END = "turn_end"
+
+
+def _observe(
+    item: TaskRetrieval, records: list[dict[str, object]], frequencies: ArtifactFrequencies
+) -> UseObservation:
+    """Observe what the agent did with the entry after it was retrieved.
+
+    Whether its fix was used, when its anchors were first touched after it was shown (model A)
+    and, if the agent quoted a change, whether it was made.
+    """
+    evidence = _evidence(records, item.retrieved_at)
+    shown = _evidence(records, item.shown_at) if item.shown_at else []
+    seen = replace(
+        observe_use(item.fix, evidence, frequencies),
+        anchors_at=anchors_touched_at(item.anchors, shown),
+        anchors_checked=True,
+    )
+    if item.quoted_change is None:
+        return seen
+    return replace(seen, quote_match=quote_match(item.quoted_change, evidence))
+
+
+def _observing_commands() -> bool:
+    """Whether this hook records exit codes and turn ends: the `commands` turn nudge only."""
+    return agent_text.turn_nudge_setting() == "commands"
+
+
+def _turn_commands(records: list[dict[str, object]]) -> list[CommandRun]:
+    """Return the Bash calls spooled since the last turn ended, oldest first.
+
+    Calls spooled before calls carried their exit code have none, and count as unknown.
+    """
+    ends = [index for index, record in enumerate(records) if record.get(TURN_END)]
+    turn = records[ends[-1] + 1 :] if ends else records
+    return [
+        CommandRun(str(record["command"]), _exit_code(record.get("exit_code")))
+        for record in turn
+        if "command" in record
+    ]
+
+
+def _exit_code(value: object) -> int | None:
+    return value if isinstance(value, int) else None
 
 
 def _evidence(records: list[dict[str, object]], retrieved_at: datetime) -> list[Evidence]:
@@ -377,6 +960,17 @@ def _evidence(records: list[dict[str, object]], retrieved_at: datetime) -> list[
         for record in after
         for key in ("command", "text", "removed")
         if (part := record.get(key))
+    ]
+
+
+def _code_written(records: list[dict[str, object]], retrieved_at: datetime) -> list[str]:
+    """Text written into code (not prose) files after the retrieval."""
+    return [
+        str(record["text"])
+        for record in records
+        if "text" in record
+        and _spooled_after(record, retrieved_at)
+        and not is_prose(_text(record.get("path")))
     ]
 
 
@@ -512,3 +1106,7 @@ def _error_message(response: httpx2.Response) -> str | None:
     except (ValueError, KeyError, TypeError):
         return None
     return message if isinstance(message, str) else None
+
+
+if __name__ == "__main__":  # launch_registry_refresh's detached process
+    refresh_registries()
