@@ -6,11 +6,13 @@ from commons.store.connection import Connection
 # One logged deletion: (id, created_at, requested_by, entry_ids).
 LoggedDeletion = tuple[UUID, datetime, str, list[UUID]]
 
-# Every text field goes. The environment keeps only the language, cut to "name major.minor"
-# (no libraries, no tool), so per-language figures still add up.
+# Every text field goes, with what code derived from it (anchors, signature). The environment
+# keeps only the language, cut to "name major.minor" (no libraries, no tool), so per-language
+# figures still add up.
 _ERASE_ENTRIES = """
 UPDATE entries SET deleted_at = coalesce(deleted_at, now()),
     symptom = '', cause = '', fix = '', repro = NULL, aliases = '{}',
+    failed_approaches = '{}', anchors = '[]', error_signature_hash = NULL,
     environment = jsonb_strip_nulls(jsonb_build_object('language',
         substring(environment->>'language' from '^\\S+ \\d+(?:\\.\\d+)?')))
 WHERE id = ANY(%(ids)s)

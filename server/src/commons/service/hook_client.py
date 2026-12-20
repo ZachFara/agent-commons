@@ -7,6 +7,7 @@ sends only derived data to a backend: the local database, or a hosted server.
 import hashlib
 import json
 import re
+import tomllib
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
@@ -119,6 +120,10 @@ class HookBackend(Protocol):
         """Return a "since your last session" line, when the store turned that on (0035)."""
         ...
 
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Record that the user submitted a prompt: a task-segment boundary (MIT-953)."""
+        ...
+
     def inject(self, session_id: str, cue: Cue) -> str | None:
         """Return what a push path shows for the cue, rendered by the store, or None."""
         ...
@@ -181,6 +186,11 @@ class LocalBackend:
         """Ask the local store for a feedback line (off unless enabled here)."""
         with self._connection() as conn:
             return contributors.session_feedback(conn)
+
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Record that the user submitted a prompt: its hash and time only."""
+        with self._connection() as conn:
+            hooks.record_prompt(conn, session_id, prompt)
 
     def inject(self, session_id: str, cue: Cue) -> str | None:
         """Decide and log the injection on the local store, with this machine's config."""
@@ -359,6 +369,10 @@ class RemoteBackend:
             return None
         return line if isinstance(line, str) else None
 
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Send that the user submitted a prompt: its hash and time only."""
+        self._post("prompt", {"session_id": session_id, **prompt})
+
     def inject(self, session_id: str, cue: Cue) -> str | None:
         """Have the server decide and render the injection, under this machine's config.
 
@@ -370,6 +384,7 @@ class RemoteBackend:
             "query": cue.query,
             "environment": cue.environment,
             "signature": cue.signature,
+            "check": cue.check,
             "injection": read_config().get("injection"),
         }
         try:
@@ -581,6 +596,61 @@ def _command_record(use: ToolUse) -> dict[str, object]:
     if _observing_commands():
         record["exit_code"] = use.exit_code
     return record
+
+
+def on_prompt(backend: HookBackend, session_id: str, prompt: str) -> None:
+    """Record a prompt as a task-segment boundary; only its hash leaves the machine."""
+    at = datetime.now(UTC).isoformat()
+    backend.prompt(session_id, {"prompt_sha256": _sha256(prompt), "at": at})
+
+
+# A PEP 508 requirement's name, then its version spec (extras and markers are dropped).
+_REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)")
+
+
+def repo_libraries(project_dir: str | None) -> dict[str, str]:
+    """Return the direct dependencies the repo declares, by name, with their version specs.
+
+    Read from pyproject.toml's `[project] dependencies` and package.json's `dependencies` and
+    `devDependencies`. shortcut: no lockfiles, so specs not installed versions; swap in the
+    lockfile reader once the failure path has one.
+    """
+    if not project_dir:
+        return {}
+    root = Path(project_dir)
+    try:
+        return {**_pyproject_libraries(root / "pyproject.toml"), **_package_libraries(root)}
+    except (OSError, ValueError):  # unreadable or malformed manifests: no index, never a crash
+        return {}
+
+
+def _pyproject_libraries(path: Path) -> dict[str, str]:
+    project = (
+        tomllib.loads(path.read_text(encoding="utf-8")).get("project") if path.is_file() else None
+    )
+    specs = project.get("dependencies") if isinstance(project, dict) else None
+    matches = [
+        _REQUIREMENT.match(spec)
+        for spec in (specs if isinstance(specs, list) else [])
+        if isinstance(spec, str)
+    ]
+    return {match[1].lower(): match[2].strip() for match in matches if match}
+
+
+def _package_libraries(root: Path) -> dict[str, str]:
+    path = root / "package.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    groups = (
+        [data.get(group) for group in ("dependencies", "devDependencies")]
+        if isinstance(data, dict)
+        else []
+    )
+    return {
+        str(name).lower(): str(spec)
+        for named in groups
+        if isinstance(named, dict)
+        for name, spec in named.items()
+    }
 
 
 def _scrubbed(lookup: DocLookup | None) -> DocLookup | None:

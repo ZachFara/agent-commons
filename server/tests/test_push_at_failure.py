@@ -62,6 +62,8 @@ def seed(env: HookEnv, database_url: str, symptom: str, **fields: object) -> uui
     with psycopg.connect(database_url) as conn:
         reporter = find_reporter(conn, env.pseudonym)
         assert reporter is not None
+        # Committed, so reviewed: an unreviewed one would sit in every later test's review queue.
+        fields = {"human_reviewed": True, **fields}
         return factories.entry(conn, reporter, "claude-opus-5-5", symptom=symptom, **fields)
 
 

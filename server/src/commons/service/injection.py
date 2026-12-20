@@ -9,22 +9,36 @@ import hashlib
 from dataclasses import dataclass, replace
 from uuid import UUID
 
-from commons.domain.injection import Cue, InjectionConfig, clip
+from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
-from commons.service.environments import shared_hits
+from commons.service.environments import find_shared, shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
+from commons.service.rates import limit
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.retrievals import Push, PushLog, pushed_in_task, record_pushes
-from commons.store.search import find_entries
+from commons.store.retrievals import (
+    Push,
+    Pushed,
+    PushLog,
+    pushed_in_task,
+    record_pushes,
+    still_failing_pushes,
+)
+from commons.store.search import entry_hits, library_hits
 from commons.store.searches import Searcher, privacy_mode
-from commons.store.task_events import task_for_session
+from commons.store.task_events import (
+    last_command_run,
+    still_failing,
+    task_for_session,
+    task_retrievals,
+)
 
 CANDIDATES = 10  # hits considered per cue, before the path's threshold and the limits
 _RECORD_CHARS = 60  # "helped 7 of 9 times on <library> <version>"
+_TITLE_CHARS = 80  # an entry's title in the SessionStart index: its symptom, clipped
 
 
 @dataclass(frozen=True)
@@ -58,49 +72,115 @@ def decide_injection(
 ) -> Injection | None:
     """Return what to inject for the cue, or None, logging a retrieval per chosen entry.
 
-    Steps: the path's switch; candidates as `search` finds them; the path's minimum score;
-    entries already pushed this session; risky entries skipped or shown as warnings; the
-    session's token budget and the per-injection cap; then the holdout.
+    Steps: the path's switch; candidates (as `search` finds them, or the path's own); the
+    path's minimum score; entries already shown this session; risky entries skipped or shown
+    as warnings; the session's token budget and the per-injection cap; then the holdout.
+    Compaction and Stop take their cue from the store, not the hook (MIT-953): what earlier
+    pushes showed, and the error of the check still failing.
     """
-    setting = config.paths[cue.path]
-    if not setting.enabled or not cue.query.strip():
+    if not config.paths[cue.path].enabled:
         return None
-    request = SearchRequest(cue.query, task_id, cue.environment, CANDIDATES)
     with conn.transaction():
-        pushed = pushed_in_task(conn, task_id)
-        hits = shared_hits(conn, find_entries(conn, request))  # MIT-970 k rule, as in search
-        if cue.signature in pushed.signatures:
-            hits = []  # the agent was already shown what this failure matches
-        hits = _signature_first(hits, cue.signature)
-        chosen = _choose(hits, setting.min_score, pushed.entries, config)
-        pushes = _fit(chosen, pushed.tokens, task_id, config)
-        if not pushes:
-            return None
-        _log(conn, request, cue, [push for push, _ in pushes])
-    shown = {push.hit.entry_id: line for push, line in pushes if push.injected}
+        limit(conn, "search")  # a push searches like `search`, so a key's pushes count too
+        found = _still_failing_cue(conn, task_id) if cue.path == "stop" else cue
+        has_cue = found is not None and (found.query.strip() or found.path == "compaction")
+        pushes = _pushes(conn, task_id, found, config) if found and has_cue else []
+    shown = {push.hit.entry_id: piece for push, piece in pushes if push.injected}
     if not shown:
         return None
-    return Injection(text="\n".join(shown.values()), entry_ids=tuple(shown))
+    return Injection(text=_compose(cue.path, list(shown.values())), entry_ids=tuple(shown))
+
+
+def _pushes(
+    conn: Connection, task_id: UUID, cue: Cue, config: InjectionConfig
+) -> list[tuple[Push, str]]:
+    """Choose and fit the cue's entries, and log a retrieval for each."""
+    request = SearchRequest(cue.query, task_id, cue.environment, CANDIDATES)
+    pushed = pushed_in_task(conn, task_id)
+    if cue.signature in pushed.signatures:
+        return []  # the agent was already shown what this failure matches (MIT-951)
+    seen = _seen(conn, task_id, cue.path, pushed, config)
+    min_score = config.paths[cue.path].min_score
+    chosen = [
+        (hit, check)
+        for hit, check in _candidates(conn, request, cue)
+        if _eligible(hit, min_score, seen, config)
+    ]
+    pushes = _fit(chosen, pushed.tokens, task_id, config, cue.path)
+    if pushes:
+        _log(conn, request, cue, [push for push, _ in pushes])
+    return pushes
+
+
+def _still_failing_cue(conn: Connection, task_id: UUID) -> Cue | None:
+    """Return the Stop pointer's cue: the error signature of the check still failing, if any."""
+    failing = still_failing(conn, task_id)
+    if failing is None:
+        return None
+    error_type, template = (failing.signature.get(k) for k in ("error_type", "message_template"))
+    query = " ".join(part for part in (error_type, template) if isinstance(part, str))
+    return Cue("stop", query, check=failing.key) if query.strip() else None
+
+
+Candidate = tuple[SearchHit, UUID | None]  # a hit, and the failed command run that cued it
+
+
+def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Candidate]:
+    """Hits for the cue: re-injections after a compaction, the repo's libraries, or a search."""
+    if cue.path == "compaction":
+        pushes = still_failing_pushes(conn, request.task_id)
+        hits = entry_hits(conn, [entry for entry, _ in pushes])
+        kept = [(hits[entry], check) for entry, check in pushes if entry in hits]
+        shared = shared_hits(conn, [hit for hit, _ in kept])  # MIT-970 k rule, as in search
+        return [(hit, check) for hit, (_, check) in zip(shared, kept, strict=True)]
+    if cue.path == "session_index":
+        libraries = (cue.environment or {}).get("libraries")
+        found = library_hits(conn, libraries) if isinstance(libraries, dict) else []
+        found = shared_hits(conn, found)  # MIT-970 k rule, as in search
+    else:
+        found = find_shared(conn, request)  # MIT-970 k rule, ranked before the cut (MIT-984)
+        found = _signature_first(found, cue.signature)
+    check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
+    return [(hit, check) for hit in found]
+
+
+def _seen(
+    conn: Connection, task_id: UUID, path: PushPath, pushed: Pushed, config: InjectionConfig
+) -> frozenset[UUID]:
+    """Entries this path must not show again in the task.
+
+    Compaction exists to show entries again. The Stop pointer names only entries the agent has
+    not seen at all, pushed or searched, whatever the once-per-session setting.
+    """
+    if path == "compaction":
+        return frozenset()
+    if path == "stop":
+        return frozenset(item.entry_id for item in task_retrievals(conn, task_id))
+    return pushed.entries if config.once_per_entry_per_session else frozenset()
 
 
 def _fit(
-    hits: list[SearchHit], spent: int, task_id: UUID, config: InjectionConfig
+    chosen: list[Candidate], spent: int, task_id: UUID, config: InjectionConfig, path: PushPath
 ) -> list[tuple[Push, str]]:
-    """Render hits in order while they fit the session's budget, up to the per-injection cap.
+    """Render hits in order while they fit the session's budget, up to the path's cap.
 
-    The holdout comes last, so a withheld entry is one that would have been shown.
+    Each is charged as if it were shown alone. The holdout comes last, so a withheld entry is
+    one that would have been shown.
     """
+    cap = config.session_index_size if path == "session_index" else config.max_entries_per_injection
     fitted: list[tuple[Push, str]] = []
-    for hit in hits:
-        if len(fitted) == config.max_entries_per_injection:
+    for hit, check in chosen:
+        if len(fitted) == cap:
             break
-        line = render(hit)
-        tokens = round(len(line) / CHARS_PER_TOKEN)
+        piece = _piece(path, hit)
+        tokens = round(len(_compose(path, [piece])) / CHARS_PER_TOKEN)
         if spent + tokens > config.session_token_budget:
             continue
         spent += tokens
         injected = not held_out(task_id, hit.entry_id)
-        fitted.append((Push(hit=hit, tokens=tokens, injected=injected), line))
+        fitted.append(
+            (Push(hit=hit, tokens=tokens, injected=injected, check_event_id=check), piece)
+        )
     return fitted
 
 
@@ -123,25 +203,42 @@ def _signature_first(hits: list[SearchHit], signature: str | None) -> list[Searc
     ]
 
 
-def _choose(
-    hits: list[SearchHit], min_score: float, seen: frozenset[UUID], config: InjectionConfig
-) -> list[SearchHit]:
-    """Approved hits over the path's threshold, not yet pushed this session, and safe to show.
+def _piece(path: PushPath, hit: SearchHit) -> str:
+    """One entry's part of the text: its id (Stop), id and title (the index), or the entry."""
+    if path == "stop":
+        return str(hit.entry_id)
+    if path == "session_index":
+        title = clip(hit.symptom, _TITLE_CHARS)
+        return agent_text.SESSION_INDEX_ITEM.format(entry_id=hit.entry_id, title=title)
+    return render(hit)
+
+
+def _compose(path: PushPath, pieces: list[str]) -> str:
+    """Return the text shown for these entries: a pointer line, an index line, or one each."""
+    if path == "stop":
+        return agent_text.STOP_POINTER.format(count=len(pieces), ids=", ".join(pieces))
+    if path == "session_index":
+        return agent_text.SESSION_INDEX.format(titles="; ".join(pieces))
+    return "\n".join(pieces)
+
+
+def _eligible(
+    hit: SearchHit, min_score: float, seen: frozenset[UUID], config: InjectionConfig
+) -> bool:
+    """Whether a hit is approved, over the path's threshold, not yet shown, and safe to show.
 
     Search also returns retired entries to callers below their fix version (decision 0026);
     a push injects only approved entries, so those are left to `search` (MIT-941 push §3).
     Search only demotes an entry for another major version of a library the caller has
     (`version_factor`); a push skips it (MIT-951).
     """
-    return [
-        hit
-        for hit in hits
-        if hit.fixed_in is None
+    return (
+        hit.fixed_in is None
         and hit.version_factor >= 1.0
         and hit.score >= min_score
-        and not (config.once_per_entry_per_session and hit.entry_id in seen)
+        and hit.entry_id not in seen
         and not (hit.risks and config.risky == "skip")
-    ]
+    )
 
 
 def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push]) -> None:

@@ -80,7 +80,8 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
   "session_token_budget": 1500,
   "max_entries_per_injection": 2,
   "once_per_entry_per_session": true,
-  "risky": "skip"
+  "risky": "skip",
+  "session_index_size": 3
 }
 ```
 
@@ -89,7 +90,11 @@ and `compaction`; all are on at `min_score` 0.3 except `prompt`. Once a session 
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
-logging anything.
+logging anything. On a hosted server these settings can only tighten the defaults above (turn a
+path off, raise a `min_score`, lower the budget), never loosen them, and every push counts
+against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
+repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
+when it is on; every prompt sends its SHA-256, never its text.
 
 The `failure` and `test_output` paths fire when a Bash command fails, or when its tests fail
 behind a pipe, and push the fixes for that error once per session. They read the repo's
@@ -204,7 +209,7 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
 4. Admins review proposals at `https://<domain>/`. The browser asks for a user name (anything)
    and a password (an admin key, or a review key for the review pages only).
 
-Two admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
+Three admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
 `<path>` on a local store):
 
 - `commons admin rescan` reruns the risk scanner (decision 0029) over pending entries and
@@ -214,6 +219,10 @@ Two admin commands for upkeep, run like the invite above (or `uv run commons adm
   goes back to the review queue, and human-approved entries stay approved with the new label.
   The text is never changed. Run it after the risk patterns change. Restoring an entry
   rescans that entry by itself.
+- `commons admin backfill-anchors` derives each entry's anchors (the files, packages, commands
+  and flags its fix points to) and its symptom's error signature, and prints each entry whose
+  stored values would change. A dry run by default; `--apply` stores them. Run it once after
+  upgrading to a version with migration 0029, and after the anchor or signature rules change.
 - `commons admin relevance-candidates [--days N]` prints one JSON line per search of the last
   N days (default 30), oldest first: the redacted query, each returned entry's rank,
   relevance, observed use, outcome, agent assessment and suggested label, and the entries

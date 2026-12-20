@@ -15,6 +15,7 @@ from commons.domain.errors import NotInitializedError
 from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
 from commons.domain.survival import SurvivalVerdict
+from commons.privacy.redaction import scrub
 from commons.service import agent_text, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
@@ -50,11 +51,48 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
     if feedback := backend.feedback():  # off unless the store turns it on (decision 0035)
         context = f"{context} {feedback}"
+    if (cue := _start_cue(payload)) and (pushed := _inject(backend, session_id, cue)):
+        context = f"{context}\n{pushed}"
     try:
         survival.check_daily(send_survival)  # model H, for earlier sessions
     except Exception:
         logger.exception("survival check failed")
     return context_output("SessionStart", context)
+
+
+def _start_cue(payload: Payload) -> Cue | None:
+    """After a compaction, re-inject what it erased; otherwise index the repo's dependencies."""
+    if payload.get("source") == "compact":
+        return Cue("compaction", "")
+    libraries = hook_client.repo_libraries(_text(payload.get("cwd")))
+    return (
+        Cue("session_index", " ".join(libraries), {"libraries": libraries}) if libraries else None
+    )
+
+
+def _inject(backend: HookBackend, session_id: str, cue: Cue) -> str | None:
+    """Return what the push path shows for the cue; None if it is off, finds nothing or fails.
+
+    A path that is off sends nothing anywhere, so its cue (a prompt) never leaves the machine.
+    A failure is logged and never costs the hook the rest of its output.
+    """
+    try:
+        if not configured_injection().paths[cue.path].enabled:
+            return None
+        return backend.inject(session_id, cue)
+    except Exception:
+        logger.exception("%s injection failed", cue.path)
+        return None
+
+
+def _user_prompt_submit(payload: Payload) -> HookOutput:
+    """Mark a task segment (the prompt's hash only); push a confident match, if that is on."""
+    session_id, prompt = str(payload["session_id"]), str(payload.get("prompt") or "")
+    backend = backend_for(session_id)
+    hook_client.on_prompt(backend, session_id, prompt)
+    libraries = hook_client.repo_libraries(_text(payload.get("cwd")))
+    cue = Cue("prompt", scrub(prompt), {"libraries": libraries} if libraries else None)
+    return context_output("UserPromptSubmit", _inject(backend, session_id, cue))
 
 
 # Claude Code drops a hook's additionalContext past this many characters.
@@ -92,21 +130,6 @@ def _observe(use: ToolUse, event: Literal["PostToolUse", "PostToolUseFailure"]) 
     hook_client.on_tool_use(backend, use)
     cue = hook_client.failure_cue(use, failed=event == "PostToolUseFailure")
     return None if cue is None else context_output(event, _inject(backend, use.session_id, cue))
-
-
-def _inject(backend: HookBackend, session_id: str, cue: Cue) -> str | None:
-    """Return what the push path shows for the cue; None if it is off, finds nothing or fails.
-
-    A path that is off sends nothing anywhere. A failure is logged and never costs the hook
-    the rest of its output.
-    """
-    try:
-        if not configured_injection().paths[cue.path].enabled:
-            return None
-        return backend.inject(session_id, cue)
-    except Exception:
-        logger.exception("%s injection failed", cue.path)
-        return None
 
 
 def _session_store(session_id: str) -> str:
@@ -220,15 +243,18 @@ def _stop(payload: Payload) -> HookOutput:
     transcript = payload.get("transcript_path")
     session_id = str(payload["session_id"])
     cwd = payload.get("cwd")
+    backend = backend_for(session_id)
     result = hook_client.on_stop(
-        backend_for(session_id),
+        backend,
         session_id,
         str(transcript) if transcript else None,
         cwd if isinstance(cwd, str) else None,
     )
-    if result is None or payload.get("stop_hook_active"):
+    if result is None or payload.get("stop_hook_active"):  # never block twice in a row
         return None
-    return context_output("Stop", _stop_reason(result))
+    pointer = _inject(backend, session_id, Cue("stop", ""))  # the store finds what still fails
+    reason = "\n".join(text for text in (_stop_reason(result), pointer) if text)
+    return context_output("Stop", reason)
 
 
 def _stop_reason(result: StopResult) -> str | None:
@@ -248,6 +274,7 @@ HANDLERS: dict[str, Callable[[Payload], HookOutput]] = {
     "session-start": _session_start,
     "post-tool-use": _post_tool_use,
     "post-tool-use-failure": _post_tool_use_failure,
+    "user-prompt-submit": _user_prompt_submit,
     "stop": _stop,
 }
 
