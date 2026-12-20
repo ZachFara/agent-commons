@@ -86,7 +86,9 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
 ```
 
 The paths are `failure`, `test_output`, `install`, `edit`, `prompt`, `session_index`, `stop`
-and `compaction`; all are on at `min_score` 0.3 except `prompt`. Once a session has been shown
+and `compaction`; all are on at `min_score` 0.3 except `prompt`, and `install` and `edit` at
+0.4: they fire before an install or build and before an edit to a file an entry names, when
+nothing has failed yet. Once a session has been shown
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without

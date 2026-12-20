@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import fields
 from typing import Any
 from uuid import UUID
@@ -173,6 +174,65 @@ def library_hits(conn: Connection, libraries: dict[str, object]) -> list[SearchH
             _LIBRARY_HITS, {"names": names, "candidates": CANDIDATES, **OUTCOME_STATS_PARAMS}
         )
         rows = cursor.fetchall()
+    return _scored(rows, libraries)
+
+
+# Approved entries tied to what an agent is about to do (MIT-952): an anchor naming one of the
+# packages, files or commands, or a package among the entry's environment libraries.
+_ANCHORED_HITS = (
+    """
+SELECT {columns}
+FROM entries e {joins}
+WHERE {searchable} AND e.status = 'approved'
+  AND (
+      EXISTS (
+          SELECT 1 FROM jsonb_array_elements(e.anchors) AS a
+          WHERE (a->>'kind' = 'package' AND a->>'value' = ANY(%(packages)s))
+             OR (a->>'kind' = 'file' AND a->>'value' = ANY(%(files)s))
+             OR (a->>'kind' = 'command' AND a->>'value' = ANY(%(commands)s))
+      )
+      OR EXISTS (
+          SELECT 1 FROM jsonb_object_keys(CASE jsonb_typeof(e.environment->'libraries')
+              WHEN 'object' THEN e.environment->'libraries' ELSE '{}' END) AS name
+          WHERE lower(name) = ANY(%(packages)s)
+      )
+  )
+ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
+LIMIT %(candidates)s
+""".replace("{columns}", _HIT_COLUMNS)
+    .replace("{joins}", _HIT_JOINS)
+    .replace("{searchable}", _SEARCHABLE)
+)
+
+
+def anchored_hits(
+    conn: Connection,
+    libraries: dict[str, object],
+    *,
+    packages: Sequence[str] = (),
+    files: Sequence[str] = (),
+    commands: Sequence[str] = (),
+) -> list[SearchHit]:
+    """Return approved entries anchored to any of these, scored by version and outcome.
+
+    `packages` are lowercase names; `libraries` the caller's versions (requested or declared)
+    for the version factor.
+    """
+    params = {
+        "packages": list(packages),
+        "files": list(files),
+        "commands": list(commands),
+        "candidates": CANDIDATES,
+        **OUTCOME_STATS_PARAMS,
+    }
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(_ANCHORED_HITS, params)
+        rows = cursor.fetchall()
+    return _scored(rows, libraries)
+
+
+def _scored(rows: list[dict[str, Any]], libraries: dict[str, object]) -> list[SearchHit]:
+    """Full matches, scored by the version factor against `libraries` and outcome, best first."""
     hits = [
         _hit(
             row,

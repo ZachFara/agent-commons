@@ -8,6 +8,7 @@ import pytest
 from commons.cli.main import main
 from commons.service.hook_install import (
     POST_TOOL_USE_MATCHER,
+    PRE_TOOL_USE_MATCHER,
     commons_executable,
     commons_hooks,
     is_commons_hook,
@@ -27,6 +28,7 @@ def test_hooks_run_this_installs_commons_executable() -> None:
     assert commons_executable().exists()
     assert set(hooks) == {
         "SessionStart",
+        "PreToolUse",
         "PostToolUse",
         "PostToolUseFailure",
         "UserPromptSubmit",
@@ -54,6 +56,24 @@ def test_hooks_run_this_installs_commons_executable() -> None:
 def test_the_post_tool_use_matcher_covers_query_docs(tool: str, *, matched: bool) -> None:
     """Claude Code tests a regex matcher with RegExp.test, unanchored, so ours is anchored."""
     assert bool(re.search(POST_TOOL_USE_MATCHER, tool)) is matched
+
+
+@pytest.mark.parametrize(
+    ("tool", "matched"),
+    [
+        ("Bash", True),
+        ("Edit", True),
+        ("Write", True),
+        ("MultiEdit", True),
+        ("NotebookEdit", False),
+        ("TodoWrite", False),
+        ("mcp__context7__query-docs", False),
+    ],
+)
+def test_the_pre_tool_use_matcher_covers_commands_and_edits_only(
+    tool: str, *, matched: bool
+) -> None:
+    assert bool(re.search(PRE_TOOL_USE_MATCHER, tool)) is matched
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,8 @@ RiskyMode = Literal["warn", "skip"]
 
 DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
 PROMPT_MIN_SCORE = 0.5  # a prompt is a weak cue, so only confident matches
+# Before an install or edit nothing has gone wrong yet, so these push less than on a failure.
+ACTION_MIN_SCORE = 0.4
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,7 @@ def _default_paths() -> dict[str, PathConfig]:
         path: PathConfig(enabled=True, min_score=DEFAULT_MIN_SCORE) for path in PUSH_PATHS
     }
     paths["prompt"] = PathConfig(enabled=False, min_score=PROMPT_MIN_SCORE)
+    paths["install"] = paths["edit"] = PathConfig(enabled=True, min_score=ACTION_MIN_SCORE)
     return paths
 
 
