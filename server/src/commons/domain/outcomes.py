@@ -20,6 +20,24 @@ OutcomeKind = Literal[
 # Outcomes that count as the entry having worked, for success rates (DESIGN.md §7).
 SUCCESS_OUTCOMES: tuple[OutcomeKind, ...] = ("tests_passed", "error_resolved", "user_accepted")
 
+# Mirrors the Postgres enum attribution_model: who judged a retrieval (DESIGN.md §7).
+AttributionModel = Literal[
+    "event_rule",
+    "diff_check",
+    "holdout",
+    "replay",
+    "verifiable_self_report",
+    "self_report",
+    "llm_judge",
+    "survival",
+]
+
+# Mirrors the Postgres enum verdict_result.
+VerdictResult = Literal["helpful", "harmful", "ignored", "unknown"]
+
+# Verdicts that say whether a used entry worked; ranking scores only these.
+DECISIVE_RESULTS: tuple[VerdictResult, ...] = ("helpful", "harmful")
+
 
 @dataclass(frozen=True)
 class Report:
@@ -119,10 +137,10 @@ def merge_observation(existing: OutcomeRecord | None, run: ObservedRun | None) -
 
 @dataclass(frozen=True)
 class OutcomeSample:
-    """One outcome of a used entry, with what its weight depends on."""
+    """One credited verdict on a used entry, with what its weight depends on."""
 
     success: bool
-    used: Usage
+    use: float  # the verdict's diff_match: 1 for used yes, 0.5 for partial
     observed: bool  # set by a hook rather than the agent
     reporter_reliability: float | None
     age_days: float
