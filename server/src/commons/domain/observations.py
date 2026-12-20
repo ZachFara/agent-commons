@@ -31,10 +31,11 @@ BUILTIN_TEST_RUNNERS: tuple[str, ...] = tuple(
     )
 )
 
-# Installing a test runner is not running tests.
-_INSTALL = re.compile(
+# Installing a test runner is not running tests; the install push path (MIT-952) reads it too.
+INSTALL = re.compile(
     r"\b(?:pip[0-9.]* install|uv (?:pip install|add|tool install)|npm (?:i|install|add)|"
-    r"(?:yarn|pnpm|bun) add|brew install|apt(?:-get)? install|cargo install|go (?:get|install))\b"
+    r"(?:yarn|pnpm|bun|poetry) add|brew install|apt(?:-get)? install|cargo (?:install|add)|"
+    r"go (?:get|install))\b"
 )
 _SEGMENTS = re.compile(r"&&|\|\||[;|\n]")
 _SEPARATORS = re.compile(r"(&&|\|\||[;|\n])")
@@ -145,7 +146,7 @@ class TaskCost:
 
 def is_install_command(command: str) -> bool:
     """Return whether a shell command installs packages (pip, uv add, npm install...)."""
-    return _INSTALL.search(command) is not None
+    return INSTALL.search(command) is not None
 
 
 def is_test_command(command: str, extra_patterns: Sequence[str] = ()) -> bool:
@@ -155,7 +156,7 @@ def is_test_command(command: str, extra_patterns: Sequence[str] = ()) -> bool:
 
 def _runs_tests(segment: str, extra_patterns: Sequence[str]) -> bool:
     patterns = (*BUILTIN_TEST_RUNNERS, *extra_patterns)
-    return not _INSTALL.search(segment) and any(re.search(p, segment.strip()) for p in patterns)
+    return not INSTALL.search(segment) and any(re.search(p, segment.strip()) for p in patterns)
 
 
 def observed_exit_code(
