@@ -98,6 +98,11 @@ TABLES = {
         "excluded",
         "revision",
         "prompt_version_id",
+        "path",
+        "injected",
+        "template_version_id",
+        "tokens_injected",
+        "search_id",
     },
     "searches": {
         "task_id",

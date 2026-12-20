@@ -38,9 +38,9 @@ def search(
         )
         hits = find_entries(conn, request)
         mode = privacy_mode(conn, reporter, request.task_id)
-        record_search(conn, search_record(request, hits, mode), searcher)
+        search_id = record_search(conn, search_record(request, hits, mode), searcher)
         logged = replace(request, query=scrub(request.query))
-        record_retrievals(conn, logged, hits, searcher)
+        record_retrievals(conn, logged, hits, searcher, search_id)
     return hits
 
 

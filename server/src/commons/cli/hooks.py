@@ -7,7 +7,7 @@ directory and the hook exits 0 with no output.
 import json
 import logging
 from collections.abc import Callable
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from commons.domain.errors import NotInitializedError
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
@@ -46,7 +46,28 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
     if feedback := backend.feedback():  # off unless the store turns it on (decision 0035)
         context = f"{context} {feedback}"
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    return context_output("SessionStart", context)
+
+
+# Claude Code drops a hook's additionalContext past this many characters.
+MAX_CONTEXT = 10_000
+ContextEvent = Literal[
+    "SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop"
+]
+
+
+def context_output(event: ContextEvent, text: str | None) -> HookOutput:
+    """Return the hook output that shows `text` to the agent at `event`, or None for no text.
+
+    Stop shows it as the reason to keep going; every other event as additional context,
+    which PreToolUse and PostToolUse place next to the tool's result. Cut to MAX_CONTEXT.
+    """
+    if not text:
+        return None
+    text = text[:MAX_CONTEXT]
+    if event == "Stop":
+        return {"decision": "block", "reason": text}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
 def _post_tool_use(payload: Payload) -> HookOutput:
@@ -159,8 +180,7 @@ def _stop(payload: Payload) -> HookOutput:
     )
     if result is None or payload.get("stop_hook_active"):
         return None
-    reason = _stop_reason(result)
-    return {"decision": "block", "reason": reason} if reason else None
+    return context_output("Stop", _stop_reason(result))
 
 
 def _stop_reason(result: StopResult) -> str | None:
