@@ -560,7 +560,8 @@ def credited(
 
 
 def fallback_entry(db: psycopg.Connection, task: Callable[[], uuid.UUID] = uuid.uuid4) -> uuid.UUID:
-    error = NUMPY_ERROR.replace("NumPy 2.0.0", f"NumPy {uuid.uuid4().hex[:6]}")
+    # The signature drops all-digit tokens, so a letter keeps every suffix distinct.
+    error = NUMPY_ERROR.replace("NumPy 2.0.0", f"NumPy z{uuid.uuid4().hex[:6]}")
     shown = fallback.fallback_injection(db, task(), numpy_cue(error), DEFAULT, setup(recorded([])))
     assert shown is not None
     return shown.entry_ids[0]
