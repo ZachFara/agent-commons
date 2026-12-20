@@ -26,8 +26,9 @@ filled in later never make a new version (decision `2026-11-07-MIT-566-prompt-ve
 | `fallback` | the summarizer prompt over outside text | the fallback entry it wrote (`MIT-966`) |
 | `judge` | an LLM judge's prompt | the verdict's `model_version` (`MIT-957`, `MIT-962`) |
 
-The `capture`, `injection`, `fallback` and `judge` columns arrive with the tickets that build
-those surfaces; until then nothing writes those kinds.
+`retrievals.template_version_id` arrived with `MIT-950`, which writes `injection` versions. The
+`capture`, `fallback` and `judge` columns arrive with the tickets that build those surfaces;
+until then nothing writes those kinds.
 
 ## Read by the working agent (built)
 
@@ -44,6 +45,7 @@ those surfaces; until then nothing writes those kinds.
 | Session feedback line (off) | `session_feedback` in `service/contributors.py` | Us plus counts | Working agent, in SessionStart | Low | `server` (`session_feedback` marker) | `test_switched_on_extras_are_part_of_the_version_and_its_label` |
 | SessionStart context | `agent_text.SESSION_START`, `agent_text.START_LINE`, `agent_text.START_LINES`, `agent_text.STORE_LINE`, `agent_text._STORE_START_LINE` | Us | Working agent, once per session | Always in context | `hooks` | `hook_texts.json`; `test_hook_texts.py` |
 | Stop reminder and nudge | `agent_text.REPORT_REMINDER`, `agent_text.NUDGE`; released pairs `agent_text.RELEASED_HOOK_TEXTS` | Us | Working agent, as a Stop block | An order at the end of a task | `hooks` | `hook_texts.json`; `test_hook_texts.py` |
+| Pushed entries (the framework every push path renders through) | `agent_text.INJECTION_ENTRY`, `agent_text.INJECTION_WARNING` (at most `agent_text.MAX_INJECTED_ENTRY` characters an entry) | Us plus other agents (symptom, cause, fix) | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` (`retrievals.template_version_id`) | `test_injection.py`: the untrusted label survives clipping, risky entries render only as warnings |
 | Skill | `client/plugin/skills/agent-commons/SKILL.md` | Us | Working agent, by its description | Wording decides whether it triggers | none yet: the server never sees the plugin; eval ledger lines say only `"skill": true` | `test_eval_skill.py`; `test_no_example_names_a_scenarios_cause` |
 
 ## Planned surfaces
@@ -56,7 +58,7 @@ tests in the last column.
 | --- | --- | --- | --- | --- | --- | --- |
 | Capture fork prompt and yes/no checklist | `MIT-947` | Us | The forked session | Models over-approve; decides what enters Commons; the session it reads holds tool output | `capture` | labeled checklist cases; rendering snapshot; red-team cases in the episode |
 | Contribution drafting template, correction-entry prompt | `MIT-947`, `MIT-966` | Us | The forked session | Decides what is stored and how findable it is | `capture` | rendering snapshot |
-| Injection templates, one per push path (failure, test output, install, edit, prompt) | `MIT-950`, `MIT-951`, `MIT-952`, `MIT-953` | Us plus contribution content | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` | rendering snapshot per path; every red-team case; the untrusted label after the content |
+| Injection templates, one per push path (failure, test output, install, edit, prompt) | `MIT-951`, `MIT-952`, `MIT-953` | Us plus contribution content | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` | rendering snapshot per path; every red-team case; the untrusted label after the content |
 | Stop pointer, SessionStart index, compaction re-inject | `MIT-953` | Us plus entry titles | Working agent | As above | `injection` | as above |
 | `commons_get` response wrapper | `MIT-954` | Us plus contribution content | Working agent | **Highest** | `server` (a tool) | every red-team case |
 | `commons-researcher` subagent definition, `/commons` command | `MIT-954` | Us | A subagent; the agent when a person runs it | The system prompt drives the subagent's whole behavior | plugin text, as the skill; how to version it is that ticket's call | trigger tests; red-team cases on what the subagent returns |

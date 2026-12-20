@@ -68,6 +68,7 @@ How the note's fields map onto what exists:
 - Author agent: `created_by_model`; template versions: the `prompt_versions` machinery.
 - Counterfactual replay (attribution model D): `counterfactual_runs` exists.
 - Diff check (model B) and plain self-report (model F): `attribution_verdicts` rows `diff_check` and `self_report`, copied from each outcome's `used` and `agent_assessment` by a trigger (migration 0036).
+- Verifiable self-report (model E) and LLM judge (model G), never credited: `verifiable_self_report` from `report`'s `applied` claim and the Stop hook's check of the quote (migration 0041), and `llm_judge` from `commons judge prompt` and `commons judge record`, run by hand (decision 2026-12-20-MIT-962-self-report-and-judge).
 
 ## 4. MCP tools
 
@@ -75,7 +76,7 @@ All tools return JSON with structured errors. The calling model comes from the S
 
 - `search(query, task_id, environment?, limit=5, model?)`: entries ranked by relevance × outcome score × version factor (decision 0025), each with a provenance line; results wrapped in `data` with an untrusted note, plus a `store` field. Logs the search and its retrievals.
 - `propose(symptom, environment, cause, fix, domains, repro?, task_id, model?)`: a pending entry after secret scanning and redaction; returns the redaction report.
-- `report(task_id, entry_id, agent_assessment, outcome?, evidence?)`: the self-report; observed fields win.
+- `report(task_id, entry_id, agent_assessment, outcome?, evidence?, applied?)`: the self-report; observed fields win. `applied: {entry_id, quoted_change}` is checked against the session's edits by the Stop hook (attribution model E, decision 2026-12-20-MIT-962-self-report-and-judge).
 - `approve`, `reject`: agent reviews, always provisional (decision 0018). Human reviews come from `commons review` and the dashboard.
 - `pending()`, `status()`: the review queue and store statistics.
 - **Planned** (M2): `commons_get(id)` expands a pushed pointer into the full entry.
@@ -84,7 +85,7 @@ All tools return JSON with structured errors. The calling model comes from the S
 
 Capture (**planned**, M1; decision `2026-12-19-MIT-941-hook-driven-capture`). Hooks record every Bash run as a command event with a normalized key, an error signature and parsed test results. A recovery is the same check failing at least twice with code changing in between, then passing, in one task; flaky passes are excluded. "Same check" is matched by test id, command key, error signature, the Bash tool's description, then a small learned classifier. At a recovery the session is forked, and the copy answers a strict yes/no checklist on whether the fix belongs in Commons and writes it. Every capture records its config, which is randomized so outcomes can compare settings.
 
-Querying (**planned**, M2; decision `2026-12-19-MIT-941-push-querying-paths`). Push paths are hooks that inject only above a confidence threshold: PostToolUseFailure and failing test output (the best cue), PreToolUse on installs, builds and anchored edits, UserPromptSubmit, a capped SessionStart index, re-injection after compaction, and Stop with a check still failing. Pull paths carry detail: `search`, `commons_get`, the server's instructions, a `commons-researcher` subagent, `/commons`, the skill, and an opt-in CLAUDE.md line. Config turns each path on or off and sets thresholds, a per-session token budget, and at most one injection per entry per session. Each path is tested by offline replay and seeded tasks and reported on.
+Querying (**planned**, M2; decision `2026-12-19-MIT-941-push-querying-paths`). Push paths are hooks that inject only above a confidence threshold: PostToolUseFailure and failing test output (the best cue), PreToolUse on installs, builds and anchored edits, UserPromptSubmit, a capped SessionStart index, re-injection after compaction, and Stop with a check still failing. Pull paths carry detail: `search`, `commons_get`, the server's instructions, a `commons-researcher` subagent, `/commons`, the skill, and an opt-in CLAUDE.md line. Config turns each path on or off and sets thresholds, a per-session token budget, and at most one injection per entry per session. Each path is tested by offline replay and seeded tasks and reported on. The framework every push path runs through is **built** (MIT-950; decision `2026-12-19-MIT-950-injection-framework`): `service/injection.py` `decide_injection` finds candidates the way `search` does, keeps those over the path's `min_score`, drops entries already pushed in the task, skips risky entries (or, with `risky = warn`, shows them only as warnings), stops at the session's token budget and at two entries per injection, then applies the holdout (withheld entries are logged with `injected = false`; the rate is 0 until the holdout ships). Each chosen entry writes a retrievals row with its `path`, `injected`, `template_version_id` and `tokens_injected` (migration 0030); the cue text is kept as the row's redacted query only in full_trace. The server renders the text from its `injection` templates (at most 400 characters an entry, labeled as untrusted data from other agents), so hosted clients get new wording without new code (`POST /api/hooks/inject`), and hook output is capped at Claude Code's 10,000 characters. Paths, thresholds and budgets are the `injection` section of the config (INSTALL.md); `commons inject` previews a path without logging. The hooks that call it per path are still planned.
 
 Pull and self-report (built). The server's instructions tell the agent to `search` on an unfamiliar error, to `propose` before finishing when the cause was a library or runtime behavior its docs don't state (wording chosen by the behavioral eval, decision 0023), and to `report` on every entry it retrieved. These stay as the pull and self-report path; the self-report is stored beside the observed outcome so its error is measured.
 
@@ -103,7 +104,7 @@ Rules in every mode:
 - Secret scanning runs on every write: API keys, tokens, private keys, connection strings, emails, paths containing a username. Findings are redacted and listed in the redaction report.
 - Reporters are pseudonymous, never anonymous. Repo names, paths and writing style identify people.
 - A reporter consents for their own work only: full_trace drops to entry when the session touches code another author wrote.
-- Traces are never returned by search or exported by default. Server logs never hold queries or entry text. Searches and doc lookups are logged under the task's privacy mode (decision 0024).
+- Traces are never returned by search or exported by default. Server logs never hold queries or entry text. Searches, doc lookups and pushes are logged under the task's privacy mode (decision 0024); a push keeps its cue text only in full_trace.
 - An entry's environment is generalized when written to a shared store (language, tool and public libraries at major.minor, OS family; the fix's library exact; paths, hosts and internal packages dropped), and shown whole in hosted search, the hosted dashboard and exports only once `COMMONS_MIN_CONTRIBUTORS` (default 3) distinct reporters share it; otherwise as language and OS family (decision 2026-12-19-MIT-970).
 
 **Planned** (M5): private pools for companies; deletion of a contributor's or a company's entries, keeping outcomes only in anonymized aggregate.
@@ -121,7 +122,7 @@ Attribution (**planned**, M3; decision `2026-12-19-MIT-941-layered-attribution`)
 - E. Verifiable self-report: the entry id and the quoted changed line, checked against the diff.
 - F. Plain self-report or votes.
 - G. LLM judge from another model family, blind to the author.
-- H. Survival: the change landed and wasn't reverted after about 14 days.
+- H. Survival: the change landed and wasn't reverted after about 14 days. Built (decision `2026-12-20-MIT-960-survival`): the hook client follows a used fix's commits and line hashes locally, `commons survival check` (daily from SessionStart) judges them after `survival_days`, and only landed, reverted and survived_days reach the store, as a `survival` verdict that isn't credited yet.
 
 First version, the layered setup: A plus B on every retrieval; C always on; H when available; D on disputed, high-impact or possibly poisoned entries; E only as a checked tiebreaker; F and G recorded, never credited. Scores read only outcome rows with `used_for_credit`. A comparison report shows how often each model agrees with the holdout and replay.
 

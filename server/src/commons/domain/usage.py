@@ -117,6 +117,7 @@ class UseObservation:
 
     used: Usage | None
     matched_at: datetime | None = None
+    quote_match: float | None = None  # share of a claimed quote found (model E); None: unchecked
 
 
 NO_FREQUENCIES = ArtifactFrequencies()
@@ -148,3 +149,22 @@ def observe_use(
     if share == 0:
         return UseObservation("no")
     return UseObservation("yes" if share >= YES_SHARE else "partial", matched_at)
+
+
+def quote_match(quote: str, evidence: list[Evidence]) -> float | None:
+    """Return the share of the quote's lines found in the commands and code edits (model E).
+
+    Whitespace is ignored, case is not. Lines shorter than MIN_TOKEN_LENGTH (a lone brace)
+    prove nothing and are skipped; None when no line is left to check. Prose edits don't
+    count (decision 0036): writing the line into notes is not applying it.
+    """
+    lines = {_squash(line) for line in quote.splitlines()}
+    lines = {line for line in lines if len(line) >= MIN_TOKEN_LENGTH}
+    if not lines:
+        return None
+    texts = [_squash(item.text) for item in evidence if item.counts()]
+    return sum(any(line in text for text in texts) for line in lines) / len(lines)
+
+
+def _squash(text: str) -> str:
+    return " ".join(text.split())

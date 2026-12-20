@@ -67,7 +67,9 @@ TABLES = {
         "confirmed_at",
         "imported_from",
         "prompt_version_id",
+        "deleted_at",
     },
+    "deletions": {"requested_by", "entry_ids"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
     "purges": {
         "reporter_id",
@@ -109,6 +111,11 @@ TABLES = {
         "excluded",
         "revision",
         "prompt_version_id",
+        "path",
+        "injected",
+        "template_version_id",
+        "tokens_injected",
+        "search_id",
     },
     "searches": {
         "task_id",

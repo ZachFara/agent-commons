@@ -87,7 +87,9 @@ _SCAN_COLUMNS = (
     "task_id, risk_report, provisional AND NOT human_reviewed AS unreviewed FROM entries e "
 )
 _SCANNABLE = (
-    _SCAN_COLUMNS + "WHERE e.status = 'pending' OR {searchable} ORDER BY created_at, id"
+    _SCAN_COLUMNS
+    + "WHERE (e.status = 'pending' AND e.deleted_at IS NULL) OR {searchable} "
+    + "ORDER BY created_at, id"
 ).replace("{searchable}", _SEARCHABLE)
 _SCANNABLE_LOCKED = _SCANNABLE + " FOR UPDATE"
 
@@ -112,7 +114,8 @@ def importable_entries(conn: Connection, statuses: list[str]) -> list[dict[str, 
             "SELECT e.id, e.symptom, e.environment, e.cause, e.fix, e.repro, e.domains, "
             "e.status::text, e.created_at, m.name FROM entries e "
             "JOIN models m ON m.id = e.created_by_model "
-            "WHERE e.status::text = ANY(%s) AND e.status <> 'rejected' AND {} "
+            "WHERE e.status::text = ANY(%s) AND e.status <> 'rejected' AND e.deleted_at IS NULL "
+            "AND {} "
             "ORDER BY e.created_at"
         ).format(WRITTEN_HERE),
         (statuses,),

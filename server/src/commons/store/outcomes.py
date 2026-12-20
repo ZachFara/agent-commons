@@ -5,6 +5,7 @@ from psycopg.types.json import Jsonb
 
 from commons.domain.observations import TaskCost
 from commons.domain.outcomes import OutcomeRecord, Usage
+from commons.domain.survival import SURVIVAL_VERSION, SurvivalVerdict
 from commons.store.connection import Connection
 from commons.store.rows import returned_id
 
@@ -74,4 +75,32 @@ def set_used(conn: Connection, retrieval_id: UUID, used: Usage | None) -> None:
         "  SELECT 1 FROM corrections c WHERE c.target_table = 'outcomes' "
         "  AND c.target_id = outcomes.id AND c.field = 'used' AND c.undone_at IS NULL)",
         (used, retrieval_id),
+    )
+
+
+def save_survival(conn: Connection, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+    """Write the retrieval's survival verdict (model H): never credited, for comparison only."""
+    conn.execute(
+        "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
+        "result, survived_days, used_for_credit, evidence) "
+        "VALUES (%s, 'survival', %s, %s, %s, false, %s) "
+        "ON CONFLICT (retrieval_id, attribution_model, model_version) DO UPDATE SET "
+        "result = EXCLUDED.result, survived_days = EXCLUDED.survived_days, "
+        "evidence = EXCLUDED.evidence",
+        (
+            retrieval_id,
+            SURVIVAL_VERSION,
+            verdict.result(),
+            verdict.survived_days,
+            Jsonb({"landed": verdict.landed, "reverted": verdict.reverted}),
+        ),
+    )
+
+
+def set_quote_match(conn: Connection, retrieval_id: UUID, share: float) -> None:
+    """Record how much of the agent's quoted change the hooks saw it make (model E)."""
+    conn.execute(
+        "UPDATE outcomes SET evidence = jsonb_set(evidence, '{applied,matched}', to_jsonb(%s)) "
+        "WHERE retrieval_id = %s AND evidence->'applied' IS NOT NULL",
+        (share, retrieval_id),
     )

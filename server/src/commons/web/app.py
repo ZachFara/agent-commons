@@ -35,6 +35,7 @@ from commons.service import (
     contributors,
     corrections,
     decay,
+    deletions,
     duplicates,
     environments,
     events,
@@ -155,6 +156,24 @@ class Dashboard:
             lambda conn: {"mine": contributors.my_entries(conn)}, store_wide=False
         )
         return self._render(request, "mine.html", "mine", data)
+
+    async def delete_mine(self, request: Request) -> Response:
+        """Erase one of the caller's entries, or all of them, from "Your entries"."""
+        if not _same_origin(request, hosted=self._hosted):
+            return PlainTextResponse("Cross-origin request refused.", status_code=403)
+        form = await request.form()
+        entry = str(form.get("entry_id") or "")
+        everything = form.get("all") == "yes"
+
+        def run() -> str:
+            if not (everything or entry):
+                msg = "Choose an entry to delete."
+                raise InvalidInputError(msg)
+            with self._connection() as conn:
+                count = deletions.delete_mine(conn, None if everything else UUID(entry))
+            return f"Deleted {count} entr(ies); their text is gone for good."
+
+        return await self._act(request, run)
 
     async def people(self, request: Request) -> Response:
         """Render reporters, their keys, and models."""
@@ -554,6 +573,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
     # Review keys reach the review pages; everything else needs an admin key (decision 0032).
     endpoints: list[tuple[str, Endpoint, str, KeyScope | None]] = [
         ("/mine", pages.mine, "GET", None),
+        ("/mine/delete", pages.delete_mine, "POST", None),
         ("/", pages.overview, "GET", "admin"),
         ("/queue", pages.queue, "GET", "review"),
         ("/entries", pages.entries, "GET", "review"),

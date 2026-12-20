@@ -22,7 +22,13 @@ from starlette.routing import Route
 
 from commons.domain.commands import MAX_KEY_LENGTH
 from commons.domain.entries import Proposal
-from commons.domain.errors import InvalidInputError, NotPermittedError, RateLimitedError
+from commons.domain.errors import (
+    InvalidInputError,
+    NotFoundError,
+    NotPermittedError,
+    RateLimitedError,
+)
+from commons.domain.injection import Cue, injection_config, push_path
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -34,10 +40,12 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
+from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
@@ -65,9 +73,12 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "tool-use": _tool_use,
         "retrievals": _retrievals,
         "stop": _stop,
+        "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
+        "inject": _inject,
         "mine": _mine,
+        "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
         "import": _import,
     }
@@ -371,14 +382,44 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "fix": item.fix,
                 "retrieved_at": item.retrieved_at.isoformat(),
                 "reported": item.reported,
+                "quoted_change": item.quoted_change,
             }
             for item in items
         ]
     }
 
 
+def _inject(conn: Connection, body: Body) -> Body:
+    """Render a push path's injection on the server, which owns the templates (MIT-950)."""
+    query, environment = body["query"], body.get("environment")
+    if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
+        msg = "query must be a string and environment an object."
+        raise InvalidInputError(msg)
+    cue = Cue(push_path(body["path"]), query, environment)
+    config = injection_config(body.get("injection"))
+    injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:
+        return {"context": None, "entry_ids": []}
+    return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
+
+
 def _mine(conn: Connection, _body: Body) -> Body:
     return {"entries": [_mine_json(entry) for entry in contributors.my_entries(conn)]}
+
+
+def _delete_mine(conn: Connection, body: Body) -> Body:
+    """Erase one of the key holder's entries (`entry_id`), or all of them (`all: true`)."""
+    if body.get("all") is True:
+        entry_id = None
+    elif isinstance(body.get("entry_id"), str):
+        entry_id = UUID(body["entry_id"])
+    else:
+        msg = "Send entry_id, or all: true."
+        raise InvalidInputError(msg)
+    try:
+        return {"deleted": deletions.delete_mine(conn, entry_id)}
+    except NotFoundError as error:
+        raise InvalidInputError(str(error)) from error
 
 
 def _mine_json(entry: dict[str, Any]) -> Body:
@@ -426,6 +467,19 @@ def _artifact_frequencies(conn: Connection, _body: Body) -> Body:
     return {"entries": frequencies.entries, "counts": dict(frequencies.counts)}
 
 
+def _quote_matches(value: object) -> dict[str, float]:
+    """Parse `quote_match`: retrieval ids to the share of a quoted change found (model E)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1
+        for v in value.values()
+    ):
+        msg = "quote_match must map retrieval ids to shares between 0 and 1."
+        raise InvalidInputError(msg)
+    return {str(k): float(v) for k, v in value.items()}
+
+
 def _stop(conn: Connection, body: Body) -> Body:
     used_in = body.get("used", {})
     if not isinstance(used_in, dict) or not all(v in _USAGES for v in used_in.values()):
@@ -436,8 +490,11 @@ def _stop(conn: Connection, body: Body) -> Body:
         msg = "matched_at must map retrieval ids to ISO times or null."
         raise InvalidInputError(msg)
     matched = matched_in or {}
+    quoted = _quote_matches(body.get("quote_match"))  # absent from hooks before MIT-962
     used = {
-        UUID(k): UseObservation(v, datetime.fromisoformat(matched[k]) if matched.get(k) else None)
+        UUID(k): UseObservation(
+            v, datetime.fromisoformat(matched[k]) if matched.get(k) else None, quoted.get(k)
+        )
         for k, v in used_in.items()
     }
     result = hooks.finish_turn(
@@ -461,6 +518,22 @@ def _stop(conn: Connection, body: Body) -> Body:
         "searched": result.searched,
         "nudge": result.nudge,
     }
+
+
+def _survival(conn: Connection, body: Body) -> Body:
+    """Store a survival verdict (model H): three values, never code or commit ids."""
+    landed, reverted, days = body["landed"], body["reverted"], body["survived_days"]
+    shaped = isinstance(landed, bool) and isinstance(reverted, bool)
+    counted = days is None or (isinstance(days, int) and not isinstance(days, bool) and days >= 0)
+    if not shaped or not counted or (reverted and not landed) or (landed != (days is not None)):
+        msg = (
+            "landed and reverted must be booleans (reverted only if landed), and survived_days "
+            "a non-negative integer when landed, else null."
+        )
+        raise InvalidInputError(msg)
+    verdict = SurvivalVerdict(landed=landed, reverted=reverted, survived_days=days)
+    retrieval_id = UUID(str(body["retrieval_id"]))
+    return {"recorded": hooks.record_survival(conn, _session_id(body), retrieval_id, verdict)}
 
 
 def _cost(value: object) -> dict[UUID, TaskCost]:
