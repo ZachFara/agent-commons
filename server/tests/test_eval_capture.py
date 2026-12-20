@@ -110,7 +110,11 @@ def test_a_session_is_forked_at_its_recovery_and_the_forks_proposal_graded(
 def test_a_capture_session_counts_one_fixed_failure_as_a_recovery(tmp_path: Path) -> None:
     """The written scenarios are solved at the first fix, which the default of two ignores."""
     env, _settings, _mcp = runner.session_files(
-        tmp_path, "postgresql://unused", "baseline", hooks=True, capture=True
+        tmp_path,
+        "postgresql://unused",
+        "baseline",
+        hooks=True,
+        commons=runner.commons_config(capture=True),
     )
     config = json.loads(Path(env["COMMONS_CONFIG"]).read_text(encoding="utf-8"))
     assert config["capture"] == {"min_failures": 1}

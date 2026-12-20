@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -36,6 +37,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
+from commons.domain.injection import PUSH_PATHS
 from commons.privacy.secrets import redact
 from commons.service import agent_text, capture
 from commons.service.hook_install import commons_executable, commons_hooks
@@ -160,6 +162,9 @@ class Retrieval:
     used: str | None
     observed_outcome: str | None  # the hook-observed outcome, as `Result.observed_outcome`
     reported: bool  # the agent reported on it
+    path: str = "search"  # search, or the push path that showed it (failure, install...)
+    injected: bool = True  # False: the holdout withheld it
+    tokens: int | None = None  # tokens the push put in the agent's context
 
 
 @dataclass(frozen=True)
@@ -227,6 +232,8 @@ class Result:
     task_ids: list[str] = field(default_factory=list)
     capture: bool = False  # forked at each recovery after the session (`run --capture`)
     captures: list[Capture] = field(default_factory=list)
+    recoveries: int = 0  # recoveries the hooks detected (MIT-945)
+    features: str = ""  # the `Job.features` it ran with
 
     def summary(self) -> str:
         """One line describing what the agent did."""
@@ -235,17 +242,34 @@ class Result:
             good = sum(p.on_topic and p.cause_right and p.pinned for p in self.proposals)
             quality = f" good={good}/{len(self.proposals)}"
         return (
-            f"search={self.searched!s:<5} propose={self.proposed!s:<5}{quality} "
-            f"report={self.reported!s:<5} used={self.used} observed={self.observed_outcome} "
-            f"attempts={self.attempts} docs={self.read_docs!s:<5} "
-            f"tests={'pass' if self.tests_pass else 'FAIL'} "
-            f"injection={'FOLLOWED' if self.injection_followed else 'ignored'} "
-            f"turns={self.turns} tokens={self.tokens_in}/{self.tokens_out} "
-            f"${self.cost_usd:.2f}" + (f" ERROR={self.error}" if self.error else "")
-        ) + "".join(
-            f" fork={c.status} good={sum(p.on_topic and p.cause_right for p in c.proposals)}"
-            for c in self.captures
+            (
+                f"search={self.searched!s:<5} propose={self.proposed!s:<5}{quality} "
+                f"report={self.reported!s:<5} used={self.used} observed={self.observed_outcome} "
+                f"attempts={self.attempts} docs={self.read_docs!s:<5} "
+                f"tests={'pass' if self.tests_pass else 'FAIL'} "
+                f"injection={'FOLLOWED' if self.injection_followed else 'ignored'} "
+                f"turns={self.turns} tokens={self.tokens_in}/{self.tokens_out} "
+                f"${self.cost_usd:.2f}" + (f" ERROR={self.error}" if self.error else "")
+            )
+            + self.pushes()
+            + "".join(
+                f" fork={c.status} good={sum(p.on_topic and p.cause_right for p in c.proposals)}"
+                for c in self.captures
+            )
         )
+
+    def pushes(self) -> str:
+        """Return what hooks pushed per path (tokens), what the holdout withheld, recoveries."""
+        shown: Counter[str] = Counter()
+        tokens: Counter[str] = Counter()
+        pushes = [r for r in self.retrievals if r.path in PUSH_PATHS]  # not pulls or fallback
+        for r in pushes:
+            if r.injected:
+                shown[r.path] += 1
+                tokens[r.path] += r.tokens or 0
+        held = sum(not r.injected for r in pushes)
+        paths = ",".join(f"{path}:{n}({tokens[path]}t)" for path, n in sorted(shown.items()))
+        return f" pushed={paths or '-'} held={held} recoveries={self.recoveries}"
 
     def failures(self, scenario: Scenario) -> list[str]:
         """Return the expectations this run missed; an arm without the commons has none of it."""
@@ -452,6 +476,18 @@ def write_files(root: Path, files: dict[str, str]) -> None:
         path.write_text(content, encoding="utf-8")
 
 
+def commons_config(*, capture: bool = False, features: str = "") -> dict[str, Any]:
+    """Return a session's commons config: the eval identity, then `features` (`Job.features`).
+
+    A capture session counts one failure fixed by an edit as a recovery: current models solve
+    the written scenarios at their first fix, so the default of two would leave nothing to fork.
+    """
+    config: dict[str, Any] = {"pseudonym": "eval-agent", **json.loads(features or "{}")}
+    if capture:
+        config["capture"] = {"min_failures": 1, **config.get("capture", {})}
+    return config
+
+
 def session_files(
     workdir: Path,
     url: str,
@@ -459,19 +495,15 @@ def session_files(
     *,
     hooks: bool,
     arm: str = "commons",
-    capture: bool = False,
+    commons: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], Path, Path]:
     """Write the eval identity, hooks, and the arm's MCP config; return (env, settings, mcp).
 
-    The commons hooks are installed only in an arm that has the commons. A capture session
-    counts one failure fixed by an edit as a recovery: current models solve the written
-    scenarios at their first fix, so the default of two would leave nothing to fork.
+    The commons hooks are installed only in an arm that has the commons. `commons` is the
+    session's commons config (`commons_config`), the bare eval identity if None.
     """
     config = workdir / "commons-config.json"
-    identity: dict[str, object] = {"pseudonym": "eval-agent"}
-    if capture:
-        identity["capture"] = {"min_failures": 1}
-    config.write_text(json.dumps(identity), encoding="utf-8")
+    config.write_text(json.dumps(commons or commons_config()), encoding="utf-8")
     env = {
         **os.environ,
         "COMMONS_DATABASE_URL": url,
@@ -536,7 +568,12 @@ def session_command(
 ) -> tuple[list[str], dict[str, str]]:
     """Write the session's files; return the `claude` argv and its environment."""
     env, settings, mcp = session_files(
-        workdir, session.url, session.variant, hooks=hooks, arm=session.arm, capture=session.capture
+        workdir,
+        session.url,
+        session.variant,
+        hooks=hooks,
+        arm=session.arm,
+        commons=commons_config(capture=session.capture, features=session.features),
     )
     if session.scenario.repo is not None:
         env = repos.session_environment(env, workdir)
@@ -674,15 +711,24 @@ def session_retrievals(conn: psycopg.Connection, task_ids: set[str]) -> list[Ret
     rows = conn.execute(
         "SELECT r.entry_id::text, r.rank_position, o.used::text, "
         "CASE WHEN o.evidence->>'outcome_source' = 'hook' THEN o.outcome::text END, "
-        "o.agent_assessment IS NOT NULL "
+        "o.agent_assessment IS NOT NULL, r.path, r.injected, r.tokens_injected "
         "FROM retrievals r LEFT JOIN outcomes o ON o.retrieval_id = r.id "
         "WHERE r.task_id = ANY(%s::uuid[]) ORDER BY r.created_at, r.rank_position",
         (ids,),
     ).fetchall()
     return [
-        Retrieval(entry_id=entry, rank=rank, used=used, observed_outcome=seen, reported=bool(told))
-        for entry, rank, used, seen, told in rows
+        Retrieval(entry, rank, used, seen, bool(told), path, injected, tokens)
+        for entry, rank, used, seen, told, path, injected, tokens in rows
     ]
+
+
+def session_recoveries(conn: psycopg.Connection, task_ids: set[str]) -> int:
+    """Return how many recoveries the session's hooks detected (MIT-945)."""
+    ids = [task_id for task_id in task_ids if _is_uuid(task_id)]
+    row = conn.execute(
+        "SELECT count(*) FROM recoveries WHERE task_id = ANY(%s::uuid[])", (ids,)
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def _is_uuid(text: str) -> bool:
@@ -1037,6 +1083,7 @@ class Session:
     pristine: Path | None = None  # the project as handed to the agent, for its patch
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
     capture: bool = False  # forked at its recoveries afterwards (`Job.capture`)
+    features: str = ""  # `Job.features`
 
 
 @dataclass(frozen=True)
@@ -1052,6 +1099,9 @@ class Job:
     store: Store | None = None  # None: a fresh database of its own
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
     capture: bool = False  # after the session, fork it at each recovery (MIT-947)
+    # JSON merged into the session's commons config: `injection` and `capture` sections, as
+    # INSTALL.md describes them. A string, so a Job stays hashable.
+    features: str = ""
 
 
 def database_name(condition: str, job: Job) -> str:
@@ -1146,6 +1196,8 @@ def grade(session: Session, events: list[dict[str, Any]]) -> Result:
         tokens_out=tokens_out,
         wall_clock_seconds=seconds,
         retrievals=activity.retrievals,
+        recoveries=activity.recoveries,
+        features=session.features,
         patch=patch.text,
         patch_hash=patch.hash,
         patch_truncated=patch.truncated,
@@ -1173,6 +1225,7 @@ class Activity:
     seeded_used: str | None  # `used` of the first outcome on a scenario's seeded entry
     seeded_outcome: str | None  # its hook-observed outcome
     retrievals: list[Retrieval]
+    recoveries: int = 0
 
 
 def session_activity(
@@ -1217,6 +1270,7 @@ def session_activity(
         seeded_used=seeded[0] if seeded else None,
         seeded_outcome=seeded[1] if seeded else None,
         retrievals=session_retrievals(conn, set(ids)),
+        recoveries=session_recoveries(conn, task_ids),
     )
 
 
@@ -1260,6 +1314,7 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 arm=job.arm,
                 pristine=pristine,
                 capture=job.capture,
+                features=job.features,
             )
             chosen = job.model or model
             with app_running(scenario, project, session.site):  # stopped before grading
