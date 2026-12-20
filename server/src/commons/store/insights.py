@@ -287,6 +287,37 @@ WHERE e.status = 'approved' AND rp.pseudonym <> 'agent-commons-seed'
 GROUP BY m.name ORDER BY approved DESC, m.name
 """
 
+# Per capture config hash (MIT-948): its recoveries and forks by when the check passed, the
+# entries its forks proposed by when they were proposed. Deleted entries still count (0047).
+_CAPTURE_CONFIGS = """
+WITH recovered AS (
+    SELECT t.capture_config_hash AS hash, count(*) FILTER (WHERE NOT r.flaky) AS recoveries,
+           count(*) FILTER (WHERE r.capture_status IN ('forked', 'captured', 'declined', 'failed'))
+               AS forks
+    FROM counted_recoveries r JOIN tasks t ON t.id = r.task_id
+    WHERE t.capture_config_hash IS NOT NULL
+      AND r.passed_at > now() - make_interval(days => %(days)s)
+    GROUP BY 1),
+proposed AS (
+    SELECT capture_config_hash AS hash, count(*) AS proposals,
+           count(*) FILTER (WHERE status = 'approved') AS approved
+    FROM entries
+    WHERE capture_config_hash IS NOT NULL AND created_at > now() - make_interval(days => %(days)s)
+    GROUP BY 1)
+SELECT c.hash,
+       (SELECT t.capture_config FROM tasks t WHERE t.capture_config_hash = c.hash LIMIT 1)
+           AS config,
+       coalesce(recoveries, 0) AS recoveries, coalesce(forks, 0) AS forks,
+       coalesce(proposals, 0) AS proposals, coalesce(approved, 0) AS approved
+FROM (recovered FULL JOIN proposed USING (hash)) AS c
+ORDER BY 3 DESC, 5 DESC, 1
+"""
+
+
+def capture_configs(conn: Connection, days: int) -> list[Row]:
+    """Per capture config over `days` days: recoveries, forks, proposals, approved (MIT-948)."""
+    return _rows(conn, _CAPTURE_CONFIGS, {"days": days})
+
 
 def daily_activity(conn: Connection, days: int) -> list[Row]:
     """Per day for the last `days` days: retrievals, outcomes, proposals and recoveries."""

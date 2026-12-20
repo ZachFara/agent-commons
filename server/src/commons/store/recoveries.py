@@ -14,6 +14,7 @@ from commons.domain.recoveries import (
     Recovery,
     RecoveryCounts,
     TaskEvent,
+    capture_record_hash,
 )
 from commons.store.connection import Connection
 
@@ -63,6 +64,16 @@ def save_recoveries(
                 found.matcher_version,
             ),
         )
+
+
+def record_capture_config(conn: Connection, task_id: UUID, record: dict[str, object]) -> None:
+    """Record on the task the capture config its session ran under, and its hash (MIT-948)."""
+    digest = capture_record_hash(record)
+    conn.execute(
+        "UPDATE tasks SET capture_config = %s, capture_config_hash = %s "
+        "WHERE id = %s AND capture_config_hash IS DISTINCT FROM %s",
+        (Jsonb(record), digest, task_id, digest),
+    )
 
 
 def recovery_counts(conn: Connection, days: int) -> RecoveryCounts:
@@ -139,14 +150,17 @@ def finish_capture(
 ) -> CaptureStatus:
     """Record a fork's outcome from what it proposed under `capture_task_id`.
 
-    Entries it proposed are marked `fork`, with its cost and the recovery's difficulty, and
-    the first is linked: `captured`. Otherwise `failed` if the fork errored, else `declined`.
+    Entries it proposed are marked `fork`, with its cost, the recovery's difficulty and its
+    task's capture config (MIT-948), and the first is linked: `captured`. Otherwise `failed`
+    if the fork errored, else `declined`.
     """
     row = conn.execute(
         "WITH proposed AS (UPDATE entries e SET trigger_type = 'fork', capture_cost = %(cost)s, "
         " attempts = r.attempts, command_length = r.command_length, "
-        " time_to_fix_seconds = extract(epoch FROM r.passed_at - r.first_failed_at)::int "
-        " FROM recoveries r WHERE r.id = %(r)s AND e.task_id = %(t)s "
+        " time_to_fix_seconds = extract(epoch FROM r.passed_at - r.first_failed_at)::int, "
+        " capture_config = t.capture_config, capture_config_hash = t.capture_config_hash "
+        " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
+        " WHERE r.id = %(r)s AND e.task_id = %(t)s "
         " RETURNING e.id, e.created_at) "
         "UPDATE recoveries SET capture_cost = %(cost)s, "
         " captured_entry_id = (SELECT id FROM proposed ORDER BY created_at, id LIMIT 1), "

@@ -32,7 +32,6 @@ from commons.domain.errors import NotFoundError
 from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
 from commons.service import agent_text
 from commons.service.hook_install import commons_executable
-from commons.service.identity import configured_capture
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.recoveries import capture_window, claim_forks, finish_capture, start_capture
@@ -150,14 +149,15 @@ def run(
     recovery_id: UUID,
     cwd: str,
     *,
-    model: str | None = None,
+    config: CaptureConfig | None = None,
     execute: Execute | None = None,
     capture_task: UUID | None = None,
 ) -> CaptureStatus:
     """Fork the recovery's session, wait for the copy, and record what it did.
 
-    The copy runs on `model`, else the session's own. It proposes under `capture_task` (a new
-    id unless the eval names one to grade by).
+    The copy runs on the model of the session's `config` (its variant when randomized), else
+    the session's own. It proposes under `capture_task` (a new id unless the eval names one
+    to grade by).
     The database is not held while the copy runs (up to FORK_TIMEOUT).
     """
     capture_task = capture_task or uuid4()
@@ -168,6 +168,7 @@ def run(
             raise NotFoundError(msg)
         start_capture(conn, recovery_id, prompt_version_id(conn, agent_text.capture_version()))
     prompt = render(window, capture_task)
+    model = (config or CaptureConfig()).for_session(window.session_id).model
     environment = fork_environment(window.session_id, prompt, model or window.model)
     try:
         result = parse_output((execute or run_fork)(environment, cwd))
@@ -206,10 +207,9 @@ def run_fork(environment: dict[str, str], cwd: str) -> str:
 
 
 def fork_at_stop(
-    connect: Connect, task_id: UUID, cwd: str | None, config: CaptureConfig | None = None
+    connect: Connect, task_id: UUID, cwd: str | None, config: CaptureConfig
 ) -> list[UUID]:
     """Start a detached fork for each of the task's new recoveries the day's budget allows."""
-    config = config or configured_capture()
     if config.trigger != "fork" or cwd is None or not Path(cwd).is_dir():
         return []
     with connect() as conn, conn.transaction():
