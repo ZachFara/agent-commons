@@ -248,7 +248,8 @@ def test_a_very_long_edit_path_sends_a_bounded_number_of_suffixes(
     monkeypatch.setattr(injection, "anchored_hits", spy)
     path = "a/" * 10_000 + f"server/{name}"
 
-    shown = injection.decide_injection(db, uuid.uuid4(), Cue("edit", path), InjectionConfig())
+    config = InjectionConfig(holdout_rate=0.0)  # the holdout is tested elsewhere
+    shown = injection.decide_injection(db, uuid.uuid4(), Cue("edit", path), config)
 
     assert shown is not None
     assert shown.entry_ids == (entry_id,)
