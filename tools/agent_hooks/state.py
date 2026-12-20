@@ -24,7 +24,8 @@ IN_PROGRESS = frozenset({"in progress", "3"})
 GIT_REPO_VARIABLES = frozenset(
     {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
 )
-IDENTIFIER = re.compile(r"^[A-Za-z]+-\d+$")
+# An issue key (MIT-123), matched with fullmatch: `$` passes a trailing newline, `\d` any digit.
+IDENTIFIER = re.compile(r"[A-Za-z]+-[0-9]+")
 
 
 def git_environment() -> dict[str, str]:

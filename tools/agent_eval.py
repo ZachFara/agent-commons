@@ -9,6 +9,8 @@ Usage:
   uv run python tools/agent_eval.py run [--scenario NAME ...] [--runs N] [--model MODEL]
                                          [--condition NAME] [--no-hooks] [--concurrency N]
                                          [--skill]
+  uv run python tools/agent_eval.py pulls [--path mcp|skill ...] [--scenario NAME ...] [--runs N]
+                                           [--condition NAME]
   uv run python tools/agent_eval.py report [--condition NAME ...]
   uv run python tools/agent_eval.py search [--configs N] [--runs N] [--scenario NAME ...]
   uv run python tools/agent_eval.py arms [--scenario NAME ...] [--arm ARM ...] [--runs N]
@@ -135,6 +137,27 @@ def run(args: argparse.Namespace) -> int:
         for index in range(1, args.runs + 1)
     ]
     return run_jobs(jobs, args)
+
+
+# Pull paths, each measured with every push path off (MIT-955): the path, and whether its
+# sessions load the skill. The skill reaches Commons through the MCP tools, so `skill` is
+# `mcp` plus the skill. The subagent path waits on MIT-954.
+PULL_PATHS = {"mcp": False, "skill": True}
+KNOWN_ENTRY = sorted(name for name in SCENARIOS if name.startswith("known-"))
+
+
+def pulls(args: argparse.Namespace) -> int:
+    """Run the known-entry scenarios once per pull path, hooks off, as `<condition>-<path>`."""
+    status = 0
+    for path in args.path or list(PULL_PATHS):
+        jobs = [
+            runner.Job(SCENARIOS[name], index, args.variant, skill=PULL_PATHS[path])
+            for name in args.scenario or KNOWN_ENTRY
+            for index in range(1, args.runs + 1)
+        ]
+        condition = {"condition": f"{args.condition}-{path}", "no_hooks": True}
+        status |= run_jobs(jobs, argparse.Namespace(**{**vars(args), **condition}))
+    return status
 
 
 def wording_search(args: argparse.Namespace) -> int:
@@ -1268,6 +1291,18 @@ def screen_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def pulls_options(parser: argparse.ArgumentParser) -> None:
+    """Add the `pulls` command's options."""
+    parser.add_argument("--path", action="append", choices=sorted(PULL_PATHS))
+    parser.add_argument("--scenario", action="append", choices=KNOWN_ENTRY)
+    parser.add_argument("--runs", type=int, default=3, help="Pull paths vary run to run.")
+    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--condition", default="pull")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--variant", default="baseline")
+
+
 def clear_options(parser: argparse.ArgumentParser) -> None:
     """Add the `clear` command's options: which session, and why."""
     parser.add_argument("session", help="The transcript's stem: <condition>-<task>-<index>.")
@@ -1302,6 +1337,11 @@ def main() -> int:
     run_parser.add_argument("--concurrency", type=int, default=4)
     run_parser.add_argument(
         "--variant", default="baseline", help="COMMONS_INSTRUCTIONS_VARIANT for the sessions."
+    )
+    pulls_options(
+        commands.add_parser(
+            "pulls", help="Known-entry scenarios with one pull path on and no hooks, per path."
+        )
     )
     search_parser = commands.add_parser(
         "search", help="Balanced random wording configs, each repeated on every scenario."
@@ -1356,6 +1396,7 @@ def main() -> int:
     commands_by_name: dict[str, Callable[[argparse.Namespace], int]] = {
         "check": lambda args: check(on_host=args.on_host),
         "run": run,
+        "pulls": pulls,
         "trials": lambda _args: by_variant(),
         "search": wording_search,
         "arms": arms,

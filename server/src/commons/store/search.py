@@ -156,6 +156,45 @@ def searchable_hit(conn: Connection, entry_id: UUID) -> SearchHit | None:
     return None if row is None else _hit(row, relevance=1.0, version_factor=1.0)
 
 
+# Approved entries naming one of the libraries, best outcome score first (the SessionStart
+# index, MIT-953). Only approved: an index never shows retired entries.
+_LIBRARY_HITS = (
+    """
+SELECT {columns}
+FROM entries e {joins}
+WHERE {searchable} AND e.status = 'approved'
+  AND EXISTS (
+      SELECT 1 FROM jsonb_object_keys(CASE jsonb_typeof(e.environment->'libraries')
+          WHEN 'object' THEN e.environment->'libraries' ELSE '{}' END) AS name
+      WHERE lower(name) = ANY(%(names)s)
+  )
+ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
+LIMIT %(candidates)s
+""".replace("{columns}", _HIT_COLUMNS)
+    .replace("{joins}", _HIT_JOINS)
+    .replace("{searchable}", _SEARCHABLE)
+)
+
+
+def library_hits(conn: Connection, libraries: dict[str, object]) -> list[SearchHit]:
+    """Return approved entries for any of these libraries, scored by version and outcome."""
+    names = [name.lower() for name in libraries]
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            _LIBRARY_HITS, {"names": names, "candidates": CANDIDATES, **OUTCOME_STATS_PARAMS}
+        )
+        rows = cursor.fetchall()
+    hits = [
+        _hit(
+            row,
+            relevance=1.0,
+            version_factor=version_factor(libraries, row["environment"].get("libraries")),
+        )
+        for row in rows
+    ]
+    return sorted(hits, key=lambda hit: hit.score, reverse=True)
+
+
 def _hit(row: dict[str, Any], *, relevance: float, version_factor: float) -> SearchHit:
     """Build a hit from `_HIT_COLUMNS`. Only a retired entry shows its fix version (0026)."""
     values = {k: v for k, v in row.items() if k in _HIT_FIELDS}

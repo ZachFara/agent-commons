@@ -35,11 +35,13 @@ from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewReque
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
 from commons.service import (
+    anchors,
     contributors,
     corrections,
     decay,
     deletions,
     doctor,
+    environments,
     judge,
     keys,
     purges,
@@ -172,9 +174,42 @@ def _status(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _report(_args: argparse.Namespace) -> int:
+def _report_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json", action="store_true", help="Print only the per-path figures, as JSON."
+    )
+
+
+_PATH_COLUMNS = (
+    "fired",
+    "injected",
+    "held_out",
+    "tokens_injected",
+    "helpful",
+    "harmful",
+    "ignored",
+)
+
+
+def _report(args: argparse.Namespace) -> int:
     with connect() as conn:
+        paths = insights.path_report(conn)
         flags = decay.decay_flags(conn)
+    if args.json:  # read by cost-lens; the shape is in docs/decisions/*-MIT-955-*.md
+        sys.stdout.write(json.dumps({"window_days": 30, "paths": paths}, indent=1) + "\n")
+        return 0
+    sys.stdout.write(
+        "querying paths, last 30 days (verdicts from credited attribution models only):\n"
+        f"  {'path':<14}" + "".join(f"{c:>16}" for c in (*_PATH_COLUMNS, "net_tokens"))
+    )
+    for row in paths:
+        net = "-" if row["net_tokens"] is None else row["net_tokens"]
+        sys.stdout.write(
+            f"\n  {row['path']:<14}"
+            + "".join(f"{row[c]:>16}" for c in _PATH_COLUMNS)
+            + f"{net:>16}"
+        )
+    sys.stdout.write("\n")
     sys.stdout.write(
         "entries flagged as decaying (advice only; retire from the dashboard):\n"
         if flags
@@ -210,6 +245,10 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     revoke.add_argument("--restore", action="store_true", help="Reverse their latest purge.")
     revoke.add_argument("--reason", help="Why (required with --purge).")
     revoke.add_argument("--by", help="Who is acting (your pseudonym; needed for --purge).")
+    backfill = actions.add_parser(
+        "backfill-anchors", help="Derive anchors and error signatures for stored entries."
+    )
+    backfill.add_argument("--apply", action="store_true", help="Store them (default: dry run).")
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
     rescans.add_argument(
         "--apply", action="store_true", help="Store the new reports and reopen what needs it."
@@ -231,6 +270,10 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     relevant.add_argument(
         "--days", type=int, default=relevance.DEFAULT_DAYS, help="How far back to look."
     )
+    packages = actions.add_parser(
+        "refresh-packages", help="Refresh the public package list (daily; MIT-970)."
+    )
+    packages.add_argument("--force", action="store_true", help="Refresh even if fresh.")
 
 
 def _correct_arguments(parser: argparse.ArgumentParser) -> None:
@@ -280,7 +323,9 @@ def _admin(args: argparse.Namespace) -> int:
         "revoke": _revoke,
         "role": _role,
         "rescan": _rescan,
+        "backfill-anchors": _backfill_anchors,
         "relevance-candidates": _relevance_candidates,
+        "refresh-packages": _refresh_packages,
         "delete-reporter": _delete_reporter,
         "replay-deletions": _replay_deletions,
     }
@@ -351,6 +396,20 @@ def _role(args: argparse.Namespace) -> int:
     return 0
 
 
+def _backfill_anchors(args: argparse.Namespace) -> int:
+    apply: bool = args.apply
+    with connect() as conn:
+        changed = anchors.backfill(conn, apply=apply)
+    for found in changed:
+        sys.stdout.write(
+            f"{found.entry_id}  signature {found.before.signature} -> {found.after.signature}  "
+            f"anchors {len(found.before.anchors)} -> {len(found.after.anchors)}\n"
+        )
+    done = "backfilled" if apply else "would change; nothing written (use --apply)"
+    sys.stdout.write(f"{len(changed)} entr(ies) {done}\n")
+    return 0
+
+
 def _rescan(args: argparse.Namespace) -> int:
     apply: bool = args.apply
     with connect() as conn:
@@ -397,6 +456,24 @@ def _relevance_candidates(args: argparse.Namespace) -> int:
         found = relevance.candidates(conn, args.days)
     for line in found:
         sys.stdout.write(json.dumps(line) + "\n")
+    return 0
+
+
+def _refresh_packages(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        stored = environments.refresh_packages(conn, force=args.force)
+    if stored is None:
+        sys.stdout.write("public package list is under a day old; nothing fetched (--force)\n")
+    else:
+        sys.stdout.write(f"stored {stored} public package names\n")
+    return 0
+
+
+def _export(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        found = environments.export_entries(conn)
+    for entry in found:
+        sys.stdout.write(json.dumps(entry) + "\n")
     return 0
 
 
@@ -788,7 +865,11 @@ COMMANDS: dict[str, Command] = {
     "pending": Command("List entries awaiting human review.", _pending),
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
-    "report": Command("List entries flagged as stale, absorbed or dormant.", _report),
+    "report": Command(
+        "Per-path figures (--json for cost-lens), then entries flagged as decaying.",
+        _report,
+        _report_arguments,
+    ),
     "join": Command(
         "Join a hosted server: check the key, save it, install hooks.",
         onboarding.join,
@@ -812,6 +893,7 @@ COMMANDS: dict[str, Command] = {
         "Delete your entries: --entry <id>, or --all.", _delete_mine, _delete_mine_arguments
     ),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
+    "export": Command("Print approved entries as JSON lines, rare environments coarser.", _export),
     "judge": Command(
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
         _judge,

@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    from requests import nothing_here
+ImportError: cannot import name 'nothing_here' from 'requests' (/home/dev/work/.venv/lib/python3.14/site-packages/requests/__init__.py)

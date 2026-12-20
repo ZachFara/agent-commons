@@ -25,7 +25,13 @@ def test_hooks_run_this_installs_commons_executable() -> None:
     command = hooks["SessionStart"][0]["hooks"][0]["command"]
     assert command == f'"{commons_executable()}" hook session-start'
     assert commons_executable().exists()
-    assert set(hooks) == {"SessionStart", "PostToolUse", "PostToolUseFailure", "Stop"}
+    assert set(hooks) == {
+        "SessionStart",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "UserPromptSubmit",
+        "Stop",
+    }
     assert hooks["PostToolUse"][0]["matcher"] == POST_TOOL_USE_MATCHER
 
 

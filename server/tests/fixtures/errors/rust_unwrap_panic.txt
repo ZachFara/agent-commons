@@ -1,0 +1,4 @@
+
+thread 'main' (93441494) panicked at e.rs:3:7:
+called `Result::unwrap()` on an `Err` value: "boom"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
