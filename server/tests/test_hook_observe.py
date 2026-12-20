@@ -288,3 +288,33 @@ def test_full_trace_keeps_the_redacted_query(
     assert lookups(database_url, task_id) == [
         ("/mongodb/docs", "", "auth with [REDACTED:github_token]", "full_trace", False)
     ]
+
+
+PYTEST_FAILURE = (
+    "E       ModuleNotFoundError: No module named 'yaml'\n\n"
+    "/Users/jdoe/proj/tests/test_config.py:3: ModuleNotFoundError\n"
+    "1 failed in 0.12s"
+)
+
+
+def test_a_failed_test_run_carries_its_error_signature_not_its_output(
+    env: HookEnv, session: tuple[str, str], database_url: str
+) -> None:
+    session_id, task_id = session
+    error = f"Exit code 1\n{PYTEST_FAILURE}\n{TOKEN}"
+    env.run("post-tool-use-failure", bash_failed(session_id, "uv run pytest -q", error))
+    piped = "uv run pytest -q 2>&1 | tail -5"
+    env.run("post-tool-use", bash(session_id, piped, PYTEST_FAILURE))  # masked exit code
+    env.run("post-tool-use", bash(session_id, "uv run pytest -q", "1 passed in 0.1s"))
+
+    (_, first), (_, second), (_, passed) = events(database_url, task_id)
+    signature = first.pop("error_signature")
+    assert signature == second.pop("error_signature")
+    assert signature["error_type"] == "ModuleNotFoundError"
+    assert signature["message_template"] == "No module named 'yaml'"
+    assert signature["library"] == "yaml"
+    assert first == {"command": "uv run pytest -q", "exit_code": 1}
+    assert "error_signature" not in passed
+    stored = json.dumps(events(database_url, task_id)) + json.dumps(spool(session_id))
+    assert "jdoe" not in stored
+    assert TOKEN not in stored

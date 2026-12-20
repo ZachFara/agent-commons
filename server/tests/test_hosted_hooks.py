@@ -23,6 +23,7 @@ from commons.cli.main import main
 from commons.domain.keys import KeyOptions
 from commons.domain.observations import DocLookup, ToolUse
 from commons.domain.search import SearchRequest
+from commons.privacy.error_signatures import signature
 from commons.service import agent_text, hook_client, local_state
 from commons.service import search as search_service
 from commons.service.hook_client import RemoteBackend
@@ -163,6 +164,58 @@ def test_older_servers_still_accept_the_test_run(app: Starlette, db: psycopg.Con
     assert datetime.fromisoformat(body["test_run_at"]).tzinfo is not None
 
 
+SIGNATURE = {
+    "error_type": "ModuleNotFoundError",
+    "message_template": "No module named 'yaml'",
+    "library": "yaml",
+    "hash": "0" * 16,
+    "version": 1,
+}
+
+
+@pytest.mark.usefixtures("state")
+def test_a_failed_runs_signature_travels_beside_it_and_is_rehashed(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    sent: list[dict[str, Any]] = []
+    http = client(app, create_key(db, "signature-dev", admin=False))
+    http.event_hooks = {"request": [lambda request: sent.append(json.loads(request.content))]}
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(RemoteBackend(http), session, None, HOOK_VERSION)
+    failed = replace(
+        bash(session, "pytest -q", 1),
+        output="E   ModuleNotFoundError: No module named 'yaml'\n1 failed in 0.1s",
+    )
+
+    hook_client.on_tool_use(RemoteBackend(http), failed)
+    body = sent[-1]
+    assert set(body["test_run"]) == {"command", "exit_code"}
+    assert body["test_run_error_signature"]["library"] == "yaml"
+    # The server keeps the fields, scrubbed, and computes the hash itself.
+    token = "ghp_" + "s" * 36
+    forged = {**SIGNATURE, "message_template": f"No module named {token}"}
+    post(
+        app,
+        http.headers["authorization"].removeprefix("Bearer "),
+        "tool-use",
+        {**body, "test_run_error_signature": forged},
+    )
+
+    rows = db.execute(
+        "SELECT data->'error_signature' FROM task_events WHERE task_id = %s "
+        "AND kind = 'test_run' ORDER BY created_at",
+        (task_id,),
+    ).fetchall()
+    (sent_signature,), (stored_forged,) = rows
+    assert sent_signature == body["test_run_error_signature"]
+    assert stored_forged["message_template"] == "No module named [REDACTED:github_token]"
+    assert (
+        stored_forged["hash"]
+        == signature("ModuleNotFoundError", stored_forged["message_template"], "yaml", 1).hash
+    )
+    assert stored_forged["hash"] != SIGNATURE["hash"]
+
+
 @pytest.mark.usefixtures("state")
 def test_a_retried_ci_check_crosses_as_one_flag_and_the_server_nudges(
     app: Starlette, db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
@@ -293,6 +346,21 @@ def test_local_privacy_reporters_are_refused(app: Starlette, db: psycopg.Connect
             "test_run": {"command": "pytest", "exit_code": 0},
             "test_run_at": "0001-01-01T00:00:00+01:00",  # out of range in UTC
         },
+        *(
+            {
+                "session_id": "s",
+                "test_run": {"command": "pytest", "exit_code": 1},
+                "test_run_error_signature": signature,
+            }
+            for signature in (
+                "ModuleNotFoundError",
+                {**SIGNATURE, "output": "Traceback ..."},
+                {**SIGNATURE, "hash": "not-hex"},
+                {**SIGNATURE, "version": True},
+                {**SIGNATURE, "message_template": "x" * 301},
+                {**SIGNATURE, "error_type": ""},
+            )
+        ),
         {"session_id": "s", "file_change": {"path_sha256": "x", "content_sha256": "y"}},
         {"session_id": "s", "file_change": {"content": "def secret(): ..."}},
         {

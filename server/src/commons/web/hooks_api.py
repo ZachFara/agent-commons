@@ -33,6 +33,13 @@ from commons.domain.observations import (
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
 from commons.domain.usage import UseObservation
+from commons.privacy.error_signatures import (
+    MAX_LIBRARY_LENGTH,
+    MAX_TEMPLATE_LENGTH,
+    MAX_TYPE_LENGTH,
+    ErrorSignature,
+    signature,
+)
 from commons.privacy.redaction import scrub
 from commons.service import agent_text, contributors, events, hooks, imports
 from commons.service.identity import acting_as, current_reporter
@@ -199,19 +206,62 @@ def _tool_use(conn: Connection, body: Body) -> Body:
     hooks.record_tool_use(
         conn,
         _session_id(body),
-        _test_run(body.get("test_run"), body.get("test_run_at")),
+        _test_run(body),
         _file_change(body.get("file_change")),
         _doc_lookup(body.get("doc_lookup")),
     )
     return {}
 
 
-def _test_run(value: object, at: object) -> dict[str, object] | None:
-    """Return the run to store, with the client's time of it when sent (absent before MIT-680)."""
-    run = _run_shape(value)
-    if run is None or at is None:
-        return run
-    return {**run, "at": _aware_time(at, "test_run_at").isoformat()}
+def _test_run(body: Body) -> dict[str, object] | None:
+    """Return the run to store, with what the client sent beside it.
+
+    That is the client's time of the run (absent before MIT-680) and a failed run's error
+    signature (absent before MIT-943).
+    """
+    run = _run_shape(body.get("test_run"))
+    if run is None:
+        return None
+    if (at := body.get("test_run_at")) is not None:
+        run["at"] = _aware_time(at, "test_run_at").isoformat()
+    if (found := body.get("test_run_error_signature")) is not None:
+        run["error_signature"] = _error_signature(found).as_json()
+    return run
+
+
+_SIGNATURE_KEYS = frozenset({"error_type", "message_template", "library", "hash", "version"})
+_SIGNATURE_HASH = re.compile(r"[0-9a-f]{16}")
+
+
+def _error_signature(value: object) -> ErrorSignature:
+    """Check a client's signature; keep its fields scrubbed, with the hash they give here."""
+    if not (
+        isinstance(value, dict)
+        and set(value) == _SIGNATURE_KEYS
+        and _short_text(value["error_type"], MAX_TYPE_LENGTH)
+        and _short_text(value["message_template"], MAX_TEMPLATE_LENGTH)
+        and (value["library"] is None or _short_text(value["library"], MAX_LIBRARY_LENGTH))
+        and isinstance(value["hash"], str)
+        and _SIGNATURE_HASH.fullmatch(value["hash"])
+        and type(value["version"]) is int
+        and value["version"] > 0
+    ):
+        msg = (
+            "test_run_error_signature must be {error_type, message_template, library, hash, "
+            "version}: short strings (library may be null), 16 hex digits, a positive integer."
+        )
+        raise InvalidInputError(msg)
+    library = value["library"]
+    return signature(
+        scrub(value["error_type"]),
+        scrub(value["message_template"]),
+        None if library is None else scrub(library),
+        value["version"],
+    )
+
+
+def _short_text(value: object, limit: int) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit
 
 
 def _aware_time(value: object, name: str) -> datetime:

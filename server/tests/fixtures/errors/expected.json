@@ -1,0 +1,237 @@
+{
+  "go_missing_module": [
+    "go build",
+    "cannot find module providing package github.com/google/uuidx: module lookup disabled by GOPROXY=off",
+    "github.com/google/uuidx"
+  ],
+  "go_panic_index": [
+    "go panic",
+    "runtime error: index out of range [<n>] with length <n>",
+    null
+  ],
+  "go_test_fail": [
+    "go test",
+    "Add(<n>, <n>) = <n>, want <n>",
+    null
+  ],
+  "go_test_panic": [
+    "go panic",
+    "assignment to entry in nil map [recovered, repanicked]",
+    null
+  ],
+  "go_type_mismatch": [
+    "go build",
+    "\"os\" imported and not used",
+    null
+  ],
+  "go_undefined": [
+    "go build",
+    "undefined: undefinedThing",
+    null
+  ],
+  "jest_fail": [
+    "jest",
+    "expect(received).toBe(expected) // Object.is equality",
+    null
+  ],
+  "node_cannot_find_module": [
+    "Error",
+    "Cannot find module 'expressx'",
+    "expressx"
+  ],
+  "node_enoent": [
+    "Error",
+    "ENOENT: no such file or directory, open '<v>'",
+    null
+  ],
+  "node_esm_missing_package": [
+    "ERR_MODULE_NOT_FOUND",
+    "Cannot find package 'chalkzz' imported from <path>",
+    "chalkzz"
+  ],
+  "node_esm_named_export": [
+    "SyntaxError",
+    "The requested module 'node:fs' does not provide an export named 'nope'",
+    null
+  ],
+  "node_json_parse": [
+    "SyntaxError",
+    "Expected property name or '<v>' in JSON at position <n> (line <n> column <n>)",
+    null
+  ],
+  "node_lib_frame": [
+    "TypeError",
+    "Invalid Version: not-a-version",
+    "semver"
+  ],
+  "node_reference_error": [
+    "ReferenceError",
+    "notDefinedVar is not defined",
+    null
+  ],
+  "node_syntax_error": [
+    "SyntaxError",
+    "Unexpected token '<v>'",
+    null
+  ],
+  "node_type_error_undefined": [
+    "TypeError",
+    "Cannot read properties of undefined (reading 'foo')",
+    null
+  ],
+  "node_unhandled_rejection": [
+    "Error",
+    "Request failed with status code <n>",
+    null
+  ],
+  "npm_e404": [
+    "E404",
+    "Not Found - GET <url> - Not found",
+    "left-pad-does-not-exist-zz9"
+  ],
+  "npm_eresolve": [
+    "ERESOLVE",
+    "unable to resolve dependency tree",
+    "react-dom"
+  ],
+  "npm_etarget": [
+    "ETARGET",
+    "No matching version found for react@99.0.0.",
+    "react"
+  ],
+  "pip_conflict": [
+    "ResolutionImpossible",
+    "Cannot install requests==2.31.0 and urllib3==1.20",
+    "requests"
+  ],
+  "pip_no_version": [
+    "NoMatchingDistribution",
+    "No matching distribution found for flask==99.0",
+    "flask"
+  ],
+  "py_attribute_error": [
+    "AttributeError",
+    "'A' object has no attribute 'frobnicate'",
+    null
+  ],
+  "py_file_not_found": [
+    "FileNotFoundError",
+    "[Errno <n>] No such file or directory: '<v>'",
+    null
+  ],
+  "py_import_name": [
+    "ImportError",
+    "cannot import name 'nothing_here' from 'requests' (<path>)",
+    "requests"
+  ],
+  "py_json_decode": [
+    "json.decoder.JSONDecodeError",
+    "Expecting property name enclosed in double quotes: line <n> column <n> (char <n>)",
+    null
+  ],
+  "py_key_error": [
+    "KeyError",
+    "'missing_key'",
+    null
+  ],
+  "py_module_not_found": [
+    "ModuleNotFoundError",
+    "No module named 'numpyx'",
+    "numpyx"
+  ],
+  "py_pydantic_validation": [
+    "pydantic_core._pydantic_core.ValidationError",
+    "<n> validation error for User",
+    "pydantic"
+  ],
+  "py_requests_connection": [
+    "requests.exceptions.ConnectionError",
+    "HTTPConnectionPool(host='<v>', port=<n>): Max retries exceeded with url: <path> (Caused by NewConnectionError(\"<v>\"))",
+    "requests"
+  ],
+  "py_type_error_args": [
+    "TypeError",
+    "f() missing <n> required positional argument: 'b'",
+    null
+  ],
+  "py_value_error": [
+    "ValueError",
+    "invalid literal for int() with base <n>: '<v>'",
+    null
+  ],
+  "pytest_collect_import": [
+    "ModuleNotFoundError",
+    "No module named 'nonexistent_pkg_abc'",
+    "nonexistent_pkg_abc"
+  ],
+  "pytest_lib_raise": [
+    "requests.exceptions.HTTPError",
+    "<n> Client Error: None for url: <url>",
+    "requests"
+  ],
+  "pytest_mixed": [
+    "ZeroDivisionError",
+    "division by zero",
+    null
+  ],
+  "rust_borrow_moved": [
+    "E0382",
+    "borrow of moved value: `s`",
+    null
+  ],
+  "rust_mismatched_types": [
+    "E0308",
+    "mismatched types",
+    null
+  ],
+  "rust_no_method": [
+    "E0599",
+    "no method named `missing_method` found for struct `P` in the current scope",
+    null
+  ],
+  "rust_test_assert": [
+    "rust panic",
+    "assertion `<v>` failed",
+    null
+  ],
+  "rust_unresolved_import": [
+    "E0432",
+    "unresolved import `serde`",
+    null
+  ],
+  "rust_unwrap_panic": [
+    "rust panic",
+    "called `<v>` on an `Err` value: \"boom\"",
+    null
+  ],
+  "ts_errors": [
+    "TS2339",
+    "Property 'email' does not exist on type 'User'.",
+    null
+  ],
+  "ts_possibly_null": [
+    "TS18047",
+    "'el' is possibly 'null'.",
+    null
+  ],
+  "ts_pretty": [
+    "TS2339",
+    "Property 'email' does not exist on type 'User'.",
+    null
+  ],
+  "unittest_assert": [
+    "AssertionError",
+    "{'a': <n>} != {'a': <n>}",
+    null
+  ],
+  "uv_conflict": [
+    "NoSolution",
+    "Because requests==2.31.0 depends on urllib3>=1.21.1,<3 and you require requests==2.31.0, we can conclude that you require urllib3>=1.21.1,<3.",
+    null
+  ],
+  "uv_no_version": [
+    "NoSolution",
+    "Because there is no version of flask==99.0 and you require flask==99.0, we can conclude that your requirements are unsatisfiable.",
+    null
+  ]
+}

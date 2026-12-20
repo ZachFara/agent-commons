@@ -113,13 +113,18 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         new_text=None if is_bash or failed else _new_text(tool_input),
         old_text=None if is_bash or failed else _old_text(tool_input),
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
-        output=_output(payload) if is_bash and not failed else None,
+        output=_output(payload, failed=failed) if is_bash else None,
         doc_lookup=None if failed else doc_lookup(name, tool_input),
     )
 
 
-def _output(payload: Payload) -> str:
-    """Return the end of a Bash call's output, where test runners print their summary."""
+def _output(payload: Payload, *, failed: bool) -> str:
+    """Return the end of a Bash call's output, where runners print their summary and errors.
+
+    A failed call has no response; its `error` is "Exit code N" and the output.
+    """
+    if failed:
+        return str(payload.get("error", ""))[-OUTPUT_TAIL:]
     response = payload.get("tool_response") or {}
     if not isinstance(response, dict):
         return ""

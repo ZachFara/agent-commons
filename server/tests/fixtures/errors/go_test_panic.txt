@@ -1,0 +1,18 @@
+--- FAIL: TestNil (0.00s)
+panic: assignment to entry in nil map [recovered, repanicked]
+
+goroutine 7 [running]:
+testing.tRunner.func1.2({0x10315ac40, 0x1031a4c60})
+	/opt/homebrew/Cellar/go@1.26/1.26.11/libexec/src/testing/testing.go:1974 +0x1a0
+testing.tRunner.func1()
+	/opt/homebrew/Cellar/go@1.26/1.26.11/libexec/src/testing/testing.go:1977 +0x318
+panic({0x10315ac40?, 0x1031a4c60?})
+	/opt/homebrew/Cellar/go@1.26/1.26.11/libexec/src/runtime/panic.go:860 +0x12c
+example.com/demo.TestNil(0x7f048dd8e248?)
+	/home/dev/work/gop/main_test.go:7 +0x34
+testing.tRunner(0x7f048dd8e248, 0x103183ef8)
+	/opt/homebrew/Cellar/go@1.26/1.26.11/libexec/src/testing/testing.go:2036 +0xc4
+created by testing.(*T).Run in goroutine 1
+	/opt/homebrew/Cellar/go@1.26/1.26.11/libexec/src/testing/testing.go:2101 +0x3a8
+FAIL	example.com/demo	0.224s
+FAIL

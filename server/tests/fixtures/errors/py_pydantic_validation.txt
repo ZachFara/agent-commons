@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "/home/dev/work/proj/pyd.py", line 5, in <module>
+    User(id="abc", name="x")
+    ~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/home/dev/work/.venv/lib/python3.14/site-packages/pydantic/main.py", line 280, in __init__
+    validated_self = self.__pydantic_validator__.validate_python(data, self_instance=self)
+pydantic_core._pydantic_core.ValidationError: 1 validation error for User
+id
+  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='abc', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing

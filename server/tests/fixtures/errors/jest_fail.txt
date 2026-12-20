@@ -1,0 +1,22 @@
+FAIL ./add.test.js
+  ✕ adds (14 ms)
+
+  ● adds
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 5
+    Received: 4
+
+      1 | const add=(a,b)=>a+b;
+    > 2 | test("adds", () => { expect(add(2, 2)).toBe(5); });
+        |                                        ^
+      3 |
+
+      at Object.toBe (add.test.js:2:40)
+
+Test Suites: 1 failed, 1 total
+Tests:       1 failed, 1 total
+Snapshots:   0 total
+Time:        0.391 s
+Ran all test suites matching /add.test.js/i.

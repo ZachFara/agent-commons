@@ -29,6 +29,7 @@ from commons.domain.observations import (
 from commons.domain.prompts import PromptVersion
 from commons.domain.retries import CommandRun, fixed_failing_command
 from commons.domain.usage import ArtifactFrequencies, Evidence, UseObservation, observe_use
+from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
 from commons.service import agent_text, contributors, hooks
 from commons.service.hooks import StopResult
@@ -143,6 +144,10 @@ class LocalBackend:
             return contributors.session_feedback(conn)
 
 
+# Test-run fields sent beside `test_run`, under these body keys.
+_BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
+
+
 class RemoteBackend:
     """Post derived observations to a hosted server's hook API (decision 0018)."""
 
@@ -195,11 +200,13 @@ class RemoteBackend:
             "test_run": test_run,
             "file_change": file_change,
         }
-        if test_run is not None and "at" in test_run:
+        if test_run is not None:
             # Older servers accept exactly {command, exit_code} in test_run, so the run's
-            # time goes beside it, where they don't look.
-            body["test_run"] = {k: v for k, v in test_run.items() if k != "at"}
-            body["test_run_at"] = test_run["at"]
+            # time and error signature go beside it, where they don't look.
+            body["test_run"] = {k: v for k, v in test_run.items() if k not in _BESIDE_TEST_RUN}
+            body.update(
+                {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
+            )
         if doc_lookup is not None:  # servers from before MIT-622 never see the key
             if bound_privacy_mode(session_id) != "full_trace":  # the query stays here (0016)
                 doc_lookup = replace(doc_lookup, query=None)
@@ -322,6 +329,8 @@ def on_session_start(
 def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     """Spool scrubbed text locally; send only the test run, file hashes and doc lookup.
 
+    A failed test run carries its output's error signature, never the output.
+
     A doc lookup is not spooled: its library and redacted query go to the backend, which
     keeps the query only in full_trace mode. A hosted backend sends the query only when the
     session's task is full_trace. The tool's response is never read.
@@ -335,18 +344,7 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
         append_spool(
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
-    test_run: dict[str, object] | None = None
-    if use.command is not None and _is_test(use.command):
-        code = observed_exit_code(
-            use.command, use.exit_code, use.output or "", configured_test_runners()
-        )
-        if code is not None:
-            test_run = {
-                "command": scrub(command_tail(use.command)),
-                "exit_code": code,
-                # This machine's clock, the one `matched_at` uses: the store's may differ.
-                "at": datetime.now(UTC).isoformat(),
-            }
+    test_run = _test_run(use)
     file_change: dict[str, object] | None = None
     if use.file_path is not None and use.new_text is not None:
         file_change = {
@@ -356,6 +354,26 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     lookup = _scrubbed(use.doc_lookup)
     if test_run is not None or file_change is not None or lookup is not None:
         backend.tool_use(use.session_id, test_run, file_change, lookup)
+
+
+def _test_run(use: ToolUse) -> dict[str, object] | None:
+    """Return the test run a Bash call made, if it ran tests and its exit code is known."""
+    if use.command is None or not _is_test(use.command):
+        return None
+    output = use.output or ""
+    code = observed_exit_code(use.command, use.exit_code, output, configured_test_runners())
+    if code is None:
+        return None
+    run: dict[str, object] = {
+        "command": scrub(command_tail(use.command)),
+        "exit_code": code,
+        # This machine's clock, the one `matched_at` uses: the store's may differ.
+        "at": datetime.now(UTC).isoformat(),
+    }
+    found = error_signature(output) if code != 0 else None
+    if found is not None:
+        run["error_signature"] = found.as_json()
+    return run
 
 
 def _command_record(tool: str, command: str, exit_code: int | None) -> dict[str, object]:
