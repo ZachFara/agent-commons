@@ -226,6 +226,16 @@ TASKAPP_READS = frozenset(
 )
 # Commands that read only without a subcommand: `inbox` lists, `inbox process KEY` writes.
 TASKAPP_BARE_READS = frozenset({"inbox", "plan", "features"})
+# Commands with subcommands, where `help` after them is clap's help; after `add` or `setup`
+# it is an argument, so `taskapp add help` creates an issue.
+TASKAPP_GROUPS = frozenset(
+    {
+        *("api", "issue", "archive", "view", "status", "property", "project", "cycle"),
+        *("focus", "event", "label", "comment", "relation", "pin", "attachment", "template"),
+        *("insights", "inbox", "plan", "features", "backup", "sync", "decision", "goal"),
+        "import",
+    }
+)
 # Writes that match an MCP tool: its name, and its argument names for the words that follow.
 TASKAPP_WRITES = {
     ("issue", "update"): ("update_issue", ("key",)),
@@ -277,7 +287,9 @@ def taskapp_parts(args: list[str]) -> tuple[list[str], dict[str, str], bool]:
 
 def is_taskapp_read(words: list[str]) -> bool:
     """Return whether taskapp's positional words name a command that only reads (or helps)."""
-    if not words or "help" in words[:2]:
+    if not words or words[0] == "help":
+        return True
+    if words[1:2] == ["help"] and words[0] in TASKAPP_GROUPS:
         return True
     if words[0] in TASKAPP_BARE_READS:
         return len(words) == 1

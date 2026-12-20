@@ -1399,6 +1399,7 @@ ALLOWED_TASKAPP = [
     "taskapp issue delete MIT-1 --help",
     "taskapp help issue delete",
     "taskapp issue help",
+    "taskapp inbox help",
     "~/.local/bin/taskapp issue get MIT-1 | head -5",
     "taskapp comment add MIT-601 'Blocked: tests need Docker'",
     "taskapp comment add MIT-2 'PR open: https://github.com/x/y/pull/1'",
@@ -1437,6 +1438,10 @@ DENIED_TASKAPP = [
     "taskapp archive empty --yes",
     "taskapp label create Mine",
     "taskapp restore --db /tmp/new.db x",
+    # `help` is an argument, not clap's help, after a command without subcommands.
+    "taskapp add help",
+    "bash -c 'taskapp add help'",
+    "taskapp setup help ZZ",
     # Forms the guard can't read.
     "taskapp issue update MIT-601 --proj Cairn",
     "taskapp comment add MIT-601",
