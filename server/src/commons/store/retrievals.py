@@ -10,8 +10,8 @@ _INSERT = (
     "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
     "rank_position, score_at_retrieval, relevance, version_factor, outcome_score, "
     "excluded, revision, prompt_version_id, search_id, path, injected, template_version_id, "
-    "tokens_injected) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "tokens_injected, holdout_rate) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 
@@ -54,6 +54,7 @@ def record_retrievals(
                     True,
                     None,
                     None,
+                    None,
                 )
                 for rank, hit in enumerate(hits, start=1)
             ],
@@ -67,13 +68,17 @@ class Push:
     hit: SearchHit
     tokens: int  # what it adds (or would have added) to the agent's context
     injected: bool
+    holdout_rate: float | None  # the rate it was drawn at; None when no draw was made
 
 
 @dataclass(frozen=True)
 class Pushed:
     """What the push paths already did in a task, for the per-session limits."""
 
-    entries: frozenset[UUID]  # every entry a push path chose, injected or held out
+    # every entry a push path chose, injected or held out, and every entry `search` showed:
+    # pushing one the agent already has would also put a shown push's holdout check on the
+    # earlier search row's arm (MIT-958)
+    entries: frozenset[UUID]
     tokens: int  # tokens actually injected
 
 
@@ -102,6 +107,7 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
                     push.injected,
                     log.template_version_id,
                     push.tokens,
+                    push.holdout_rate,
                 )
                 for rank, push in enumerate(pushes, start=1)
             ],
@@ -109,13 +115,13 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
 
 
 def pushed_in_task(conn: Connection, task_id: UUID) -> Pushed:
-    """Return the entries the push paths chose in this task and the tokens they injected."""
+    """Return the entries already retrieved in this task and the tokens pushes injected."""
     rows = conn.execute(
-        "SELECT entry_id, injected, coalesce(tokens_injected, 0) FROM retrievals "
-        "WHERE task_id = %s AND path = ANY(%s)",
-        (task_id, list(PUSH_PATHS)),
+        "SELECT entry_id, CASE WHEN injected AND path = ANY(%s) THEN coalesce(tokens_injected, 0) "
+        "ELSE 0 END FROM retrievals WHERE task_id = %s",
+        (list(PUSH_PATHS), task_id),
     ).fetchall()
     return Pushed(
-        entries=frozenset(entry for entry, _, _ in rows),
-        tokens=sum(tokens for _, injected, tokens in rows if injected),
+        entries=frozenset(entry for entry, _ in rows),
+        tokens=sum(tokens for _, tokens in rows),
     )

@@ -115,6 +115,7 @@ TABLES = {
         "injected",
         "template_version_id",
         "tokens_injected",
+        "holdout_rate",
         "search_id",
     },
     "searches": {

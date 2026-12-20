@@ -1,6 +1,11 @@
 {% extends "base.html" %}
-{% from "_macros.html" import pct %}
-{% block title %}Searches{% endblock %}
+{% from "_macros.html" import pct, arm, effect %}
+{% block title %}Searches<section class="card" style="margin-top: 16px" data-holdout><h2>Push paths: does pushing help? <span class="hint">randomized holdout per querying path, all time: tests passing after pushes shown against pushes withheld; 95% interval</span></h2>
+  {% if holdout_off %}<div class="empty" data-holdout-off>The holdout was off for {{ holdout_off }} push{{ "" if holdout_off == 1 else "es" }} in the last 30 days (injection.holdout_rate = 0).</div>{% endif %}
+  {% if holdout %}<div class="table-wrap"><table><thead><tr><th>Path</th><th>Shown</th><th>Held out</th><th>Effect</th></tr></thead><tbody>
+  {% for path, c in holdout.items() %}<tr data-path="{{ path }}"><td class="mono">{{ path }}</td><td>{{ arm(c.shown) }}</td><td>{{ arm(c.held_out) }}</td><td>{{ effect(c, min_n) }}</td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<div class="empty">No push with a test run after it yet.</div>{% endif %}</section>
+{% endblock %}
 {% block content %}
 <header class="page"><div><h1>Searches</h1><div class="sub">What agents looked for, starting with what the store didn't have. Queries are redacted. Last 30 days unless noted.</div></div></header>
 <div class="grid kpis">
@@ -71,4 +76,9 @@
       <input type="hidden" name="field" value="excluded"><input type="hidden" name="value" value="true">
       <input type="text" name="reason" placeholder="Reason" aria-label="Reason" required><button class="reject">Exclude</button></form></details>{% endif %}</td></tr>{% endfor %}
   </tbody></table></div>{% else %}<div class="empty">No searches yet.</div>{% endif %}</section>
+<section class="card" style="margin-top: 16px" data-holdout><h2>Push paths: does pushing help? <span class="hint">randomized holdout per querying path, all time: tests passing after pushes shown against pushes withheld; 95% interval</span></h2>
+  {% if holdout_off %}<div class="empty" data-holdout-off>The holdout was off for {{ holdout_off }} push{{ "" if holdout_off == 1 else "es" }} in the last 30 days (injection.holdout_rate = 0).</div>{% endif %}
+  {% if holdout %}<div class="table-wrap"><table><thead><tr><th>Path</th><th>Shown</th><th>Held out</th><th>Effect</th></tr></thead><tbody>
+  {% for path, c in holdout.items() %}<tr data-path="{{ path }}"><td class="mono">{{ path }}</td><td>{{ arm(c.shown) }}</td><td>{{ arm(c.held_out) }}</td><td>{{ effect(c, min_n) }}</td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<div class="empty">No push with a test run after it yet.</div>{% endif %}</section>
 {% endblock %}

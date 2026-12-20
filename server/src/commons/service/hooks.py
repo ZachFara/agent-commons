@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 from commons.domain.errors import NotPermittedError
+from commons.domain.holdout import holdout_check
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
@@ -24,6 +25,7 @@ from commons.store.entries import approved_fixes
 from commons.store.models import model_id
 from commons.store.outcomes import (
     locked_outcome,
+    save_holdout_check,
     save_outcome,
     save_survival,
     set_cost,
@@ -186,7 +188,11 @@ def finish_turn(
     used: dict[UUID, UseObservation],
     seen: TurnSeen | None = None,
 ) -> StopResult | None:
-    """Record the observed model, `used` per retrieval, and observed outcomes (decision 0016)."""
+    """Record the observed model, `used` per retrieval, and observed outcomes (decision 0016).
+
+    Held-out pushes are judged exactly like shown ones, and every push the holdout drew for
+    also gets its holdout check (MIT-958). Only shown entries are asked about.
+    """
     turn = seen or TurnSeen()
     with conn.transaction():
         task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -199,15 +205,21 @@ def finish_turn(
         for item in retrieved:
             observed = used.get(item.retrieval_id, UseObservation(None))
             _record_observation(conn, item, runs, observed, paired=turn.paired)
-            if (spent := turn.cost.get(item.retrieval_id)) is not None:
+            spent = turn.cost.get(item.retrieval_id)
+            if spent is not None:
                 set_cost(conn, item.retrieval_id, spent)
+            if item.holdout_rate is not None:
+                tokens = None if spent is None else spent.tokens_in + spent.tokens_out
+                check = holdout_check(runs, item.retrieved_at, tokens)
+                save_holdout_check(conn, item.retrieval_id, check)
+        shown = [item for item in retrieved if item.injected]
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
     return StopResult(
         task_id,
-        [item.entry_id for item in retrieved if not item.reported],
+        [item.entry_id for item in shown if not item.reported],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
-        searched=bool(retrieved),
+        searched=bool(shown),
         nudge=nudge,
     )
 

@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -28,6 +28,7 @@ from commons.domain.errors import (
     RateLimitedError,
     StoreUnavailableError,
 )
+from commons.domain.holdout import Comparison
 from commons.domain.injection import PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
@@ -40,6 +41,7 @@ from commons.service import (
     decay,
     deletions,
     doctor,
+    holdout,
     judge,
     keys,
     purges,
@@ -164,6 +166,11 @@ def _status(_args: argparse.Namespace) -> int:
     ]
     flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
     lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
+    if unheld := result.pushes_without_holdout_30d:
+        lines.append(
+            f"holdout OFF for {unheld} push{'' if unheld == 1 else 'es'} in the last 30 days "
+            "(injection.holdout_rate = 0): they can't show whether entries help"
+        )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
@@ -555,7 +562,8 @@ def _inject_arguments(parser: argparse.ArgumentParser) -> None:
 def _inject(args: argparse.Namespace) -> int:
     environment = {"language": args.language} if args.language else None
     cue = Cue(push_path(args.path), args.query, environment)
-    config = configured_injection()
+    # The holdout is off here: a preview shows what the path would push, not this task's draw.
+    config = replace(configured_injection(), holdout_rate=0.0)
     # A fresh task, rolled back: what a session's first push would show, and nothing logged.
     with connect() as conn, conn.transaction(force_rollback=True):
         injection = injection_service.decide_injection(conn, uuid4(), cue, config)
@@ -566,6 +574,15 @@ def _inject(args: argparse.Namespace) -> int:
     return 0
 
 
+def _holdout_line(compared: Comparison) -> str:
+    """Compare tests passing after pushes that showed the entry and pushes that withheld it."""
+    shown, held = compared.shown, compared.held_out
+    arms = f"passed {shown.successes}/{shown.n} shown, {held.successes}/{held.n} held out"
+    if (estimate := compared.estimate) is None:
+        return f"{arms}; too few to estimate"
+    return f"{arms}; effect {estimate.effect:+.0%} ({estimate.low:+.0%} to {estimate.high:+.0%})"
+
+
 def _show_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("entry_id", type=UUID)
 
@@ -573,6 +590,7 @@ def _show_arguments(parser: argparse.ArgumentParser) -> None:
 def _show(args: argparse.Namespace) -> int:
     with connect() as conn:
         entry = insights.entry(conn, args.entry_id)
+        compared = holdout.entry_comparison(conn, args.entry_id)
     if entry is None:
         msg = f"No entry {args.entry_id}."
         raise NotFoundError(msg)
@@ -590,6 +608,7 @@ def _show(args: argparse.Namespace) -> int:
         f"  fix:         {entry['fix']}",
         f"  environment: {entry['environment']}",
         f"  domains:     {', '.join(entry['domains'])}",
+        f"  holdout:     {_holdout_line(compared)}",
     ]
     if entry["repro"]:
         lines.insert(6, f"  repro:       {entry['repro']}")

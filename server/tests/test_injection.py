@@ -26,7 +26,7 @@ from commons.store.retention import fold_searches_before
 from commons.store.search import find_entries
 from commons.web.app import build_app
 
-DEFAULT = InjectionConfig()
+DEFAULT = InjectionConfig(holdout_rate=0.0)  # these tests check everything but the holdout
 
 
 def word() -> str:
@@ -76,7 +76,7 @@ def test_the_defaults_follow_the_design() -> None:
     assert DEFAULT.max_entries_per_injection == 2
     assert DEFAULT.once_per_entry_per_session
     assert DEFAULT.risky == "skip"
-    assert injection_config(None) == DEFAULT
+    assert injection_config(None) == replace(DEFAULT, holdout_rate=0.15)
 
 
 def test_the_config_overrides_the_defaults() -> None:
@@ -291,14 +291,13 @@ def test_risky_entries_are_skipped_or_shown_as_warnings(
 
 
 def test_a_held_out_entry_is_logged_as_not_injected(
-    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+    db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     query = word()
     entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
-    monkeypatch.setattr(injection, "HOLDOUT_RATE", 1.0)
     task_id = uuid.uuid4()
 
-    assert decide(db, task_id, query) is None
+    assert decide(db, task_id, query, replace(DEFAULT, holdout_rate=1.0)) is None
 
     [(logged, path, injected, tokens, kind)] = rows(db, task_id)
     assert (logged, path, injected, kind) == (entry_id, "failure", False, "injection")
@@ -401,7 +400,12 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
     assert holder is not None
     query = word()
     entry_id = factories.entry(db, holder[0], symptom=f"{query} broke the build")
-    body = {"session_id": session, "path": "install", "query": query}
+    body = {
+        "session_id": session,
+        "path": "install",
+        "query": query,
+        "injection": {"holdout_rate": 0},
+    }
 
     shown = http.post("/api/hooks/inject", json=body).json()
 

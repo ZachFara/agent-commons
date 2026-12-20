@@ -38,6 +38,7 @@ from commons.service import (
     deletions,
     duplicates,
     events,
+    holdout,
     keys,
     lifecycle,
     purges,
@@ -48,6 +49,7 @@ from commons.service import (
 from commons.service.identity import current_key, current_pseudonym, serving_hosted
 from commons.store import insights
 from commons.store.connection import Connection, connect
+from commons.store.holdout import pushes_without_holdout
 from commons.store.search import entry_hits
 from commons.web import charts
 from commons.web.admin_auth import Endpoint, admin_only
@@ -135,6 +137,9 @@ class Dashboard:
                 "lookups": insights.lookup_totals(conn),
                 "missed_lookups": insights.misses_with_lookups(conn),
                 "libraries": insights.libraries_looked_up(conn),
+                "holdout": holdout.path_comparisons(conn),
+                "holdout_off": pushes_without_holdout(conn),
+                "min_n": holdout.min_n(),
             }
         )
         return self._render(request, "searches.html", "searches", data)
@@ -499,6 +504,8 @@ def _entry_data(conn: Connection, entry_id: UUID) -> dict[str, Any]:
         "funnel": insights.entry_funnel(conn, entry_id),
         "retrievals": insights.entry_retrievals(conn, entry_id),
         "distinct": insights.distinct_entries(conn, entry_id),
+        "holdout": holdout.entry_comparison(conn, entry_id),
+        "min_n": holdout.min_n(),
     }
 
 
