@@ -11,6 +11,7 @@ from commons.domain.errors import NotPermittedError
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
+from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
 from commons.privacy.test_ids import shared_test_run
@@ -21,7 +22,14 @@ from commons.store.connection import Connection
 from commons.store.doc_lookups import record_doc_lookup
 from commons.store.entries import approved_fixes
 from commons.store.models import model_id
-from commons.store.outcomes import locked_outcome, save_outcome, set_cost, set_used
+from commons.store.outcomes import (
+    locked_outcome,
+    save_outcome,
+    save_survival,
+    set_cost,
+    set_quote_match,
+    set_used,
+)
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
@@ -66,8 +74,12 @@ def record_tool_use(
     test_run: dict[str, object] | None,
     file_change: dict[str, object] | None,
     doc_lookup: DocLookup | None = None,
+    command_run: dict[str, object] | None = None,
 ) -> None:
-    """Store derived observations of one tool call; ignore sessions we have no task for."""
+    """Store derived observations of one tool call; ignore sessions we have no task for.
+
+    A command run's description is the agent's own words: kept only in full_trace.
+    """
     with conn.transaction():
         reporter = current_reporter(conn)
         task_id = task_for_session(conn, session_id, reporter)
@@ -83,12 +95,37 @@ def record_tool_use(
             record = doc_lookup_record(doc_lookup, task_id, mode)
             # A test key's lookups never count (decision 0030).
             record_doc_lookup(conn, record, reporter, excluded=test_traffic())
+        if command_run is not None:
+            if (
+                "description" in command_run
+                and privacy_mode(conn, reporter, task_id) != "full_trace"
+            ):
+                command_run = {k: v for k, v in command_run.items() if k != "description"}
+            add_task_event(conn, task_id, "command_run", command_run)
 
 
 def retrievals_to_judge(conn: Connection, session_id: str) -> list[TaskRetrieval]:
     """Return the entries retrieved in this session's task, for the client to judge `used`."""
     task_id = task_for_session(conn, session_id, current_reporter(conn))
     return [] if task_id is None else task_retrievals(conn, task_id)
+
+
+def record_survival(
+    conn: Connection, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict
+) -> bool:
+    """Store a survival verdict on a retrieval of the caller's session; False if there is none.
+
+    The hook client judges survival days after the session (model H), so the session's task
+    and the retrieval in it are checked again here.
+    """
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is None or retrieval_id not in {
+            item.retrieval_id for item in task_retrievals(conn, task_id)
+        }:
+            return False
+        save_survival(conn, retrieval_id, verdict)
+    return True
 
 
 @dataclass(frozen=True)
@@ -217,6 +254,8 @@ def _record_observation(
     record = merge_observation(locked_outcome(conn, item.retrieval_id), last)
     save_outcome(conn, item.retrieval_id, record)
     set_used(conn, item.retrieval_id, seen.used)
+    if seen.quote_match is not None:
+        set_quote_match(conn, item.retrieval_id, seen.quote_match)
 
 
 def _follows_matched_work(run: ObservedRun, seen: UseObservation) -> bool:

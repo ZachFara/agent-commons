@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 from commons.domain.reporters import PrivacyDefault
 from commons.domain.search import SearchRecord
 from commons.store.connection import Connection
+from commons.store.rows import returned_id
 
 
 def privacy_mode(conn: Connection, reporter_id: UUID, task_id: UUID) -> PrivacyDefault:
@@ -34,12 +35,12 @@ class Searcher:
     excluded: bool  # a test key's searches never count (decision 0030)
 
 
-def record_search(conn: Connection, record: SearchRecord, searcher: Searcher) -> None:
-    """Log one searches row, whether or not anything was found."""
-    conn.execute(
+def record_search(conn: Connection, record: SearchRecord, searcher: Searcher) -> UUID:
+    """Log one searches row, whether or not anything was found; return its id."""
+    row = conn.execute(
         "INSERT INTO searches (task_id, reporter_id, model_id, privacy_mode, query, language, "
         "result_limit, hit_count, environment, results, excluded, prompt_version_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (
             record.task_id,
             searcher.reporter_id,
@@ -54,4 +55,5 @@ def record_search(conn: Connection, record: SearchRecord, searcher: Searcher) ->
             searcher.excluded,
             searcher.prompt_version_id,
         ),
-    )
+    ).fetchone()
+    return returned_id(row)

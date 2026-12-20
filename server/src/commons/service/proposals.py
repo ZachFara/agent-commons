@@ -6,6 +6,7 @@ from commons.domain.prompts import PromptVersion
 from commons.privacy.redaction import redact_proposal
 from commons.privacy.risks import scan_proposal
 from commons.service.duplicates import flag_duplicates
+from commons.service.environments import for_sharing
 from commons.service.identity import current_model, current_reporter
 from commons.service.rates import limit
 from commons.service.trust import after_propose
@@ -36,9 +37,10 @@ def propose(
     is the text the MCP server served; the entry points at it (decision MIT-566).
     """
     validate_proposal(proposal)
-    redacted, redaction_report = redact_proposal(proposal)
-    redacted, risk_report = scan_proposal(redacted)
     with conn.transaction():
+        # Generalized before redaction, so the report covers only what is stored (MIT-970).
+        redacted, redaction_report = redact_proposal(for_sharing(conn, proposal))
+        redacted, risk_report = scan_proposal(redacted)
         limit(conn, "propose")
         reporter = current_reporter(conn)
         model_row = current_model(conn, model)

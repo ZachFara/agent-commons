@@ -69,6 +69,28 @@ cd <path> && uv run commons install-hooks
 The hooks give each session a task id and record test results; edits and commands stay on this
 machine (decision 0016). Running the command again updates the hooks in place.
 
+Hooks can also push matching entries into the agent's context (a failed command, an install,
+an edit, the end of a turn). Each of these push paths is set in the `injection` object of
+`~/.config/agent-commons/config.json`; leave it out for the defaults:
+
+```json
+"injection": {
+  "failure": {"enabled": true, "min_score": 0.3},
+  "prompt": {"enabled": false, "min_score": 0.5},
+  "session_token_budget": 1500,
+  "max_entries_per_injection": 2,
+  "once_per_entry_per_session": true,
+  "risky": "skip"
+}
+```
+
+The paths are `failure`, `test_output`, `install`, `edit`, `prompt`, `session_index`, `stop`
+and `compaction`; all are on at `min_score` 0.3 except `prompt`. Once a session has been shown
+`session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
+an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
+error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
+logging anything.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

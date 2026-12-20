@@ -2,43 +2,51 @@ from collections import defaultdict
 from datetime import datetime
 from uuid import UUID
 
-from commons.domain.outcomes import SUCCESS_OUTCOMES, OutcomeKind, OutcomeSample
+from commons.domain.outcomes import (
+    DECISIVE_RESULTS,
+    AttributionModel,
+    OutcomeKind,
+    OutcomeSample,
+)
 from commons.store.connection import Connection
 
-# Outcomes that say whether the entry worked: used, with a known, decisive outcome.
+# Credited verdicts that say whether the entry worked (decision
+# 2026-12-19-MIT-957-layered-attribution): the entry was used and the check was decisive.
 _SAMPLES = """
-SELECT r.entry_id, o.outcome = ANY(%(success)s::outcome_kind[]), o.used::text,
-       o.evidence->>'outcome_source' = 'hook', rp.reliability,
-       extract(epoch FROM now() - o.created_at) / 86400
-FROM counted_outcomes o
-JOIN counted_retrievals r ON r.id = o.retrieval_id
+SELECT r.entry_id, v.result = 'helpful', v.diff_match,
+       v.evidence->>'outcome_source' = 'hook', rp.reliability,
+       extract(epoch FROM now() - v.created_at) / 86400
+FROM counted_attribution_verdicts v
+JOIN counted_retrievals r ON r.id = v.retrieval_id
 JOIN reporters rp ON rp.id = r.reporter_id
 JOIN entries e ON e.id = r.entry_id
-WHERE e.status = 'approved' AND o.used IN ('yes', 'partial')
-  AND o.outcome NOT IN ('unknown', 'abandoned')
+WHERE e.status = 'approved' AND e.deleted_at IS NULL AND v.used_for_credit
+  AND v.result = ANY(%(decisive)s::verdict_result[])
 """
 
+# The used rate is the share of known diff checks that found the fix in the work.
 _ENTRY_STATS = """
 SELECT e.id,
        (SELECT count(*) FROM counted_retrievals r
         WHERE r.entry_id = e.id AND r.created_at > now() - interval '30 days'),
-       (SELECT count(*) FILTER (WHERE o.used IN ('yes', 'partial'))::float
-               / nullif(count(*) FILTER (WHERE o.used IS NOT NULL), 0)
-        FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
-        WHERE r.entry_id = e.id)
-FROM entries e WHERE e.status = 'approved'
+       (SELECT count(*) FILTER (WHERE v.diff_match > 0)::float / nullif(count(v.diff_match), 0)
+        FROM counted_attribution_verdicts v JOIN counted_retrievals r ON r.id = v.retrieval_id
+        WHERE r.entry_id = e.id AND v.used_for_credit AND v.attribution_model = %(use)s)
+FROM entries e WHERE e.status = 'approved' AND e.deleted_at IS NULL
 """
+
+USE_MODEL: AttributionModel = "diff_check"
 
 
 def outcome_samples(conn: Connection) -> dict[UUID, list[OutcomeSample]]:
     """Scoring evidence per approved entry."""
     samples: dict[UUID, list[OutcomeSample]] = defaultdict(list)
-    rows = conn.execute(_SAMPLES, {"success": list(SUCCESS_OUTCOMES)}).fetchall()
-    for entry_id, success, used, observed, reliability, age_days in rows:
+    rows = conn.execute(_SAMPLES, {"decisive": list(DECISIVE_RESULTS)}).fetchall()
+    for entry_id, success, use, observed, reliability, age_days in rows:
         samples[entry_id].append(
             OutcomeSample(
                 success=bool(success),
-                used=used,
+                use=use,
                 observed=bool(observed),
                 reporter_reliability=reliability,
                 age_days=float(age_days),
@@ -49,7 +57,10 @@ def outcome_samples(conn: Connection) -> dict[UUID, list[OutcomeSample]]:
 
 def entry_stats(conn: Connection) -> list[tuple[UUID, int, float | None]]:
     """(entry id, retrievals in 30 days, used rate) for every approved entry."""
-    return [(entry, count, rate) for entry, count, rate in conn.execute(_ENTRY_STATS).fetchall()]
+    return [
+        (entry, count, rate)
+        for entry, count, rate in conn.execute(_ENTRY_STATS, {"use": USE_MODEL}).fetchall()
+    ]
 
 
 def write_snapshot(

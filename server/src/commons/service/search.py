@@ -4,6 +4,7 @@ from commons.domain.prompts import PromptVersion
 from commons.domain.search import SearchHit, SearchRequest, validate_search
 from commons.privacy.redaction import scrub
 from commons.privacy.search_log import search_record
+from commons.service.environments import shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
 from commons.service.rates import limit
 from commons.store.connection import Connection
@@ -38,10 +39,10 @@ def search(
         )
         hits = find_entries(conn, request)
         mode = privacy_mode(conn, reporter, request.task_id)
-        record_search(conn, search_record(request, hits, mode), searcher)
+        search_id = record_search(conn, search_record(request, hits, mode), searcher)
         logged = replace(request, query=scrub(request.query))
-        record_retrievals(conn, logged, hits, searcher)
-    return hits
+        record_retrievals(conn, logged, hits, searcher, search_id)
+        return shared_hits(conn, hits)
 
 
 def preview(conn: Connection, request: SearchRequest) -> list[SearchHit]:

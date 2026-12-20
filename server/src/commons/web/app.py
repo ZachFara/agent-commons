@@ -34,7 +34,10 @@ from commons.domain.trust import REOPEN_WINDOW_DAYS, failures_to_reopen
 from commons.service import (
     contributors,
     corrections,
+    decay,
+    deletions,
     duplicates,
+    environments,
     events,
     keys,
     lifecycle,
@@ -98,7 +101,7 @@ class Dashboard:
                 "entries": _with_costs(
                     conn, insights.entries(conn, status=status, query=query, order=order)
                 ),
-                "stale": insights.stale_candidates(conn),
+                "decaying": decay.decay_flags(conn),
                 "failing": _failing(conn),
                 "failing_days": REOPEN_WINDOW_DAYS,
                 "query": query,
@@ -111,7 +114,7 @@ class Dashboard:
     async def entry(self, request: Request) -> Response:
         """Render one entry: content, score history, reviews, retrievals."""
         entry_id: UUID = request.path_params["entry_id"]
-        data = await self._load(lambda conn: _entry_data(conn, entry_id))
+        data = await self._load(lambda conn: _entry_data(conn, entry_id, hosted=self._hosted))
         if data["e"] is None:
             return PlainTextResponse("No such entry.", status_code=404)
         return self._render(request, "entry.html", "entries", data)
@@ -153,6 +156,24 @@ class Dashboard:
             lambda conn: {"mine": contributors.my_entries(conn)}, store_wide=False
         )
         return self._render(request, "mine.html", "mine", data)
+
+    async def delete_mine(self, request: Request) -> Response:
+        """Erase one of the caller's entries, or all of them, from "Your entries"."""
+        if not _same_origin(request, hosted=self._hosted):
+            return PlainTextResponse("Cross-origin request refused.", status_code=403)
+        form = await request.form()
+        entry = str(form.get("entry_id") or "")
+        everything = form.get("all") == "yes"
+
+        def run() -> str:
+            if not (everything or entry):
+                msg = "Choose an entry to delete."
+                raise InvalidInputError(msg)
+            with self._connection() as conn:
+                count = deletions.delete_mine(conn, None if everything else UUID(entry))
+            return f"Deleted {count} entr(ies); their text is gone for good."
+
+        return await self._act(request, run)
 
     async def people(self, request: Request) -> Response:
         """Render reporters, their keys, and models."""
@@ -468,9 +489,11 @@ def _people_data(conn: Connection) -> dict[str, Any]:
     }
 
 
-def _entry_data(conn: Connection, entry_id: UUID) -> dict[str, Any]:
+def _entry_data(conn: Connection, entry_id: UUID, *, hosted: bool) -> dict[str, Any]:
     history = insights.score_history(conn, entry_id)
     entry = insights.entry(conn, entry_id)
+    if entry and hosted:  # a shared store shows a rare environment coarser (MIT-970)
+        entry["environment"] = environments.shown(conn, [entry["environment"]])[0]
     return {
         "e": _with_costs(conn, [entry])[0] if entry else None,
         "revisions": insights.entry_revisions(conn, entry_id),
@@ -550,6 +573,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
     # Review keys reach the review pages; everything else needs an admin key (decision 0032).
     endpoints: list[tuple[str, Endpoint, str, KeyScope | None]] = [
         ("/mine", pages.mine, "GET", None),
+        ("/mine/delete", pages.delete_mine, "POST", None),
         ("/", pages.overview, "GET", "admin"),
         ("/queue", pages.queue, "GET", "review"),
         ("/entries", pages.entries, "GET", "review"),

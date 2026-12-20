@@ -6,12 +6,15 @@ directory and the hook exits 0 with no output.
 
 import json
 import logging
+import os
 from collections.abc import Callable
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
+from uuid import UUID
 
 from commons.domain.errors import NotInitializedError
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
-from commons.service import agent_text, hook_client
+from commons.domain.survival import SurvivalVerdict
+from commons.service import agent_text, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
 from commons.service.identity import hosted_server, store_label
@@ -46,7 +49,32 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
     if feedback := backend.feedback():  # off unless the store turns it on (decision 0035)
         context = f"{context} {feedback}"
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    try:
+        survival.check_daily(send_survival)  # model H, for earlier sessions
+    except Exception:
+        logger.exception("survival check failed")
+    return context_output("SessionStart", context)
+
+
+# Claude Code drops a hook's additionalContext past this many characters.
+MAX_CONTEXT = 10_000
+ContextEvent = Literal[
+    "SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop"
+]
+
+
+def context_output(event: ContextEvent, text: str | None) -> HookOutput:
+    """Return the hook output that shows `text` to the agent at `event`, or None for no text.
+
+    Stop shows it as the reason to keep going; every other event as additional context,
+    which PreToolUse and PostToolUse place next to the tool's result. Cut to MAX_CONTEXT.
+    """
+    if not text:
+        return None
+    text = text[:MAX_CONTEXT]
+    if event == "Stop":
+        return {"decision": "block", "reason": text}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
 def _post_tool_use(payload: Payload) -> HookOutput:
@@ -100,6 +128,11 @@ def backend_for(session_id: str) -> HookBackend:
     return RemoteBackend(remote_client(*server))
 
 
+def send_survival(session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+    """Send a survival verdict to the store that session's hooks used."""
+    backend_for(session_id).survival(session_id, retrieval_id, verdict)
+
+
 def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
     """Parse a PostToolUse / PostToolUseFailure payload (shapes checked in decision 0016)."""
     name = str(payload["tool_name"])
@@ -117,7 +150,13 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         output=output if is_bash else None,
         output_cut=cut,
         doc_lookup=None if failed else doc_lookup(name, tool_input),
+        description=_text(tool_input.get("description")) if is_bash else None,
+        project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
     )
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _output(payload: Payload, *, failed: bool) -> tuple[str, bool]:
@@ -162,13 +201,16 @@ def _exit_code(payload: Payload, *, failed: bool) -> int | None:
 def _stop(payload: Payload) -> HookOutput:
     transcript = payload.get("transcript_path")
     session_id = str(payload["session_id"])
+    cwd = payload.get("cwd")
     result = hook_client.on_stop(
-        backend_for(session_id), session_id, str(transcript) if transcript else None
+        backend_for(session_id),
+        session_id,
+        str(transcript) if transcript else None,
+        cwd if isinstance(cwd, str) else None,
     )
     if result is None or payload.get("stop_hook_active"):
         return None
-    reason = _stop_reason(result)
-    return {"decision": "block", "reason": reason} if reason else None
+    return context_output("Stop", _stop_reason(result))
 
 
 def _stop_reason(result: StopResult) -> str | None:

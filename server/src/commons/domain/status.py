@@ -1,6 +1,8 @@
 from dataclasses import dataclass
+from typing import get_args
 from uuid import UUID
 
+from commons.domain.decay import DecayFlag, DecayKind
 from commons.domain.entries import EntryStatus
 
 
@@ -20,7 +22,7 @@ class TopEntry:
 
 @dataclass(frozen=True)
 class StoreStatus:
-    """Store statistics (DESIGN.md §4 status). Decay flags arrive with Phase 3."""
+    """Store statistics (DESIGN.md §4 status)."""
 
     entries_by_status: dict[EntryStatus, int]
     awaiting_human_review: int
@@ -28,3 +30,8 @@ class StoreStatus:
     tasks_30d: int
     outcomes_30d: int
     top_entries: list[TopEntry]
+    decaying: tuple[DecayFlag, ...] = ()
+
+    def decay_counts(self) -> dict[DecayKind, int]:
+        """How many entries carry each decay flag."""
+        return {k: sum(f.kind == k for f in self.decaying) for k in get_args(DecayKind)}

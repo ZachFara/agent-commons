@@ -23,6 +23,17 @@ ENUMS = {
     "review_decision": ["approve", "reject", "retire", "restore", "reopen"],
     "review_source": ["agent", "human", "auto"],
     "reporter_role": ["contributor", "reviewer", "admin"],
+    "attribution_model": [
+        "event_rule",
+        "diff_check",
+        "holdout",
+        "replay",
+        "verifiable_self_report",
+        "self_report",
+        "llm_judge",
+        "survival",
+    ],
+    "verdict_result": ["helpful", "harmful", "ignored", "unknown"],
 }
 
 COMMON = {"id", "created_at", "updated_at"}
@@ -56,7 +67,9 @@ TABLES = {
         "confirmed_at",
         "imported_from",
         "prompt_version_id",
+        "deleted_at",
     },
+    "deletions": {"requested_by", "entry_ids"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
     "purges": {
         "reporter_id",
@@ -98,6 +111,11 @@ TABLES = {
         "excluded",
         "revision",
         "prompt_version_id",
+        "path",
+        "injected",
+        "template_version_id",
+        "tokens_injected",
+        "search_id",
     },
     "searches": {
         "task_id",
@@ -147,6 +165,21 @@ TABLES = {
         "tokens_out",
         "wall_clock_seconds",
         "excluded",
+    },
+    "attribution_verdicts": {
+        "retrieval_id",
+        "attribution_model",
+        "model_version",
+        "result",
+        "confidence",
+        "anchors_touched",
+        "diff_match",
+        "check_passed",
+        "attempts_after",
+        "tokens_after",
+        "survived_days",
+        "used_for_credit",
+        "evidence",
     },
     "reporters": {
         "pseudonym",
