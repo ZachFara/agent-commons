@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 import factories
 from commons.cli.main import main
 from commons.domain.search import SearchRequest
-from commons.service import contributors, deletions, ranking, reviews, search
+from commons.service import contributors, deletions, duplicates, ranking, reviews, search
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend
 from commons.service.identity import acting_as
@@ -171,6 +171,27 @@ def test_failing_outcomes_do_not_reopen_a_deleted_entry(
         "SELECT count(*) FROM reviews WHERE entry_id = %s AND decision = 'reopen'", (entry_id,)
     ).fetchone()
     assert reopened == (0,)
+
+
+def test_a_merged_duplicates_wording_leaves_the_canonical_entry(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    owner = upsert_reporter(db, f"owner-{uuid.uuid4().hex[:6]}", "entry")
+    canonical = factories.entry(db, owner, symptom="build breaks on a pinned wheel")
+    kept = factories.entry(db, owner, symptom="wheel pin breaks the build")
+    duplicate = plant(db, reporter)
+    with acting_as(reporter):
+        duplicates.merge(db, kept, canonical)
+        duplicates.merge(db, duplicate, canonical)
+    request = SearchRequest(WORD, uuid.uuid4(), None, 5)
+    assert [hit.entry_id for hit in search.preview(db, request)] == [canonical]
+
+    with acting_as(reporter):
+        assert deletions.delete_mine(db, duplicate) == 1
+
+    aliases = db.execute("SELECT aliases FROM entries WHERE id = %s", (canonical,)).fetchone()
+    assert aliases == (["wheel pin breaks the build"],)
+    assert search.preview(db, request) == []
 
 
 def test_you_can_delete_only_your_own_entries(db: psycopg.Connection, reporter: uuid.UUID) -> None:

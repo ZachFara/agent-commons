@@ -27,6 +27,21 @@ _ERASE_REVIEW_NOTES = """
 UPDATE reviews SET reason = NULL
 WHERE entry_id = ANY(%(ids)s) AND reason IS NOT NULL AND reason NOT LIKE 'duplicate of %%'
 """
+# A merge copies the duplicate's symptom into the canonical entry's aliases, which search
+# indexes; take back every wording the deleted entry ever had. Grouped per canonical entry, as
+# UPDATE ... FROM applies only one source row to each target.
+_ERASE_ALIAS_COPIES = """
+UPDATE entries c SET aliases = ARRAY(SELECT a FROM unnest(c.aliases) a WHERE a <> ALL(gone.texts))
+FROM (
+    SELECT coalesce(d.superseded_by, d.duplicate_of) AS target, array_agg(t.symptom) AS texts
+    FROM entries d CROSS JOIN LATERAL (
+        SELECT d.symptom UNION SELECT r.symptom FROM entry_revisions r WHERE r.entry_id = d.id
+    ) t
+    WHERE d.id = ANY(%(ids)s) AND coalesce(d.superseded_by, d.duplicate_of) IS NOT NULL
+    GROUP BY 1
+) gone
+WHERE c.id = gone.target
+"""
 _ERASE_TRACES = """
 UPDATE traces SET content = '' WHERE entry_id = ANY(%(ids)s)
     OR id IN (SELECT trace_id FROM entries WHERE id = ANY(%(ids)s))
@@ -45,7 +60,14 @@ def live_entries_of(conn: Connection, reporter_id: UUID, entry_id: UUID | None) 
 
 def erase(conn: Connection, entry_ids: list[UUID]) -> None:
     """Empty every text the entries have, in every table, and mark them deleted."""
-    for statement in (_ERASE_TRACES, _ERASE_REVIEW_NOTES, _ERASE_REVISIONS, _ERASE_ENTRIES):
+    # The alias copies go first: they are found by the symptoms the later statements blank.
+    for statement in (
+        _ERASE_ALIAS_COPIES,
+        _ERASE_TRACES,
+        _ERASE_REVIEW_NOTES,
+        _ERASE_REVISIONS,
+        _ERASE_ENTRIES,
+    ):
         conn.execute(statement, {"ids": entry_ids})
 
 
