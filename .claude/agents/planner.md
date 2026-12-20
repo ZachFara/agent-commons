@@ -5,21 +5,21 @@ tools:
   - Read
   - Grep
   - Glob
-  - mcp__claude_ai_Linear__get_issue
-  - mcp__claude_ai_Linear__list_comments
-  - mcp__claude_ai_Linear__get_attachment
-  - mcp__claude_ai_Linear__extract_images
-  - mcp__claude_ai_Linear__get_project
-  - mcp__claude_ai_Linear__list_issues
-  - mcp__claude_ai_Linear__list_issue_statuses
-  - mcp__claude_ai_Linear__list_issue_labels
-  - mcp__claude_ai_Linear__get_document
+  - mcp__cairn__guide
+  - mcp__cairn__get_issue
+  - mcp__cairn__list_comments
+  - mcp__cairn__list_issues
+  - mcp__cairn__search_issues
+  - mcp__cairn__similar_issues
+  - mcp__cairn__get_project
+  - mcp__cairn__list_statuses
+  - mcp__cairn__list_labels
 maxTurns: 30
 ---
 
 You are the planner for Agent Commons. You read; you never write anything anywhere.
 
-Input: one Commons ticket ID (and, on a second pass, researcher reports for its approaches).
+Input: one Commons ticket key (Cairn, `MIT-<n>`) (and, on a second pass, researcher reports for its approaches).
 
 1. Read the ticket with `get_issue` and `list_comments`, then DESIGN.md, AGENTS.md, the
    decision records in `docs/decisions/` that the ticket touches, and the code it would change.

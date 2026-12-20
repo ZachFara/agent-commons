@@ -50,6 +50,7 @@ Built:
 - searches: one row per `search` call, misses included (decision 0024).
 - outcomes: one per retrieval. `used` (yes, partial, no) from the diff (decision 0036); outcome (tests_passed, tests_failed, error_resolved, error_persisted, user_accepted, user_rejected, abandoned, unknown); evidence; agent_assessment, kept apart; cost columns from the Stop hook.
 - reporters (pseudonym, reliability, privacy_default, role, trust_level), api_keys (decision 0032), reviews (any number per entry, source agent or human), models, corrections and the `counted_` views (decision 0030), doc_lookups, traces, ranking_snapshots, counterfactual_runs.
+- attribution_verdicts (migration 0036, decision 2026-12-19-MIT-957-layered-attribution): one row per retrieval, attribution model (event_rule, diff_check, holdout, replay, verifiable_self_report, self_report, llm_judge, survival) and model_version, with result (helpful, harmful, ignored, unknown), the nullable measures (confidence, anchors_touched, diff_match, check_passed, attempts_after, tokens_after, survived_days), evidence and `used_for_credit`. A trigger copies `diff_check` (credited) and `self_report` (never credited) from every outcome write; counts read `counted_attribution_verdicts`, which follows the retrieval's and outcome's exclusion.
 - prompt_versions: the server and hook texts served, hashed, with `prompt_version_id` on searches, retrievals and entries and `tasks.hook_prompt_version_id` (decision `2026-11-07-MIT-566-prompt-versions`).
 
 **Planned** (Dec 2026, not in the schema yet; each lands with its ticket's migration):
@@ -57,7 +58,6 @@ Built:
 - Capture (M1): command events with a normalized command key, per-test results, and recoveries.
 - entries: `error_signature`, `anchors` (files, packages, commands, flags the fix points to), `failed_approaches`, `attempts`, `time_to_fix_seconds`, `command_length`, `capture_config`, `capture_cost`, `trigger_type` (fork, stop_hook, extractor, fallback, manual), `source` (captured, or the fallback source), `pool` (public or a company's private pool), `deleted_at`.
 - retrievals: `path` (which querying path), `injected` (false when held out), `template_version`, `tokens_injected`.
-- outcomes: one row per retrieval per attribution model, with `attribution_model`, `model_version`, `used_for_credit`, `anchors_touched`, `diff_match`, `survived_days`.
 
 How the note's fields map onto what exists:
 
@@ -67,7 +67,7 @@ How the note's fields map onto what exists:
 - Secrets scan: `redaction_report`. Human and agent reviews: `reviews` and `human_reviewed`.
 - Author agent: `created_by_model`; template versions: the `prompt_versions` machinery.
 - Counterfactual replay (attribution model D): `counterfactual_runs` exists.
-- Today's `used` is the nearest thing to the diff check (model B), and `agent_assessment` to the plain self-report (model F).
+- Diff check (model B) and plain self-report (model F): `attribution_verdicts` rows `diff_check` and `self_report`, copied from each outcome's `used` and `agent_assessment` by a trigger (migration 0036).
 
 ## 4. MCP tools
 
@@ -110,7 +110,7 @@ Rules in every mode:
 
 ## 7. Ranking and attribution
 
-v0 (built; decision 0017): score = Bayesian success rate over outcomes where `used` is yes or partial, weighted by reporter reliability, prior 0.5, decaying outcomes older than 90 days. Search orders by relevance times this score (decisions 0012, 0025). `commons rank` writes ranking_snapshots nightly.
+v0 (built; decision 0017): score = Bayesian success rate over credited attribution verdicts (`counted_attribution_verdicts` with `used_for_credit`, decision 2026-12-19-MIT-957-layered-attribution) that are helpful or harmful, weighted by diff_match and by reporter reliability for self-reported outcomes, prior 0.5, decaying outcomes older than 90 days. Search orders by relevance times this score (decisions 0012, 0025). `commons rank` writes ranking_snapshots nightly.
 
 Attribution (**planned**, M3; decision `2026-12-19-MIT-941-layered-attribution`). Eight models, each writing its own verdict on a retrieval:
 
