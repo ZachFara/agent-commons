@@ -11,6 +11,10 @@ The arms run with COMMONS_FORK=1 (every hook does nothing, as in a capture fork)
 server, none of the user's settings, and only file tools plus the check in Claude Code's
 sandbox (`arm_settings`), so neither arm gets another entry or reaches past the clone. Only
 a local store replays: the transcript and the repo are on this machine.
+
+The grading run is outside that sandbox, so it gets none of the user's environment
+(`_check_environment`), and an arm that changed tests, build or config files the session
+didn't edit itself isn't graded (MIT-1002).
 """
 
 import json
@@ -20,7 +24,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -42,6 +46,7 @@ from commons.domain.replay import (
     edits_before,
     injection_index,
     move_root,
+    tampered,
     verdict,
     without_index,
 )
@@ -83,8 +88,9 @@ class UnreplayableError(Exception):
 class Arm:
     """One side of a replay: whether the check passed after it, and what the fork spent."""
 
-    passed: bool
+    passed: bool | None  # None: not graded, since the arm changed what grades it
     fork: ForkResult
+    changed: tuple[str, ...] = ()  # grading files the arm changed beyond the session's edits
 
     def tokens(self) -> int:
         """Every token the fork read or wrote, cache included."""
@@ -92,11 +98,18 @@ class Arm:
 
     def evidence(self) -> dict[str, object]:
         """Return what the verdict keeps about this arm."""
-        return {"passed": self.passed, "error": self.fork.error, **self.fork.cost}
+        changed = {"changed": list(self.changed)} if self.changed else {}
+        return {"passed": self.passed, "error": self.fork.error, **self.fork.cost} | changed
 
-    def counts(self) -> bool:
-        """Whether the arm ran: it finished, or hit its turn limit (a bound, not an error)."""
-        return self.fork.error is None or self.fork.error.startswith("error_max_turns")
+    def problem(self) -> str | None:
+        """Why the arm gives no verdict: it changed what grades it, or it errored.
+
+        Hitting its turn limit is a bound, not an error.
+        """
+        if self.changed:
+            return "the arm changed test, build or config files: " + ", ".join(self.changed[:5])
+        error = self.fork.error
+        return None if error is None or error.startswith("error_max_turns") else error
 
 
 @dataclass(frozen=True)
@@ -153,11 +166,13 @@ def run(
     error: str | None = None
     try:
         pair = replay(target, config, execute or execute_arm, check or _run_check)
-        error = next((arm.fork.error for arm in pair.arms() if not arm.counts()), None)
+        error = next(filter(None, (arm.problem() for arm in pair.arms())), None)
     except UnreplayableError as unreplayable:
         error = str(unreplayable)
     result = (
-        verdict(with_passed=pair.with_entry.passed, without_passed=pair.without.passed)
+        verdict(
+            with_passed=pair.with_entry.passed is True, without_passed=pair.without.passed is True
+        )
         if pair and not error
         else None
     )
@@ -242,6 +257,7 @@ def replay(target: ReplayTarget, config: ReplayConfig, execute: Execute, check: 
     """Run both arms, each in its own scratch copy; UnreplayableError if it can't be faithful."""
     plan = _plan(target)
     edits = edits_before(plan.lines, plan.shown)
+    recorded = _recorded(plan)
     arms = []
     for last in (plan.shown, plan.before):
         with scratch(plan.repo, plan.base) as root:
@@ -255,7 +271,8 @@ def replay(target: ReplayTarget, config: ReplayConfig, execute: Execute, check: 
             session = str(uuid4())
             _write_session(here, session, arm_copy(plan.lines, last, session, roots))
             fork = _fork(execute, arm_environment(session, config, target.model, command), here)
-            arms.append(Arm(check(command, here), fork))
+            changed = tampered(_changed(root), recorded)
+            arms.append(Arm(None if changed else check(command, here), fork, changed))
     return Pair(arms[0], arms[1], target.check_key or "", plan.base, plan.test)
 
 
@@ -281,6 +298,15 @@ def _plan(target: ReplayTarget) -> _Plan:
     base = _head_at(Path(cwd), _stamp(lines[shown]))
     test = is_test_command(command, runners)
     return _Plan(lines, shown, before, repo, relative, command, base, test)
+
+
+def _recorded(plan: _Plan) -> set[str]:
+    """Return the repo-relative paths every edit in the session's transcript touched."""
+    paths = set()
+    for edit in edits_before(plan.lines, len(plan.lines)):
+        with suppress(ValueError):
+            paths.add(Path(edit.path).relative_to(plan.repo).as_posix())
+    return paths
 
 
 def _count(value: object) -> int:
@@ -453,20 +479,68 @@ def apply_edits(edits: list[FileEdit], repo: Path, root: Path) -> int:
     return applied
 
 
-def _run_check(command: str, here: Path) -> bool:
-    """Run the session's check command in the scratch copy; True if it exits 0."""
-    try:
-        done = subprocess.run(
-            ["/usr/bin/env", "sh", "-c", 'exec sh -c "$COMMONS_REPLAY_CHECK"'],
-            cwd=here,
-            env={**os.environ, FORK_ENV: "1", "COMMONS_REPLAY_CHECK": command},
+def _changed(root: Path) -> list[str]:
+    """Return the clone's changed, added and deleted files, repo-relative.
+
+    shortcut: ignored files aren't listed (a `.gitignore` that hides one is itself a change);
+    list them too if an arm is seen grading through an ignored file.
+    """
+    out = run_git(
+        root,
+        lambda env: subprocess.run(
+            [
+                "/usr/bin/env",
+                "git",
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ],
+            cwd=root,
+            env=env,
             capture_output=True,
             text=True,
             check=False,
-            timeout=CHECK_TIMEOUT,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
+            timeout=GIT_TIMEOUT,
+        ),
+    )
+    if out is None:
+        msg = "git can't say which files the arm changed"
+        raise UnreplayableError(msg)
+    return [item[3:] for item in out.split("\0") if item]
+
+
+def _check_environment(command: str, home: Path) -> dict[str, str]:
+    """Return the grading run's whole environment: the user's PATH and LANG, a scratch HOME.
+
+    The check runs code an unattended arm may have written, outside any sandbox, so nothing
+    else is inherited: no API keys, tokens or credentials.
+    """
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        FORK_ENV: "1",
+        "COMMONS_REPLAY_CHECK": command,
+    }
+
+
+def _run_check(command: str, here: Path) -> bool:
+    """Run the session's check command in the scratch copy; True if it exits 0."""
+    with tempfile.TemporaryDirectory(prefix="commons-replay-home-") as home:
+        try:
+            done = subprocess.run(
+                ["/usr/bin/env", "sh", "-c", 'exec sh -c "$COMMONS_REPLAY_CHECK"'],
+                cwd=here,
+                env=_check_environment(command, Path(home)),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=CHECK_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
     return done.returncode == 0
 
 
