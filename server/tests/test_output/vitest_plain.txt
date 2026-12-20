@@ -1,0 +1,34 @@
+
+ RUN  v5.1.2 /home/dev/shop
+
+ ❯ src/cart.vi.test.js (3 tests | 1 failed | 1 skipped) 7ms
+   ❯ cart (3)
+     × applies discount 5ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/cart.vi.test.js > cart > applies discount
+AssertionError: expected 40 to be 50 // Object.is equality
+
+- Expected
++ Received
+
+- 50
++ 40
+
+ ❯ src/cart.vi.test.js:4:47
+      2| describe("cart", () => {
+      3|   test("adds an item", () => { expect(1 + 1).toBe(2); });
+      4|   test("applies discount", () => { expect(40).toBe(50); });
+       |                                               ^
+      5|   test.skip("ships abroad", () => {});
+      6| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 1 passed (2)
+      Tests  1 failed | 2 passed | 1 skipped (4)
+   Start at  23:34:34
+   Duration  303ms (transform 52%, import 29%, tests 12%, worker 8%)
+
