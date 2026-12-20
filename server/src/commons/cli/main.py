@@ -40,6 +40,7 @@ from commons.service import (
     decay,
     deletions,
     doctor,
+    environments,
     judge,
     keys,
     purges,
@@ -227,6 +228,10 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     relevant.add_argument(
         "--days", type=int, default=relevance.DEFAULT_DAYS, help="How far back to look."
     )
+    packages = actions.add_parser(
+        "refresh-packages", help="Refresh the public package list (daily; MIT-970)."
+    )
+    packages.add_argument("--force", action="store_true", help="Refresh even if fresh.")
 
 
 def _correct_arguments(parser: argparse.ArgumentParser) -> None:
@@ -277,6 +282,7 @@ def _admin(args: argparse.Namespace) -> int:
         "role": _role,
         "rescan": _rescan,
         "relevance-candidates": _relevance_candidates,
+        "refresh-packages": _refresh_packages,
         "delete-reporter": _delete_reporter,
         "replay-deletions": _replay_deletions,
     }
@@ -393,6 +399,24 @@ def _relevance_candidates(args: argparse.Namespace) -> int:
         found = relevance.candidates(conn, args.days)
     for line in found:
         sys.stdout.write(json.dumps(line) + "\n")
+    return 0
+
+
+def _refresh_packages(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        stored = environments.refresh_packages(conn, force=args.force)
+    if stored is None:
+        sys.stdout.write("public package list is under a day old; nothing fetched (--force)\n")
+    else:
+        sys.stdout.write(f"stored {stored} public package names\n")
+    return 0
+
+
+def _export(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        found = environments.export_entries(conn)
+    for entry in found:
+        sys.stdout.write(json.dumps(entry) + "\n")
     return 0
 
 
@@ -794,6 +818,7 @@ COMMANDS: dict[str, Command] = {
         "Delete your entries: --entry <id>, or --all.", _delete_mine, _delete_mine_arguments
     ),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
+    "export": Command("Print approved entries as JSON lines, rare environments coarser.", _export),
     "judge": Command(
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
         _judge,

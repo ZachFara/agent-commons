@@ -13,6 +13,7 @@ from commons.domain.injection import Cue, InjectionConfig, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
+from commons.service.environments import shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
@@ -66,7 +67,8 @@ def decide_injection(
     request = SearchRequest(cue.query, task_id, cue.environment, CANDIDATES)
     with conn.transaction():
         pushed = pushed_in_task(conn, task_id)
-        chosen = _choose(find_entries(conn, request), setting.min_score, pushed.entries, config)
+        hits = shared_hits(conn, find_entries(conn, request))  # MIT-970 k rule, as in search
+        chosen = _choose(hits, setting.min_score, pushed.entries, config)
         pushes = _fit(chosen, pushed.tokens, task_id, config)
         if not pushes:
             return None
