@@ -121,7 +121,7 @@ v0 (built; decision 0017): score = Bayesian success rate over credited attributi
 
 Attribution (**planned**, M3; decision `2026-12-19-MIT-941-layered-attribution`). Eight models, each writing its own verdict on a retrieval:
 
-- A. Event rule: injected while a check was failing, next edits touched its anchors, same check passed within a few turns.
+- A. Event rule: injected while a check was failing, next edits touched its anchors, same check passed within a few turns. Built (decision `2026-12-20-MIT-959-event-rule`): the hook client finds when an anchor was first touched, Stop judges it against the task's check runs (the recovery detector's check identity) and writes a credited `event_rule` verdict; `credited_verdicts` (migration 0038) gives each retrieval one credited verdict, the event rule's unless it is undecided or the diff check found none of the fix. Ranking still reads only the diff check; `commons report` shows where the two disagree.
 - B. Diff check: the entry's fix against the actual diff.
 - C. Randomized holdout: withhold 10 to 20% of confident matches and compare.
 - D. Counterfactual replay: fork with and without the entry, on a sample.

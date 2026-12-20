@@ -747,7 +747,7 @@ def hook_prompt_versions(conn: Connection) -> list[Row]:
 QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
 
 # Per querying path over 30 days (MIT-955). A firing is one task's rows written in one
-# transaction (one search, or one push). Verdicts count only credited attribution models.
+# transaction (one search, or one push). Verdicts count each retrieval's credited one (0038).
 # Net tokens saved: the mean task cost after a held-out retrieval minus the mean after an
 # injected one, times the injected retrievals with a cost; NULL until both sides have one.
 # The task cost already includes the injected text, so this is net of tokens_injected.
@@ -764,8 +764,7 @@ WITH r AS (
     SELECT r.path, count(*) FILTER (WHERE v.result = 'helpful') AS helpful,
            count(*) FILTER (WHERE v.result = 'harmful') AS harmful,
            count(*) FILTER (WHERE v.result = 'ignored') AS ignored
-    FROM r JOIN counted_attribution_verdicts v ON v.retrieval_id = r.id
-    WHERE v.used_for_credit GROUP BY r.path
+    FROM r JOIN credited_verdicts v ON v.retrieval_id = r.id GROUP BY r.path
 ), costs AS (
     SELECT r.path, round(
         (avg(o.tokens_in + o.tokens_out) FILTER (WHERE NOT r.injected)
@@ -788,6 +787,24 @@ ORDER BY p.n
 def path_report(conn: Connection) -> list[Row]:
     """Per querying path over 30 days: fired, injected, held out, tokens, verdicts, net tokens."""
     return _rows(conn, _PATH_REPORT, {"paths": list(QUERYING_PATHS)})
+
+
+# The event rule's verdicts (MIT-959) against the diff check's `used`, over 30 days: where
+# the two disagree (helpful or harmful with `used` no, ignored with `used` yes or partial).
+_EVENT_RULE_AGREEMENT = """
+SELECT v.result::text AS event_rule, coalesce(o.used::text, 'unknown') AS used,
+       count(*) AS retrievals
+FROM counted_attribution_verdicts v
+JOIN counted_retrievals r ON r.id = v.retrieval_id
+LEFT JOIN counted_outcomes o ON o.retrieval_id = v.retrieval_id
+WHERE v.attribution_model = 'event_rule' AND r.created_at > now() - interval '30 days'
+GROUP BY 1, 2 ORDER BY 1, 2
+"""
+
+
+def event_rule_agreement(conn: Connection) -> list[Row]:
+    """Count retrievals per event-rule result and diff-check `used`, over 30 days."""
+    return _rows(conn, _EVENT_RULE_AGREEMENT, {})
 
 
 def _rows(conn: Connection, query: str | sql.Composed, params: dict[str, Any]) -> list[Row]:

@@ -5,13 +5,15 @@ Everything that reads the user's machine (spool, transcript) is in `hook_client`
 """
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from uuid import UUID
 
 from commons.domain.errors import NotPermittedError
+from commons.domain.event_rule import judge
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import CaptureConfig, detect_recoveries
+from commons.domain.recoveries import CaptureConfig, TaskEvent, detect_recoveries
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
@@ -25,6 +27,7 @@ from commons.store.entries import approved_fixes
 from commons.store.models import model_id
 from commons.store.outcomes import (
     locked_outcome,
+    save_event_rule,
     save_outcome,
     save_survival,
     set_cost,
@@ -200,7 +203,10 @@ def finish_turn(
     used: dict[UUID, UseObservation],
     seen: TurnSeen | None = None,
 ) -> StopResult | None:
-    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945)."""
+    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
+
+    Also each retrieval's event-rule verdict (model A, MIT-959).
+    """
     turn = seen or TurnSeen()
     with conn.transaction():
         task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -216,8 +222,10 @@ def finish_turn(
             if (spent := turn.cost.get(item.retrieval_id)) is not None:
                 set_cost(conn, item.retrieval_id, spent)
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
+        history = task_history(conn, task_id)
+        _record_event_rule(conn, history, retrieved, used)
         if turn.capture.enabled:
-            found = detect_recoveries(task_history(conn, task_id), turn.capture)
+            found = detect_recoveries(history, turn.capture)
             save_recoveries(conn, task_id, found, excluded=test_traffic())
     return StopResult(
         task_id,
@@ -228,6 +236,27 @@ def finish_turn(
         searched=bool(retrieved),
         nudge=nudge,
     )
+
+
+def _record_event_rule(
+    conn: Connection,
+    history: list[TaskEvent],
+    retrieved: list[TaskRetrieval],
+    used: dict[UUID, UseObservation],
+) -> None:
+    """Judge each entry the agent saw by the event rule (model A), when the hook looked.
+
+    Each Stop judges again over the whole task, so a window still open now is decided later.
+    """
+    now = datetime.now(UTC)
+    for item in retrieved:
+        seen = used.get(item.retrieval_id)
+        if seen is None or not seen.anchors_checked or not item.injected or item.pointer_only:
+            continue
+        verdict = judge(
+            history, item.retrieved_at, seen.anchors_at, now, anchored=bool(item.anchors)
+        )
+        save_event_rule(conn, item.retrieval_id, verdict)
 
 
 def _turn_nudge(

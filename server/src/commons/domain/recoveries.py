@@ -168,9 +168,30 @@ def _segments(events: Sequence[TaskEvent]) -> Iterator[list[TaskEvent]]:
     yield segment
 
 
+@dataclass(frozen=True)
+class CheckRun:
+    """One command run as checks: each check it failed (True) or passed (False)."""
+
+    at: datetime
+    results: Mapping[Check, bool]
+    signature: str | None  # the error signature hash of its failure, if it has one
+
+
+def check_runs(events: Sequence[TaskEvent]) -> list[CheckRun]:
+    """Every command run in the events, oldest first, under the recoveries' check identity."""
+    tests = _tests(events)
+    runs = [_run(e, tests.get(e.data.get("at"), {})) for e in events if e.kind == "command_run"]
+    return [CheckRun(run.at, dict(_results(run)), run.signature) for run in runs]
+
+
+def _tests(events: Sequence[TaskEvent]) -> dict[object, Mapping[str, object]]:
+    """Test runs by the hook's time, which their command run shares."""
+    return {event.data.get("at"): event.data for event in events if event.kind == "test_run"}
+
+
 def _streams(events: list[TaskEvent]) -> dict[str | None, list[_Run | _Edit]]:
     """Each agent's runs and edits (None: the main agent), a test run joined to its command."""
-    tests = {event.data.get("at"): event.data for event in events if event.kind == "test_run"}
+    tests = _tests(events)
     streams: dict[str | None, list[_Run | _Edit]] = {}
     for event in events:
         agent = event.data.get("agent_id")

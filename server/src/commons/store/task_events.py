@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from commons.domain.anchors import Anchor
 from commons.domain.observations import TaskEventKind
 from commons.domain.outcomes import ObservedRun
 from commons.store.connection import Connection
@@ -63,6 +64,8 @@ class TaskRetrieval:
     quoted_change: str | None = None  # the agent's claim to check (model E)
     # only the SessionStart index or the Stop pointer named it: the agent never saw the entry
     pointer_only: bool = False
+    anchors: list[Anchor] = field(default_factory=list)  # what the fix points to (model A)
+    injected: bool = True  # false: held out, so the agent never saw it
 
 
 def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
@@ -73,7 +76,7 @@ def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
             "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported, "
             "o.evidence->'applied'->>'quoted_change' AS quoted_change, "
             "bool_and(r.path IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
-            "AS pointer_only "
+            "AS pointer_only, e.anchors, r.injected "
             "FROM retrievals r JOIN tasks t ON t.id = r.task_id AND t.reporter_id = r.reporter_id "
             "JOIN entries e ON e.id = r.entry_id "
             "LEFT JOIN outcomes o ON o.retrieval_id = r.id "
