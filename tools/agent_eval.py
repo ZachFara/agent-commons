@@ -350,6 +350,7 @@ def finished(transcripts: Path, condition: str, job: runner.Job) -> bool:
         and saved.get("skill", False) == job.skill
         and saved.get("arm", "commons") == job.arm  # results from before arms ran the commons
         and saved.get("capture", False) == job.capture
+        and saved.get("features", "") == job.features  # a config's variant edited, not renamed
     )
 
 

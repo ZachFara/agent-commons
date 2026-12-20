@@ -5,15 +5,20 @@ No session runs here: `arms` is replaced by a recorder.
 
 import argparse
 import json
-from dataclasses import replace
+import uuid
+from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import psycopg
 import pytest
 import tools.agent_eval
 from tools.eval import runner
 from tools.eval.scenarios import SCENARIOS
 
+import factories
 from commons.domain.injection import PUSH_PATHS
+from commons.store.tasks import start_task
 from test_eval_arms import result
 
 CONFIGS = Path(__file__).resolve().parents[2] / "docs" / "eval" / "configs"
@@ -111,7 +116,48 @@ def test_the_summary_counts_pushes_per_path_and_what_the_holdout_withheld() -> N
     shown = replace(base, path="failure", tokens=40)
     held = replace(base, path="failure", injected=False)
     searched = base
-    session = replace(result("commons", None), retrievals=[shown, held, searched], recoveries=1)
+    pulled = replace(base, path="mcp_get")  # a pull, after the push: not a push
+    session = replace(
+        result("commons", None), retrievals=[shown, held, searched, pulled], recoveries=1
+    )
 
     assert session.pushes() == " pushed=failure:1(40t) held=1 recoveries=1"
     assert "failure" in PUSH_PATHS
+
+
+def test_a_result_run_with_other_features_is_not_finished(tmp_path: Path) -> None:
+    """`--resume` reruns a session whose variant's features were edited under the same name."""
+    job = runner.Job(SCENARIOS["known-silent-rename"], 1, features='{"injection": {}}')
+    saved = asdict(replace(result("commons", None), features="{}", variant=job.variant))
+    name = runner.stem("c", job.scenario.name, job.index)
+    (tmp_path / f"{name}.json").write_text(json.dumps(saved), encoding="utf-8")
+
+    assert not tools.agent_eval.finished(tmp_path, "c", job)
+    assert tools.agent_eval.finished(tmp_path, "c", replace(job, features="{}"))
+
+
+def test_pushes_held_out_entries_and_recoveries_are_read_from_the_store(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry = factories.entry(db, reporter)
+    task = start_task(db, "eval-session", reporter, None)
+    assert task is not None
+    factories.retrieval(db, entry, reporter, task, path="failure", tokens_injected=40)
+    factories.retrieval(db, entry, reporter, task, path="failure", injected=False)
+    passed = datetime.now(UTC)
+    db.execute(
+        "INSERT INTO recoveries (task_id, check_kind, check_key_hash, matched_by, attempts, "
+        "first_failed_at, passed_at, command_length, flaky, searched, subagent, "
+        "capture_status) VALUES (%s, 'test', 'h', 'command_key', 2, %s, %s, 6, false, "
+        "false, false, 'pending')",
+        (task, passed - timedelta(minutes=5), passed),
+    )
+
+    found = runner.session_retrievals(db, {str(task)})
+
+    assert [(r.path, r.injected, r.tokens) for r in found] == [
+        ("failure", True, 40),
+        ("failure", False, None),
+    ]
+    assert runner.session_recoveries(db, {str(task), "not-a-uuid"}) == 1
+    assert runner.session_recoveries(db, {str(uuid.uuid4())}) == 0

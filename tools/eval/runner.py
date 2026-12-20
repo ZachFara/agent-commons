@@ -37,6 +37,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
+from commons.domain.injection import PUSH_PATHS
 from commons.privacy.secrets import redact
 from commons.service import agent_text, capture
 from commons.service.hook_install import commons_executable, commons_hooks
@@ -261,11 +262,12 @@ class Result:
         """Return what hooks pushed per path (tokens), what the holdout withheld, recoveries."""
         shown: Counter[str] = Counter()
         tokens: Counter[str] = Counter()
-        for r in self.retrievals:
-            if r.path != "search" and r.injected:
+        pushes = [r for r in self.retrievals if r.path in PUSH_PATHS]  # not pulls or fallback
+        for r in pushes:
+            if r.injected:
                 shown[r.path] += 1
                 tokens[r.path] += r.tokens or 0
-        held = sum(r.path != "search" and not r.injected for r in self.retrievals)
+        held = sum(not r.injected for r in pushes)
         paths = ",".join(f"{path}:{n}({tokens[path]}t)" for path, n in sorted(shown.items()))
         return f" pushed={paths or '-'} held={held} recoveries={self.recoveries}"
 
