@@ -56,7 +56,7 @@ server/tests/        tests
 scripts/             test-db.sh, snapshot.sh, restore.sh (see "Data isolation")
 tools/               repo tooling: check.py, check_structure.py, check_commit_msg.py, agent_hooks/
 .scratch/            gitignored; ALL throwaway scripts and experiments go here
-.agents/             gitignored hook state (owned-issues.txt, claimed-issues.txt); never committed
+.agents/             gitignored hook state (cairn-owned-issues.txt, claimed-issues.txt); never committed
 ```
 
 Files anywhere else fail the check. To add a top-level directory or root file, raise a
@@ -126,7 +126,7 @@ Decision records: `docs/decisions/2026-11-07-MIT-580-agent-orchestration.md`, an
   Cairn), `reviewer`.
 - **Guards** (`.claude/settings.json`; logic and tests in `tools/agent_hooks/`): `cairn_guard`
   lets agents create issues only in Commons with label By AI, change, label, link and comment
-  on only the issues they created (`.agents/owned-issues.txt`, kept by `record_issue`), and on
+  on only the issues they created (`.agents/cairn-owned-issues.txt`, kept by `record_issue`), and on
   Zach's tickets only set In Progress (which `record_issue` notes in
   `.agents/claimed-issues.txt`) and then comment; it denies every other Cairn write (delete,
   archive, bulk update, undo, `api_call`). Linear's MCP tools are denied outright.

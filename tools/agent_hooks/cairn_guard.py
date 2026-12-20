@@ -65,7 +65,7 @@ def check_update(arguments: dict[str, object], lists: Lists) -> str | None:
     if set(patch) == {"status_id"} and state.normalized(patch["status_id"]) in state.IN_PROGRESS:
         return None
     return (
-        f"{key.upper()} is not an agent-created issue (.agents/owned-issues.txt): on Zach's "
+        f"{key.upper()} is not an agent-created issue (.agents/cairn-owned-issues.txt): on Zach's "
         "tickets agents may only set status_id 'In Progress', nothing else"
     )
 

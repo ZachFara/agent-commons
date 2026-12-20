@@ -41,6 +41,20 @@ NEW_ISSUE: dict[str, object] = {
     "label_ids": ["By AI", "For AI"],
 }
 
+AGENT_TICKET = "MIT-601"  # an agent-created issue: owned once record_issue records it
+# Cairn's create_issue returns the new `Issue`; `id` is its number, `key` what agents use.
+ISSUE = {"id": 601, "key": AGENT_TICKET, "title": "t", "project_id": 13, "parent_id": 1}
+
+
+def created(response: object) -> dict[str, object]:
+    return cairn("create_issue", NEW_ISSUE, tool_response=response)
+
+
+def own_agent_ticket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record AGENT_TICKET as agent-created, the way an agent's create_issue does."""
+    assert run(record_issue.main, created(ISSUE), monkeypatch) == 0
+
+
 ALLOWED_CAIRN = [
     cairn("guide", {}),
     cairn("get_issue", {"key": COMMONS_ISSUE}),
@@ -49,14 +63,17 @@ ALLOWED_CAIRN = [
     cairn("create_issue", {**NEW_ISSUE, "title": "Question: which index?", "status_id": "Inbox"}),
     cairn("create_issue", {**NEW_ISSUE, "parent_id": 1, "status_id": "Next"}),
     cairn("create_issue", {"title": "t", "project_id": 13, "label_ids": [4]}),
-    cairn("update_issue", {"key": "MIT-580", "patch": {"status_id": "Done"}}),
-    cairn("update_issue", {"key": "mit-580", "patch": {"title": "t", "label_ids": ["by ai"]}}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": {"status_id": "Done"}}),
+    cairn(
+        "update_issue",
+        {"key": AGENT_TICKET.lower(), "patch": {"title": "t", "label_ids": ["by ai"]}},
+    ),
     cairn("update_issue", {"key": COMMONS_ISSUE, "patch": {"status_id": "In Progress"}}),
     cairn("update_issue", {"key": COMMONS_ISSUE, "patch": {"status_id": 3}}),
-    cairn("add_comment", {"key": "MIT-580", "body": "Blocked: tests need Docker"}),
+    cairn("add_comment", {"key": AGENT_TICKET, "body": "Blocked: tests need Docker"}),
     cairn("add_comment", {"key": "MIT-2", "body": "PR open: https://github.com/x/y/pull/1"}),
-    cairn("add_relation", {"from_key": "MIT-580", "to_key": COMMONS_ISSUE, "kind": "related"}),
-    cairn("label_add", {"key": "MIT-580", "label": "For AI"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "related"}),
+    cairn("label_add", {"key": AGENT_TICKET, "label": "For AI"}),
 ]
 
 DENIED_CAIRN = [
@@ -69,28 +86,28 @@ DENIED_CAIRN = [
         "update_issue", {"key": COMMONS_ISSUE, "patch": {"status_id": "In Progress", "title": "x"}}
     ),
     cairn("update_issue", {"key": COMMONS_ISSUE, "patch": {"label_ids": ["By AI"]}}),
-    cairn("update_issue", {"key": "MIT-580", "patch": {"project_id": "Cairn"}}),
-    cairn("update_issue", {"key": "MIT-580", "patch": {"label_ids": ["For AI"]}}),
-    cairn("update_issue", {"key": "MIT-580", "patch": "{}"}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": {"project_id": "Cairn"}}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": {"label_ids": ["For AI"]}}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": "{}"}),
     cairn("add_comment", {"key": COMMONS_ISSUE, "body": "hi"}),
     cairn("add_relation", {"from_key": COMMONS_ISSUE, "to_key": "MIT-3", "kind": "blocks"}),
     cairn("label_add", {"key": COMMONS_ISSUE, "label": "For AI"}),
     cairn("label_remove", {"key": COMMONS_ISSUE, "label": "For AI"}),
-    cairn("delete_issue", {"key": "MIT-580"}),
+    cairn("delete_issue", {"key": AGENT_TICKET}),
     cairn("archive_issue", {"key": COMMONS_ISSUE}),
-    cairn("move_issue", {"key": "MIT-580", "project": "Cairn"}),
+    cairn("move_issue", {"key": AGENT_TICKET, "project": "Cairn"}),
     cairn("bulk_update", {"keys": [COMMONS_ISSUE], "patch": {"status_id": "Done"}}),
     cairn("edit_comment", {"id": 1, "body": "edit"}),
     cairn("undo", {}),
     cairn("api_call", {"op": "delete_issue", "args": {"key": COMMONS_ISSUE}}),
-    cairn("get_issue", {"key": "MIT-580"}, agent_type="coder"),
+    cairn("get_issue", {"key": AGENT_TICKET}, agent_type="coder"),
 ]
 
 
 @pytest.fixture
-def claimed(state_dir: Path) -> None:
-    """MIT-2 is one of Zach's tickets an agent moved to In Progress."""
-    state_dir.mkdir()
+def claimed(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agents created AGENT_TICKET, and moved MIT-2 (one of Zach's tickets) to In Progress."""
+    own_agent_ticket(monkeypatch)
     (state_dir / "claimed-issues.txt").write_text("MIT-2\n", encoding="utf-8")
 
 
@@ -109,17 +126,27 @@ def test_cairn_guard_denies_with_a_reason(
     assert capsys.readouterr().err.startswith("Blocked: ")
 
 
-def test_owned_list_is_seeded(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    run(cairn_guard.main, cairn("update_issue", {"key": "MIT-580", "patch": {}}), monkeypatch)
-    assert (state_dir / "owned-issues.txt").read_text(encoding="utf-8") == "MIT-580\n"
+def test_linear_era_keys_stay_out_of_github_text(
+    state_dir: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_dir.mkdir()
+    (state_dir / "owned-issues.txt").write_text("MIT-580\n", encoding="utf-8")
+    assert bash("gh pr create --base main --title 'MIT-580: x' --body y", repo, monkeypatch) == 2
+    assert "MIT-580, which agents haven't created or claimed" in capsys.readouterr().err
 
 
-def created(response: object) -> dict[str, object]:
-    return cairn("create_issue", NEW_ISSUE, tool_response=response)
+def test_owned_list_starts_empty_and_ignores_the_linear_list(
+    state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Linear-era keys (and its seed, MIT-580) name unrelated tickets in Cairn.
+    state_dir.mkdir()
+    (state_dir / "owned-issues.txt").write_text("MIT-580\nMIT-601\n", encoding="utf-8")
+    for key in ("MIT-580", "MIT-601"):
+        update = cairn("update_issue", {"key": key, "patch": {"title": "x"}})
+        assert run(cairn_guard.main, update, monkeypatch) == 2
+    assert (state_dir / "cairn-owned-issues.txt").read_text(encoding="utf-8") == ""
 
 
-# Cairn's create_issue returns the new `Issue`; `id` is its number, `key` what agents use.
-ISSUE = {"id": 601, "key": "MIT-601", "title": "t", "project_id": 13, "parent_id": 1}
 RESPONSES = [
     [{"type": "text", "text": json.dumps(ISSUE)}],
     {"content": [{"type": "text", "text": json.dumps(ISSUE)}], "isError": False},
@@ -134,8 +161,8 @@ def test_record_issue_then_agents_may_update_it(
     response: object, state_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert run(record_issue.main, created(response), monkeypatch) == 0
-    owned = (state_dir / "owned-issues.txt").read_text(encoding="utf-8").split()
-    assert owned == ["MIT-580", "MIT-601"]
+    owned = (state_dir / "cairn-owned-issues.txt").read_text(encoding="utf-8").split()
+    assert owned == [AGENT_TICKET]
     update = cairn("update_issue", {"key": "MIT-601", "patch": {"status_id": "Done"}})
     assert run(cairn_guard.main, update, monkeypatch) == 0
 
@@ -147,8 +174,8 @@ def test_record_issue_ignores_repeats_and_other_updates(
     run(record_issue.main, created(ISSUE), monkeypatch)
     update = cairn("update_issue", {"key": "MIT-700", "patch": {"status_id": "Done"}})
     assert run(record_issue.main, update, monkeypatch) == 0
-    owned = (state_dir / "owned-issues.txt").read_text(encoding="utf-8").split()
-    assert owned == ["MIT-580", "MIT-601"]
+    owned = (state_dir / "cairn-owned-issues.txt").read_text(encoding="utf-8").split()
+    assert owned == [AGENT_TICKET]
     assert not (state_dir / "claimed-issues.txt").exists()
 
 
@@ -177,14 +204,11 @@ def test_record_issue_fails_loudly_on_an_unknown_shape(
 
 # ------------------------------------------------------------------------------ bash_guard
 
-AGENT_TICKET = "MIT-601"  # an agent-created issue: owned, so it may appear in GitHub text
-
 
 @pytest.fixture
-def agent_ticket(state_dir: Path) -> None:
-    """Own AGENT_TICKET besides the seed, as record_issue would after creating it."""
-    state_dir.mkdir()
-    (state_dir / "owned-issues.txt").write_text(f"MIT-580\n{AGENT_TICKET}\n", encoding="utf-8")
+def agent_ticket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Own AGENT_TICKET, so it may appear in GitHub text."""
+    own_agent_ticket(monkeypatch)
 
 
 @pytest.fixture
@@ -472,7 +496,7 @@ def test_bash_guard_denies_a_project_id_too(
         "git push origin 1a2b3c4d:refs/heads/final/queue-badge",
         "gh pr create --base main --head final/queue-badge --title x --body-file .scratch/x.md",
         # The base branch isn't linked; reading or switching to a branch writes nothing.
-        "gh pr create --base feature/MIT-575-queue-badge --head feat/MIT-580 --title x --body y",
+        f"gh pr create --base feature/MIT-575-queue-badge --head feat/{AGENT_TICKET} -t x -b y",
         "gh pr edit 12 --base feature/MIT-575-queue-badge",
         "gh pr merge 12 --squash --delete-branch",
         "git switch feature/MIT-575-queue-badge",
@@ -482,6 +506,7 @@ def test_bash_guard_denies_a_project_id_too(
         "git diff origin/main...origin/feature/MIT-575-queue-badge",
     ],
 )
+@pytest.mark.usefixtures("agent_ticket")
 def test_bash_guard_allows_final_branches_and_existing_bases(
     command: str, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

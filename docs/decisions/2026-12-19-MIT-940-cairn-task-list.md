@@ -23,12 +23,14 @@ Decision:
    - "Question: ..." tickets go to Inbox, labelled By AI, with a `related` relation to the
      ticket that raised them. Agents run `similar_issues` before filing anything (Cairn's
      `guide`).
-3. `cairn_guard` (was `linear_guard`, same file history) runs before every `mcp__cairn__*`
-   call. Reads pass. Agents may create issues only in Commons with label By AI; update,
-   label, link and comment on issues they created (`.agents/owned-issues.txt`, kept by
-   `record_issue`); on any other ticket only set status In Progress, which `record_issue`
-   notes in `.agents/claimed-issues.txt`, and comment on a claimed ticket. Every other write
-   is denied: delete, archive, move, bulk update, undo/redo, comment edits and `api_call`,
+3. `cairn_guard` replaces `linear_guard.py`; its history before this change sits under the
+   old path (`git log -- tools/agent_hooks/linear_guard.py`). It runs before every
+   `mcp__cairn__*` call. Reads pass. Agents may create issues only in Commons with label By
+   AI; update, label, link and comment on issues they created (`.agents/cairn-owned-issues.txt`,
+   kept by `record_issue`, which starts empty: the Linear-era `owned-issues.txt` is not read,
+   since Cairn numbers its keys separately and those keys name unrelated tickets); on any other
+   ticket only set status In Progress, which `record_issue` notes in
+   `.agents/claimed-issues.txt`, and comment on a claimed ticket. Every other write is denied: delete, archive, move, bulk update, undo/redo, comment edits and `api_call`,
    which reaches every Cairn operation. Coders get no Cairn access.
 4. `bash_guard` keeps its issue-key check: keys agents neither created nor claimed stay out
    of commit messages, PR text and branch names. A claimed ticket may name its coder branch

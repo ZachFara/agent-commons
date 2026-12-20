@@ -1,10 +1,12 @@
 """Local state the agent hooks share: the Cairn issues agents may write to.
 
 Two lists live in `.agents/` in the main checkout (found through git's common directory, so
-every worktree shares them), never committed. `owned-issues.txt` holds the issues agents
-created, which they may change freely. `claimed-issues.txt` holds the issues agents moved to
-In Progress (Zach's tickets they work on), which they may only comment on. `AGENTS_STATE_DIR`
-overrides the directory, which the tests use.
+every worktree shares them), never committed. `cairn-owned-issues.txt` holds the Cairn issues
+agents created, which they may change freely; it starts empty. The Linear-era
+`owned-issues.txt` is never read: Cairn numbers keys separately, so its keys name unrelated
+tickets. `claimed-issues.txt` holds the issues agents moved to In Progress (Zach's tickets
+they work on), which they may only comment on. `AGENTS_STATE_DIR` overrides the directory,
+which the tests use.
 """
 
 import json
@@ -17,7 +19,6 @@ from pathlib import Path
 
 # Cairn takes a status by name (any case) or id; these are In Progress's.
 IN_PROGRESS = frozenset({"in progress", "3"})
-SEED_ISSUES = ("MIT-580",)
 # Variables that point git at another repository. git sets them for its own hooks, so a
 # guard run inside a pre-commit check would otherwise read the wrong repository.
 GIT_REPO_VARIABLES = frozenset(
@@ -45,18 +46,18 @@ def state_dir() -> Path:
     return Path(common).parent / ".agents"
 
 
-def issue_list(name: str, seed: tuple[str, ...] = ()) -> Path:
-    """Return the list file `name` in the state directory, creating it with `seed` if missing."""
+def issue_list(name: str) -> Path:
+    """Return the list file `name` in the state directory, creating it empty if missing."""
     path = state_dir() / name
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(f"{issue}\n" for issue in seed), encoding="utf-8")
+        path.touch()
     return path
 
 
 def owned_path() -> Path:
-    """Return the owned-issues file (issues agents created), seeded if missing."""
-    return issue_list("owned-issues.txt", SEED_ISSUES)
+    """Return the owned-issues file (Cairn issues agents created)."""
+    return issue_list("cairn-owned-issues.txt")
 
 
 def claimed_path() -> Path:
@@ -71,7 +72,7 @@ def references(path: Path) -> frozenset[str]:
 
 
 def owned_issues() -> frozenset[str]:
-    """Return every issue agents created (keys, plus Linear UUIDs from before Cairn)."""
+    """Return every Cairn issue agents created."""
     return references(owned_path())
 
 

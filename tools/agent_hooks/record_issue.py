@@ -1,6 +1,6 @@
 """PostToolUse on Cairn's create_issue and update_issue: keep the agents' issue lists.
 
-cairn_guard lets agents change and comment on the issues in `.agents/owned-issues.txt`, so
+cairn_guard lets agents change and comment on the issues in `.agents/cairn-owned-issues.txt`, so
 every issue an agent creates is recorded there by key (MIT-123). An update that sets status
 In Progress claims the issue: its key goes to `.agents/claimed-issues.txt`, which allows
 comments on it and lets bash_guard pass its key in PR text.

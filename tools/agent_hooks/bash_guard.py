@@ -19,7 +19,7 @@ Denied (exit code 2, reason on stderr):
   `push` and `merge` too, whose hooks a config file may skip; `X+=`, `printf -v X`, `read X`
   and a `source`d file that sets one count as assignments.
 - a Cairn issue key agents haven't created or claimed (any `MIT-<n>`, or a `P-MIT-<n>` Linear
-  project reference, outside `.agents/owned-issues.txt` and `.agents/claimed-issues.txt`) in
+  project reference, outside `.agents/cairn-owned-issues.txt` and `.agents/claimed-issues.txt`) in
   GitHub-visible text: `git commit` messages (`-m`, `-F` files), `gh pr create|edit|merge`
   titles, bodies and body files, new branch names (`git switch -c`, `git checkout -b`, `git
   branch`, `git worktree add -b`), pushed refspecs and the head of `gh pr create` (`--head`,
