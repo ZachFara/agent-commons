@@ -170,6 +170,15 @@ def test_a_check_that_passes_after_a_prompt_is_not_abandoned() -> None:
     assert detect_episodes(task.events)[1] == []
 
 
+def test_a_narrower_command_passing_after_a_prompt_fixes_the_signature_too() -> None:
+    test_x = "tests/test_a.py::test_x"
+    task = Task().run("pytest tests/test_a.py", 1, tests=((test_x,), ()), signature="sig")
+    task.edit().run("pytest tests/test_a.py", 1, tests=((test_x,), ()), signature="sig")
+    task.prompt().edit().run(f"pytest {test_x}", 0, tests=((), (test_x,)))
+
+    assert detect_episodes(task.events)[1] == []
+
+
 def test_a_check_past_the_window_that_passes_later_is_not_abandoned() -> None:
     task = Task().run(SUITE, 1, signature="sig").edit().run(SUITE, 1, signature="sig")
     task.at(200).run(SUITE, 1, signature="sig").edit().run(SUITE, 1, signature="sig")

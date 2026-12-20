@@ -179,13 +179,12 @@ def detect_episodes(
                 for check, failed in _results(run) if isinstance(run, _Run) else []:
                     if not failed:
                         last_pass[check] = max(run.at, last_pass.get(check, run.at))
-    abandoned = [
-        item
-        for dropped, subagent in ended
-        for item in _abandoned(
-            [e for e in dropped if not _passed_later(e, last_pass)], config, subagent=subagent
-        )
-    ]
+    abandoned: list[Abandoned] = []
+    for dropped, subagent in ended:
+        # As in _apply: an episode sharing a failing run with one that passed later was fixed.
+        fixed = {at for e in dropped if _passed_later(e, last_pass) for at in e.failed_runs}
+        kept = [e for e in dropped if not e.failed_runs & fixed]
+        abandoned += _abandoned(kept, config, subagent=subagent)
     return (
         sorted(found, key=lambda recovery: recovery.passed_at),
         sorted(abandoned, key=lambda item: (item.first_failed_at, item.error_signature)),
