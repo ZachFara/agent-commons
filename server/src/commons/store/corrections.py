@@ -100,13 +100,15 @@ def mark_undone(conn: Connection, correction_id: UUID, by: str) -> None:
 
 
 def task_rows(conn: Connection, task_id: UUID) -> list[tuple[CorrectionTable, UUID]]:
-    """Return the task's retrievals, searches, doc lookups and recoveries that still count."""
+    """Return the task's retrievals, searches, doc lookups, recoveries and abandoned checks."""
     rows = conn.execute(
         "SELECT 'retrievals', id FROM retrievals WHERE task_id = %(t)s AND NOT excluded "
         "UNION ALL SELECT 'searches', id FROM searches WHERE task_id = %(t)s AND NOT excluded "
         "UNION ALL SELECT 'doc_lookups', id FROM doc_lookups "
         "WHERE task_id = %(t)s AND NOT excluded "
-        "UNION ALL SELECT 'recoveries', id FROM recoveries WHERE task_id = %(t)s AND NOT excluded",
+        "UNION ALL SELECT 'recoveries', id FROM recoveries WHERE task_id = %(t)s AND NOT excluded "
+        "UNION ALL SELECT 'abandoned_checks', id FROM abandoned_checks "
+        "WHERE task_id = %(t)s AND NOT excluded",
         {"t": task_id},
     ).fetchall()
     return [(table, row_id) for table, row_id in rows]

@@ -1,4 +1,4 @@
-"""Recoveries Stop detects from a task's events (MIT-945, migration 0025)."""
+"""Recoveries and abandoned checks Stop detects from a task's events (MIT-945, MIT-964)."""
 
 import hashlib
 from collections.abc import Iterable
@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from commons.domain.errors import NotFoundError
 from commons.domain.recoveries import (
+    Abandoned,
     CaptureConfig,
     CaptureStatus,
     CaptureWindow,
@@ -63,6 +64,46 @@ def save_recoveries(
                 excluded,
                 found.matcher_version,
             ),
+        )
+
+
+def save_abandoned(
+    conn: Connection, task_id: UUID, abandoned: list[Abandoned], *, excluded: bool
+) -> None:
+    """Make the task's abandoned checks exactly `abandoned` (Stop re-derives them every turn).
+
+    A row whose check has since passed is deleted; a kept row keeps its `excluded`, which a
+    correction may have set.
+    """
+    conn.execute(
+        "DELETE FROM abandoned_checks a WHERE a.task_id = %s AND NOT EXISTS ("
+        "SELECT 1 FROM unnest(%s::text[], %s::timestamptz[]) AS n (signature, first_failed_at) "
+        "WHERE n.signature = a.error_signature_hash AND n.first_failed_at = a.first_failed_at)",
+        (
+            task_id,
+            [item.error_signature for item in abandoned],
+            [item.first_failed_at for item in abandoned],
+        ),
+    )
+    with conn.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO abandoned_checks (task_id, error_signature_hash, attempts, "
+            "first_failed_at, last_failed_at, subagent, excluded) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (task_id, error_signature_hash, first_failed_at) DO UPDATE "
+            "SET attempts = excluded.attempts, last_failed_at = excluded.last_failed_at",
+            [
+                (
+                    task_id,
+                    item.error_signature,
+                    item.attempts,
+                    item.first_failed_at,
+                    item.last_failed_at,
+                    item.subagent,
+                    excluded,
+                )
+                for item in abandoned
+            ],
         )
 
 

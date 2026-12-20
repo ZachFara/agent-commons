@@ -52,5 +52,5 @@ def review(conn: Connection, request: ReviewRequest) -> ReviewResult:
 
 
 def pending(conn: Connection) -> list[PendingEntry]:
-    """Entries awaiting a human review, oldest first."""
+    """Entries awaiting a human review: hardest error signature first, then oldest."""
     return pending_entries(conn, PENDING_LIMIT)

@@ -19,7 +19,7 @@ from commons.domain.recoveries import (
     CaptureConfig,
     TaskEvent,
     capture_record,
-    detect_recoveries,
+    detect_episodes,
 )
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
@@ -45,7 +45,12 @@ from commons.store.outcomes import (
     set_used,
 )
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.recoveries import record_capture_config, save_recoveries, task_history
+from commons.store.recoveries import (
+    record_capture_config,
+    save_abandoned,
+    save_recoveries,
+    task_history,
+)
 from commons.store.reporters import hash_key
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
@@ -250,8 +255,9 @@ def finish_turn(
         history = task_history(conn, task_id)
         _record_event_rule(conn, history, retrieved, used)
         if turn.capture.enabled:
-            found = detect_recoveries(history, turn.capture)
+            found, abandoned = detect_episodes(history, turn.capture)
             save_recoveries(conn, task_id, found, excluded=test_traffic())
+            save_abandoned(conn, task_id, abandoned, excluded=test_traffic())
     return StopResult(
         task_id,
         # an entry only pointed at was never seen, so there is nothing to report on it
