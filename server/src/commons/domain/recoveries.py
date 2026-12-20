@@ -16,6 +16,8 @@ trigger capture without the agent deciding to propose. Over a task's events, in 
   (`agent_id` on its events) is tracked apart from the main agent and from the others.
 """
 
+import hashlib
+import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -50,6 +52,8 @@ class CaptureConfig:
     too. The rest is the capture fork (MIT-947), which only a local store starts: `trigger`
     (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a recovery
     needs to be forked, and the fork's model (None: the session's own, so its cache is reused).
+    `variants` (MIT-948) are the `capture.configs` a `capture.randomize` config assigns
+    sessions from; `for_session` picks one.
     """
 
     enabled: bool = True
@@ -59,6 +63,14 @@ class CaptureConfig:
     max_forks_per_day: int = 5
     min_attempts: int = 2
     model: str | None = None
+    variants: tuple["CaptureConfig", ...] = ()
+
+    def for_session(self, session_id: str) -> "CaptureConfig":
+        """Return the config this session runs under: one variant, the same on every call."""
+        if not self.variants:
+            return self
+        digest = hashlib.sha256(session_id.encode()).digest()
+        return self.variants[int.from_bytes(digest[:8]) % len(self.variants)]
 
     def detection(self) -> dict[str, object]:
         """Return the detection settings, which is all a hosted server is sent."""
@@ -67,6 +79,35 @@ class CaptureConfig:
             "min_failures": self.min_failures,
             "window_minutes": self.window_minutes,
         }
+
+
+# What a capture config records (MIT-948): named settings and our own version ids, never paths
+# or free text from a user's config. `capture_record` drops every other key.
+CAPTURE_RECORD_FIELDS = (
+    "min_failures",
+    "window_minutes",
+    "trigger_type",
+    "capture_prompt_version",
+    "checklist_version",
+    "matcher_version",
+    "error_signature_version",
+    "model",
+)
+# What one of `capture.configs` may set: only settings the record names, so variants differ
+# by hash.
+_VARIANT_KEYS = frozenset({"min_failures", "window_minutes", "trigger", "model"})
+MAX_VARIANTS = 20
+
+
+def capture_record(fields: Mapping[str, object]) -> dict[str, object]:
+    """Keep the allow-listed fields that are set, dropping unknown keys and None values."""
+    return {key: fields[key] for key in CAPTURE_RECORD_FIELDS if fields.get(key) is not None}
+
+
+def capture_record_hash(record: Mapping[str, object]) -> str:
+    """SHA-256 of the record's canonical JSON: key order never matters, every value does."""
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 _LIMITS = {
@@ -81,8 +122,12 @@ def capture_config(raw: object) -> CaptureConfig:
     """Parse a config's `capture` object over the defaults; InvalidInputError if malformed."""
     if raw is None:
         return CaptureConfig()
-    if not isinstance(raw, dict) or not set(raw) <= {"enabled", "trigger", "model", *_LIMITS}:
-        msg = f"capture must be an object with enabled, trigger, model, {', '.join(_LIMITS)}."
+    keys = {"enabled", "trigger", "model", "randomize", "configs", *_LIMITS}
+    if not isinstance(raw, dict) or not set(raw) <= keys:
+        msg = (
+            "capture must be an object with enabled, trigger, model, randomize, configs, "
+            f"{', '.join(_LIMITS)}."
+        )
         raise InvalidInputError(msg)
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
@@ -111,7 +156,30 @@ def capture_config(raw: object) -> CaptureConfig:
         counts["max_forks_per_day"],
         counts["min_attempts"],
         model,
+        _variants(raw),
     )
+
+
+def _variants(raw: dict[str, object]) -> tuple[CaptureConfig, ...]:
+    """Parse `capture.configs` when `capture.randomize` is true: each over the rest of `raw`."""
+    randomize = raw.get("randomize", False)
+    if not isinstance(randomize, bool):
+        msg = "capture.randomize must be true or false."
+        raise InvalidInputError(msg)
+    if not randomize:
+        return ()
+    configs = raw.get("configs")
+    if not isinstance(configs, list) or not 1 <= len(configs) <= MAX_VARIANTS:
+        msg = f"capture.configs must be a list of 1 to {MAX_VARIANTS} objects to randomize."
+        raise InvalidInputError(msg)
+    base = {key: value for key, value in raw.items() if key not in {"randomize", "configs"}}
+    variants = []
+    for variant in configs:
+        if not isinstance(variant, dict) or not set(variant) <= _VARIANT_KEYS:
+            msg = f"Each of capture.configs may set only {', '.join(sorted(_VARIANT_KEYS))}."
+            raise InvalidInputError(msg)
+        variants.append(capture_config(base | variant))
+    return tuple(variants)
 
 
 @dataclass(frozen=True)

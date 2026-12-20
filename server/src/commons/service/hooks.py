@@ -4,19 +4,21 @@ These run where the database is: in the hook process locally, on the server when
 Everything that reads the user's machine (spool, transcript) is in `hook_client`.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from uuid import UUID
 
+from commons.domain.commands import KEY_VERSION
 from commons.domain.errors import NotPermittedError
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import CaptureConfig, detect_recoveries
+from commons.domain.recoveries import CaptureConfig, capture_record, detect_recoveries
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
+from commons.privacy.error_signatures import NORMALIZER_VERSION
 from commons.privacy.test_ids import shared_test_run
-from commons.service.agent_text import TURN_NUDGES, turn_nudge_setting
+from commons.service.agent_text import TURN_NUDGES, capture_version, turn_nudge_setting
 from commons.service.identity import current_reporter, test_traffic
 from commons.service.ranking import rank, ranking_is_stale
 from commons.store.connection import Connection
@@ -32,7 +34,7 @@ from commons.store.outcomes import (
     set_used,
 )
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.recoveries import save_recoveries, task_history
+from commons.store.recoveries import record_capture_config, save_recoveries, task_history
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
     TaskRetrieval,
@@ -184,7 +186,8 @@ class TurnSeen:
     turns are recorded unpaired, as before. `cost` is what the task cost after each
     retrieval; a retrieval it leaves out keeps the cost it had (hooks that don't send it).
     `fixed_failing_command`: a command failed and later worked in this turn (MIT-652); only
-    the `commands` turn nudge reads it. `capture` is the client's capture config (MIT-945).
+    the `commands` turn nudge reads it. `capture` is the client's capture config (MIT-945),
+    already the session's variant when randomized (MIT-948).
     """
 
     paired: bool = True
@@ -216,6 +219,7 @@ def finish_turn(
             if (spent := turn.cost.get(item.retrieval_id)) is not None:
                 set_cost(conn, item.retrieval_id, spent)
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
+        record_capture_config(conn, task_id, capture_settings(turn.capture))
         if turn.capture.enabled:
             found = detect_recoveries(task_history(conn, task_id), turn.capture)
             save_recoveries(conn, task_id, found, excluded=test_traffic())
@@ -227,6 +231,25 @@ def finish_turn(
         fixed_test_ids=fixed_test_ids(runs),
         searched=bool(retrieved),
         nudge=nudge,
+    )
+
+
+def capture_settings(config: CaptureConfig) -> dict[str, object]:
+    """Return what the task records of its capture config (MIT-948): allow-listed fields only.
+
+    The checklist is part of the capture prompt, so both carry that prompt's version. A hosted
+    server records the versions of its own code and the detection settings the client sent.
+    """
+    prompt = capture_version().hash
+    return capture_record(
+        asdict(config)
+        | {
+            "trigger_type": config.trigger,
+            "capture_prompt_version": prompt,
+            "checklist_version": prompt,
+            "matcher_version": KEY_VERSION,
+            "error_signature_version": NORMALIZER_VERSION,
+        }
     )
 
 

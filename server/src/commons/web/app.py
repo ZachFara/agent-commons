@@ -484,6 +484,7 @@ def _overview_data(conn: Connection) -> dict[str, Any]:
         "buckets": insights.FUNNEL_BUCKETS,
         "approved_use": insights.approved_use(conn),
         "recovered": recovery_counts(conn, ACTIVITY_DAYS),
+        "capture_configs": insights.capture_configs(conn, ACTIVITY_DAYS),
         "recoveries": charts.stacked_bars(
             days,
             {

@@ -923,8 +923,8 @@ def _capture_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _capture(args: argparse.Namespace) -> int:
-    model = configured_capture().model
-    status = capture.run(connect, args.recovery_id, str(Path.cwd()), model=model)
+    config = configured_capture()
+    status = capture.run(connect, args.recovery_id, str(Path.cwd()), config=config)
     sys.stdout.write(f"capture {status}\n")
     return 0
 

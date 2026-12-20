@@ -177,13 +177,14 @@ class LocalBackend:
             seen = hooks.TurnSeen(
                 cost=cost,
                 fixed_failing_command=fixed_failing_command is True,
-                capture=configured_capture(),
+                capture=configured_capture().for_session(session_id),
             )
             return hooks.finish_turn(conn, session_id, model, used, seen)
 
-    def fork_recoveries(self, task_id: UUID, cwd: str | None) -> None:
-        """Start a capture fork for the task's new recoveries, if the config turns it on."""
-        capture.fork_at_stop(self._connection, task_id, cwd)
+    def fork_recoveries(self, task_id: UUID, session_id: str, cwd: str | None) -> None:
+        """Start a capture fork for the task's new recoveries, if the session's config says so."""
+        config = configured_capture().for_session(session_id)
+        capture.fork_at_stop(self._connection, task_id, cwd, config)
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
@@ -357,7 +358,7 @@ class RemoteBackend:
         if fixed_failing_command is not None:
             body["fixed_failing_command"] = fixed_failing_command
         # Servers before MIT-945 ignore it; only a local store forks, so the server gets detection.
-        body["capture"] = configured_capture().detection()
+        body["capture"] = configured_capture().for_session(session_id).detection()
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -733,7 +734,7 @@ def on_stop(
     }
     survival.remember(session_id, cwd, fixes)
     if result is not None and isinstance(backend, LocalBackend):
-        backend.fork_recoveries(result.task_id, cwd)
+        backend.fork_recoveries(result.task_id, session_id, cwd)
     return result
 
 

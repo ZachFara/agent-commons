@@ -156,6 +156,21 @@ fewest failed attempts worth a fork, and `model` sets the fork's model (default:
 own, which keeps its prompt cache). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
 
+Each session's capture settings are recorded on its task, as named fields and a hash (no paths
+or free text): `min_failures`, `window_minutes`, the trigger, `model`, and the versions of the
+capture prompt, the command matcher and the error signatures. A fork's entries carry the same
+record. To compare settings, let each session run under one of several, picked by its session
+id:
+
+```json
+"capture": {"trigger": "fork", "randomize": true,
+            "configs": [{"min_failures": 2}, {"min_failures": 3, "window_minutes": 30}]}
+```
+
+Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `trigger` and `model`
+over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
+approvals per config.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

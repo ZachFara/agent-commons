@@ -78,6 +78,8 @@ TABLES = {
         "source",
         "trigger_type",
         "capture_cost",
+        "capture_config",
+        "capture_config_hash",
     },
     "deletions": {"requested_by", "entry_ids"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
@@ -231,6 +233,8 @@ TABLES = {
         "privacy_mode",
         "last_stop_at",
         "hook_prompt_version_id",
+        "capture_config",
+        "capture_config_hash",
     },
     "ranking_snapshots": {
         "entry_id",
