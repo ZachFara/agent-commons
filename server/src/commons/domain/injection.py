@@ -18,6 +18,9 @@ RiskyMode = Literal["warn", "skip"]
 
 DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
 PROMPT_MIN_SCORE = 0.5  # a prompt is a weak cue, so only confident matches
+# The holdout (MIT-958) withholds this share of pushes; 0 turns it off, else 10% to 20%.
+HOLDOUT_RATE = 0.15
+HOLDOUT_RANGE = (0.10, 0.20)
 # Before an install or edit nothing has gone wrong yet, so these push less than on a failure.
 ACTION_MIN_SCORE = 0.4
 
@@ -49,6 +52,7 @@ class InjectionConfig:
     max_entries_per_injection: int = 2
     once_per_entry_per_session: bool = True
     risky: RiskyMode = "skip"
+    holdout_rate: float = HOLDOUT_RATE
     session_index_size: int = 3  # titles in the SessionStart index; 0 turns it off
 
 
@@ -58,6 +62,7 @@ _SETTINGS = frozenset(
         "max_entries_per_injection",
         "once_per_entry_per_session",
         "risky",
+        "holdout_rate",
         "session_index_size",
     }
 )
@@ -96,6 +101,7 @@ def injection_config(raw: object) -> InjectionConfig:
             raw.get("once_per_entry_per_session", default.once_per_entry_per_session),
         ),
         risky=cast("RiskyMode", risky),
+        holdout_rate=_holdout_rate(raw.get("holdout_rate", default.holdout_rate)),
         session_index_size=_count(raw, "session_index_size", default.session_index_size, 0),
     )
 
@@ -122,7 +128,18 @@ def stricter(client: InjectionConfig, server: InjectionConfig) -> InjectionConfi
         ),
         risky="skip" if "skip" in {client.risky, server.risky} else "warn",
         session_index_size=min(client.session_index_size, server.session_index_size),
+        holdout_rate=max(client.holdout_rate, server.holdout_rate),  # more withheld, less pushed
     )
+
+
+def _holdout_rate(value: object) -> float:
+    low, high = HOLDOUT_RANGE
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        value = -1
+    if value != 0 and not low <= value <= high:
+        msg = f"injection.holdout_rate must be 0 (off) or from {low} to {high}."
+        raise InvalidInputError(msg)
+    return float(value)
 
 
 def _path_config(path: str, value: object, default: PathConfig) -> PathConfig:
@@ -159,7 +176,8 @@ class Cue:
     `query` is matched the way `search` matches (error text, a package name, a prompt).
     `signature` is a failure's error signature hash: entries with that signature go first,
     and a session is pushed entries for it once, however often it fails (MIT-951).
-    `check` is the command key of the failing check that cued it, if one did.
+    `check` is the command key of the failing check that cued it, if one did. `error_type` is
+    the failure's, the only part of `query` a hosted server gets outside full_trace (MIT-994).
     """
 
     path: PushPath
@@ -167,6 +185,7 @@ class Cue:
     environment: dict[str, object] | None = None
     signature: str | None = None
     check: str | None = None
+    error_type: str | None = None
 
 
 def push_path(value: object) -> PushPath:

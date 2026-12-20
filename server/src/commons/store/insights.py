@@ -117,7 +117,7 @@ SELECT r.entry_id,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY o.tokens_in::bigint + o.tokens_out)
            FILTER (WHERE o.outcome <> ALL(%(success)s::outcome_kind[])) AS median_failure
 FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
-WHERE r.entry_id = ANY(%(ids)s) AND o.used IN ('yes', 'partial')
+WHERE r.entry_id = ANY(%(ids)s) AND r.injected AND o.used IN ('yes', 'partial')
   AND o.outcome NOT IN ('unknown', 'abandoned')
   AND o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL
 GROUP BY r.entry_id
@@ -126,7 +126,8 @@ GROUP BY r.entry_id
 # Every counted retrieval of an entry, by what came of it. The buckets add up: retrieved =
 # not_used + used_unknown + used, and used = worked + failed + no_result. A retrieval with no
 # counted outcome (none yet, or the outcome excluded) is used_unknown, like `used IS NULL`.
-# Worked and failed match `_DAILY` and `_COSTS`; no_result is `unknown` or `abandoned`.
+# Worked and failed match `_DAILY` and `_COSTS`; no_result is `unknown` or `abandoned`. Held-out
+# pushes are left out here and in `_COSTS`: the entry page shows them in the holdout card.
 _FUNNEL = """
 SELECT count(*) AS retrieved,
        count(*) FILTER (WHERE o.used = 'no') AS not_used,
@@ -140,7 +141,7 @@ SELECT count(*) AS retrieved,
        count(*) FILTER (WHERE o.used IN ('yes', 'partial')
            AND o.outcome IN ('unknown', 'abandoned')) AS no_result
 FROM counted_retrievals r LEFT JOIN counted_outcomes o ON o.retrieval_id = r.id
-WHERE r.entry_id = %(id)s
+WHERE r.entry_id = %(id)s AND r.injected
 """
 
 # The retrievals `r` that a search `s` returned. A retrieval has no search id: it is written
@@ -285,6 +286,37 @@ JOIN reporters rp ON rp.id = e.created_by
 WHERE e.status = 'approved' AND rp.pseudonym <> 'agent-commons-seed'
 GROUP BY m.name ORDER BY approved DESC, m.name
 """
+
+# Per capture config hash (MIT-948): its recoveries and forks by when the check passed, the
+# entries its forks proposed by when they were proposed. Deleted entries still count (0047).
+_CAPTURE_CONFIGS = """
+WITH recovered AS (
+    SELECT t.capture_config_hash AS hash, count(*) FILTER (WHERE NOT r.flaky) AS recoveries,
+           count(*) FILTER (WHERE r.capture_status IN ('forked', 'captured', 'declined', 'failed'))
+               AS forks
+    FROM counted_recoveries r JOIN tasks t ON t.id = r.task_id
+    WHERE t.capture_config_hash IS NOT NULL
+      AND r.passed_at > now() - make_interval(days => %(days)s)
+    GROUP BY 1),
+proposed AS (
+    SELECT capture_config_hash AS hash, count(*) AS proposals,
+           count(*) FILTER (WHERE status = 'approved') AS approved
+    FROM entries
+    WHERE capture_config_hash IS NOT NULL AND created_at > now() - make_interval(days => %(days)s)
+    GROUP BY 1)
+SELECT c.hash,
+       (SELECT t.capture_config FROM tasks t WHERE t.capture_config_hash = c.hash LIMIT 1)
+           AS config,
+       coalesce(recoveries, 0) AS recoveries, coalesce(forks, 0) AS forks,
+       coalesce(proposals, 0) AS proposals, coalesce(approved, 0) AS approved
+FROM (recovered FULL JOIN proposed USING (hash)) AS c
+ORDER BY 3 DESC, 5 DESC, 1
+"""
+
+
+def capture_configs(conn: Connection, days: int) -> list[Row]:
+    """Per capture config over `days` days: recoveries, forks, proposals, approved (MIT-948)."""
+    return _rows(conn, _CAPTURE_CONFIGS, {"days": days})
 
 
 def daily_activity(conn: Connection, days: int) -> list[Row]:
@@ -747,9 +779,10 @@ def hook_prompt_versions(conn: Connection) -> list[Row]:
 QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
 
 # Per querying path over 30 days (MIT-955). A firing is one task's rows written in one
-# transaction (one search, or one push). Verdicts count only credited attribution models.
-# Net tokens saved: the mean task cost after a held-out retrieval minus the mean after an
-# injected one, times the injected retrievals with a cost; NULL until both sides have one.
+# transaction (one search, or one push). Verdicts count each retrieval's credited one (0038).
+# Net tokens saved: the mean task cost after a held-out retrieval (its holdout check's tokens:
+# held-out rows have no counted outcome, MIT-991) minus the mean after an injected one (its
+# outcome's cost), times the injected retrievals with a cost; NULL until both sides have one.
 # The task cost already includes the injected text, so this is net of tokens_injected.
 # Attempts saved (MIT-964): a push with an error signature joins the task's episode on that
 # signature it fell in (a recovery, or an abandoned check: censored, so a lower bound). With
@@ -770,16 +803,17 @@ WITH r AS (
     SELECT r.path, count(*) FILTER (WHERE v.result = 'helpful') AS helpful,
            count(*) FILTER (WHERE v.result = 'harmful') AS harmful,
            count(*) FILTER (WHERE v.result = 'ignored') AS ignored
-    FROM r JOIN counted_attribution_verdicts v ON v.retrieval_id = r.id
-    WHERE v.used_for_credit GROUP BY r.path
+    FROM r JOIN credited_verdicts v ON v.retrieval_id = r.id GROUP BY r.path
 ), costs AS (
     SELECT r.path, round(
-        (avg(o.tokens_in + o.tokens_out) FILTER (WHERE NOT r.injected)
-         - avg(o.tokens_in + o.tokens_out) FILTER (WHERE r.injected))
-        * count(*) FILTER (WHERE r.injected)
+        (avg(v.tokens_after) FILTER (WHERE NOT r.injected)
+         - avg(o.tokens_in + o.tokens_out))
+        * count(o.tokens_in + o.tokens_out)
     )::bigint AS net_tokens
-    FROM r JOIN counted_outcomes o ON o.retrieval_id = r.id
-    WHERE o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL GROUP BY r.path
+    FROM r LEFT JOIN counted_outcomes o ON o.retrieval_id = r.id
+    LEFT JOIN counted_attribution_verdicts v
+        ON v.retrieval_id = r.id AND v.attribution_model = 'holdout'
+    GROUP BY r.path
 ), weighted AS (
     SELECT r.path, r.injected,
            coalesce(e.attempts, 1) * coalesce(d.difficulty / nullif(g.mean, 0), 1) AS attempts
@@ -822,6 +856,24 @@ def path_report(conn: Connection) -> list[Row]:
     return _rows(conn, _PATH_REPORT, {"paths": list(QUERYING_PATHS)})
 
 
+# The event rule's verdicts (MIT-959) against the diff check's `used`, over 30 days: where
+# the two disagree (helpful or harmful with `used` no, ignored with `used` yes or partial).
+_EVENT_RULE_AGREEMENT = """
+SELECT v.result::text AS event_rule, coalesce(o.used::text, 'unknown') AS used,
+       count(*) AS retrievals
+FROM counted_attribution_verdicts v
+JOIN counted_retrievals r ON r.id = v.retrieval_id
+LEFT JOIN counted_outcomes o ON o.retrieval_id = v.retrieval_id
+WHERE v.attribution_model = 'event_rule' AND r.created_at > now() - interval '30 days'
+GROUP BY 1, 2 ORDER BY 1, 2
+"""
+
+
+def event_rule_agreement(conn: Connection) -> list[Row]:
+    """Count retrievals per event-rule result and diff-check `used`, over 30 days."""
+    return _rows(conn, _EVENT_RULE_AGREEMENT, {})
+
+
 def _rows(conn: Connection, query: str | sql.Composed, params: dict[str, Any]) -> list[Row]:
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(query, params)
@@ -859,7 +911,7 @@ def failure_rates(conn: Connection, limit: int = 20) -> list[Row]:
         "SELECT e.id, e.symptom, e.human_reviewed, evidence.failures, evidence.successes, "
         "evidence.failures::float / (evidence.failures + evidence.successes) AS failure_rate, "
         "evidence.failing_reporters, evidence.last_failure "
-        "FROM entries e {evidence} WHERE e.status = 'approved' "
+        "FROM entries e {evidence} WHERE e.status = 'approved' AND e.deleted_at IS NULL "
         "ORDER BY failure_rate DESC, evidence.failures DESC, evidence.last_failure DESC "
         "LIMIT %(limit)s"
     ).format(evidence=FAILURE_EVIDENCE)
@@ -875,7 +927,8 @@ def duplicate_flags(conn: Connection) -> dict[UUID, list[Row]]:
         "o.fix, o.status::text AS status, (o.id = e.duplicate_of) AS linked "
         "FROM entries e, jsonb_array_elements(e.duplicate_candidates) c "
         "JOIN entries o ON o.id = (c->>'entry_id')::uuid "
-        "WHERE NOT e.human_reviewed ORDER BY score DESC",
+        "WHERE NOT e.human_reviewed AND e.deleted_at IS NULL AND o.deleted_at IS NULL "
+        "ORDER BY score DESC",
         {},
     )
     flags: dict[UUID, list[Row]] = {}
@@ -892,6 +945,6 @@ def distinct_entries(conn: Connection, entry_id: UUID) -> list[Row]:
         "FROM distinct_pairs p "
         "JOIN entries e ON e.id = CASE WHEN p.entry_a = %(id)s THEN p.entry_b ELSE p.entry_a END "
         + _LATEST_SNAPSHOT
-        + "WHERE %(id)s IN (p.entry_a, p.entry_b) ORDER BY p.created_at",
+        + "WHERE %(id)s IN (p.entry_a, p.entry_b) AND e.deleted_at IS NULL ORDER BY p.created_at",
         {"id": entry_id},
     )

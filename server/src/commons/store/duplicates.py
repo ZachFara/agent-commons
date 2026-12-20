@@ -42,10 +42,18 @@ def add_distinct_pair(conn: Connection, first: UUID, second: UUID, by: str) -> N
         )
 
 
-def add_alias(conn: Connection, entry_id: UUID, alias: str) -> None:
-    """Let search match the canonical entry by a merged duplicate's wording too."""
+def add_alias(conn: Connection, entry_id: UUID, alias: str, source: UUID) -> None:
+    """Let search match the canonical entry by a merged duplicate's wording too.
+
+    The source is recorded, so deleting it takes back only the wording it supplied (MIT-989).
+    """
     conn.execute(
         "UPDATE entries SET aliases = array_append(aliases, %s) "
         "WHERE id = %s AND NOT (%s = ANY(aliases))",
         (alias, entry_id, alias),
+    )
+    conn.execute(
+        "INSERT INTO alias_sources (canonical_id, source_entry_id, alias) VALUES (%s, %s, %s) "
+        "ON CONFLICT (canonical_id, source_entry_id, alias) DO NOTHING",
+        (entry_id, source, alias),
     )

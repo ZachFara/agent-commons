@@ -5,7 +5,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from commons.domain.entries import Proposal
+from commons.domain.entries import TRIGGER_OF_SOURCE, Proposal
 from commons.domain.errors import NotFoundError
 from commons.store.connection import Connection
 from commons.store.rows import returned_id
@@ -24,9 +24,9 @@ def insert_entry(
     """Insert a pending entry and return its id."""
     cursor = conn.execute(
         "INSERT INTO entries (symptom, environment, cause, fix, repro, domains, "
-        "failed_approaches, source, task_id, created_by, created_by_model, redaction_report, "
-        "prompt_version_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        "failed_approaches, source, trigger_type, task_id, created_by, created_by_model, "
+        "redaction_report, prompt_version_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (
             proposal.symptom,
             Jsonb(proposal.environment),
@@ -36,6 +36,7 @@ def insert_entry(
             list(proposal.domains),
             list(proposal.failed_approaches),
             proposal.source,
+            TRIGGER_OF_SOURCE[proposal.source],
             proposal.task_id,
             created_by,
             created_by_model,

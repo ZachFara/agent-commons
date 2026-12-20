@@ -7,19 +7,20 @@ directory and the hook exits 0 with no output.
 import json
 import logging
 import os
+import posixpath
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any, Literal, TextIO
 from uuid import UUID
 
-from commons.domain.commands import planned_install
+from commons.domain.commands import MAX_KEY_LENGTH, cut_words, planned_install
 from commons.domain.errors import NotInitializedError
 from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
 from commons.domain.survival import SurvivalVerdict
 from commons.privacy.redaction import scrub
-from commons.service import agent_text, hook_client, survival
+from commons.service import agent_text, capture, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
 from commons.service.identity import configured_injection, hosted_server, store_label
@@ -118,7 +119,8 @@ def _action_cue(payload: Payload) -> Cue | None:
     cue = None
     if tool == "Bash":
         planned = planned_install(str(tool_input.get("command", "")), project)
-        cue = None if planned is None else Cue("install", scrub(planned.key))
+        if planned is not None:  # scrubbed whole, then cut, so no secret is cut (MIT-983)
+            cue = Cue("install", cut_words(scrub(planned.key), MAX_KEY_LENGTH))
     elif tool in EDIT_TOOLS and (path := _text(tool_input.get("file_path"))):
         cue = Cue("edit", scrub(_repo_path(path, project)))
     libraries = hook_client.repo_libraries(project) if cue else None
@@ -126,11 +128,14 @@ def _action_cue(payload: Payload) -> Cue | None:
 
 
 def _repo_path(path: str, project: str | None) -> str:
-    """Return the file relative to the project; outside it only its name: no home path leaves."""
-    file = PurePosixPath(path)
-    if project and file.is_relative_to(project):
-        return str(file.relative_to(project))
-    return str(file) if not file.is_absolute() else file.name
+    """Return the file relative to the project; outside it only its name: no home path leaves.
+
+    Normalized first, so `<project>/../../Users/x` is outside it, and no `..` part is sent.
+    """
+    file = PurePosixPath(posixpath.normpath(path))
+    if project and file.is_relative_to(root := posixpath.normpath(project)):
+        return str(file.relative_to(root))
+    return file.name if file.is_absolute() or ".." in file.parts else str(file)
 
 
 # Claude Code drops a hook's additionalContext past this many characters.
@@ -320,7 +325,9 @@ HANDLERS: dict[str, Callable[[Payload], HookOutput]] = {
 
 
 def run_hook(event: str, stdin: TextIO, stdout: TextIO) -> int:
-    """Handle one hook event from stdin. Always returns 0."""
+    """Handle one hook event from stdin. Always returns 0; in a capture fork, does nothing."""
+    if capture.in_fork():  # the fork must not record, inject or fork again (MIT-947)
+        return 0
     _log_to_state_dir()
     try:
         output = HANDLERS[event](_read_payload(stdin))

@@ -8,6 +8,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from commons.store.connection import Connection
+from commons.store.search import _SEARCHABLE
 
 
 def known_packages(conn: Connection, names: Iterable[str]) -> set[str]:
@@ -16,6 +17,11 @@ def known_packages(conn: Connection, names: Iterable[str]) -> set[str]:
         "SELECT name FROM public_packages WHERE name = ANY(%s)", (list(names),)
     ).fetchall()
     return {row[0] for row in rows}
+
+
+def public_package_names(conn: Connection) -> list[str]:
+    """Return the whole public package list, for hooks to filter what they send (MIT-994)."""
+    return [row[0] for row in conn.execute("SELECT name FROM public_packages ORDER BY name")]
 
 
 def packages_refreshed_at(conn: Connection) -> datetime | None:
@@ -59,12 +65,17 @@ def reporters_per_environment(
     return [row[0] for row in rows]
 
 
+# What `commons export` shares: approved entries search can show, so never deleted ones or a
+# suspended reporter's (MIT-989).
+_EXPORTABLE = """
+SELECT e.id, e.created_at, e.symptom, e.environment, e.cause, e.fix, e.repro, e.domains
+FROM entries e WHERE e.status = 'approved' AND {searchable}
+ORDER BY e.created_at, e.id
+""".replace("{searchable}", _SEARCHABLE)
+
+
 def approved_entries(conn: Connection) -> list[dict[str, Any]]:
     """Return every approved entry's shareable fields, oldest first (for `commons export`)."""
     with conn.cursor(row_factory=dict_row) as cursor:
-        cursor.execute(
-            "SELECT id, created_at, symptom, environment, cause, fix, repro, domains "
-            "FROM entries WHERE status = 'approved' AND superseded_by IS NULL "
-            "ORDER BY created_at, id"
-        )
+        cursor.execute(_EXPORTABLE)
         return cursor.fetchall()

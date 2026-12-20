@@ -8,7 +8,7 @@ Usage:
   uv run python tools/agent_eval.py check [--on-host]     # scenarios fail then pass as designed
   uv run python tools/agent_eval.py run [--scenario NAME ...] [--runs N] [--model MODEL]
                                          [--condition NAME] [--no-hooks] [--concurrency N]
-                                         [--skill]
+                                         [--skill] [--capture]
   uv run python tools/agent_eval.py pulls [--path mcp|skill ...] [--scenario NAME ...] [--runs N]
                                            [--condition NAME]
   uv run python tools/agent_eval.py report [--condition NAME ...]
@@ -132,7 +132,7 @@ def run(args: argparse.Namespace) -> int:
     agent_text.resolve(args.variant)  # fail before starting sessions, not inside each one
     names = args.scenario or sorted(SCENARIOS)
     jobs = [
-        runner.Job(SCENARIOS[name], index, args.variant, skill=args.skill)
+        runner.Job(SCENARIOS[name], index, args.variant, skill=args.skill, capture=args.capture)
         for name in names
         for index in range(1, args.runs + 1)
     ]
@@ -275,6 +275,7 @@ def finished(transcripts: Path, condition: str, job: runner.Job) -> bool:
         and saved.get("model", "") in {job.model, ""}
         and saved.get("skill", False) == job.skill
         and saved.get("arm", "commons") == job.arm  # results from before arms ran the commons
+        and saved.get("capture", False) == job.capture
     )
 
 
@@ -504,6 +505,18 @@ def append_ledger(results: list[runner.Result]) -> None:
                 "flags": [asdict(flag) for flag in result.flags],
                 "task_ids": result.task_ids,
             }
+            if result.capture:  # the forks' outcomes beside the agent's own proposals (MIT-947)
+                line["captures"] = [
+                    {
+                        "status": c.status,
+                        "proposals": len(c.proposals),
+                        "good_proposals": sum(
+                            p.on_topic and p.cause_right and p.pinned for p in c.proposals
+                        ),
+                        "cost": c.cost,
+                    }
+                    for c in result.captures
+                ]
             ledger.write(json.dumps(line) + "\n")
 
 
@@ -1291,6 +1304,32 @@ def screen_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def run_options(parser: argparse.ArgumentParser) -> None:
+    """Add the `run` command's options."""
+    parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS))
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--condition", default="baseline")
+    parser.add_argument("--no-hooks", action="store_true")
+    parser.add_argument(
+        "--skill",
+        action="store_true",
+        help="Load client/plugin's skill (--plugin-dir), without the plugin's duplicate hooks.",
+    )
+    parser.add_argument(
+        "--resume", action="store_true", help="Skip sessions that already have a clean result."
+    )
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument(
+        "--variant", default="baseline", help="COMMONS_INSTRUCTIONS_VARIANT for the sessions."
+    )
+    parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="After each session, fork it at every recovery its hooks stored (MIT-947).",
+    )
+
+
 def pulls_options(parser: argparse.ArgumentParser) -> None:
     """Add the `pulls` command's options."""
     parser.add_argument("--path", action="append", choices=sorted(PULL_PATHS))
@@ -1320,24 +1359,7 @@ def main() -> int:
         action="store_true",
         help="Run GitHub tasks' install and tests on this machine, as you, not in containers.",
     )
-    run_parser = commands.add_parser("run")
-    run_parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS))
-    run_parser.add_argument("--runs", type=int, default=1)
-    run_parser.add_argument("--model", default="sonnet")
-    run_parser.add_argument("--condition", default="baseline")
-    run_parser.add_argument("--no-hooks", action="store_true")
-    run_parser.add_argument(
-        "--skill",
-        action="store_true",
-        help="Load client/plugin's skill (--plugin-dir), without the plugin's duplicate hooks.",
-    )
-    run_parser.add_argument(
-        "--resume", action="store_true", help="Skip sessions that already have a clean result."
-    )
-    run_parser.add_argument("--concurrency", type=int, default=4)
-    run_parser.add_argument(
-        "--variant", default="baseline", help="COMMONS_INSTRUCTIONS_VARIANT for the sessions."
-    )
+    run_options(commands.add_parser("run"))
     pulls_options(
         commands.add_parser(
             "pulls", help="Known-entry scenarios with one pull path on and no hooks, per path."

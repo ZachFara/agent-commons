@@ -4,20 +4,31 @@ These run where the database is: in the hook process locally, on the server when
 Everything that reads the user's machine (spool, transcript) is in `hook_client`.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from uuid import UUID
 
+from commons.domain.commands import KEY_VERSION
 from commons.domain.errors import NotPermittedError
+from commons.domain.event_rule import judge
+from commons.domain.holdout import holdout_check
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import CaptureConfig, detect_episodes
+from commons.domain.recoveries import (
+    CaptureConfig,
+    TaskEvent,
+    capture_record,
+    detect_episodes,
+)
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
+from commons.privacy.command_runs import shared_command_run
 from commons.privacy.doc_lookup_log import doc_lookup_record
+from commons.privacy.error_signatures import NORMALIZER_VERSION, shared_signature
 from commons.privacy.test_ids import shared_test_run
-from commons.service.agent_text import TURN_NUDGES, turn_nudge_setting
-from commons.service.identity import current_reporter, test_traffic
+from commons.service.agent_text import TURN_NUDGES, capture_version, turn_nudge_setting
+from commons.service.identity import current_reporter, is_hosted, test_traffic
 from commons.service.ranking import rank, ranking_is_stale
 from commons.store.connection import Connection
 from commons.store.doc_lookups import record_doc_lookup
@@ -25,6 +36,8 @@ from commons.store.entries import approved_fixes
 from commons.store.models import model_id
 from commons.store.outcomes import (
     locked_outcome,
+    save_event_rule,
+    save_holdout_check,
     save_outcome,
     save_survival,
     set_cost,
@@ -32,7 +45,13 @@ from commons.store.outcomes import (
     set_used,
 )
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.recoveries import save_abandoned, save_recoveries, task_history
+from commons.store.recoveries import (
+    record_capture_config,
+    save_abandoned,
+    save_recoveries,
+    task_history,
+)
+from commons.store.reporters import hash_key
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
     TaskRetrieval,
@@ -80,30 +99,32 @@ def record_tool_use(
 ) -> None:
     """Store derived observations of one tool call; ignore sessions we have no task for.
 
-    A command run's description is the agent's own words: kept only in full_trace.
+    Test ids and command keys are kept as the task's privacy mode allows, whatever the client
+    sent (MIT-983): outside full_trace as hashes keyed with the reporter's secret, unless the
+    client already keyed them. A command run's description is the agent's own words: it and
+    its hash are kept only in full_trace.
     """
     with conn.transaction():
         reporter = current_reporter(conn)
         task_id = task_for_session(conn, session_id, reporter)
         if task_id is None:
             return
+        mode = privacy_mode(conn, reporter, task_id)
         if test_run is not None:
-            mode = privacy_mode(conn, reporter, task_id)
-            add_task_event(conn, task_id, "test_run", shared_test_run(test_run, mode))
+            shared = shared_test_run(test_run, mode, hash_key(conn, reporter))
+            # A hosted store keeps a signature as the mode lets it leave, from older clients too.
+            if is_hosted() and isinstance(found := shared.get("error_signature"), dict):
+                shared["error_signature"] = shared_signature(found, mode)
+            add_task_event(conn, task_id, "test_run", shared)
         if file_change is not None:
             add_task_event(conn, task_id, "file_change", file_change)
         if doc_lookup is not None:
-            mode = privacy_mode(conn, reporter, task_id)
             record = doc_lookup_record(doc_lookup, task_id, mode)
             # A test key's lookups never count (decision 0030).
             record_doc_lookup(conn, record, reporter, excluded=test_traffic())
         if command_run is not None:
-            if (
-                "description" in command_run
-                and privacy_mode(conn, reporter, task_id) != "full_trace"
-            ):
-                command_run = {k: v for k, v in command_run.items() if k != "description"}
-            add_task_event(conn, task_id, "command_run", command_run)
+            shared = shared_command_run(command_run, mode, hash_key(conn, reporter))
+            add_task_event(conn, task_id, "command_run", shared)
 
 
 def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
@@ -184,7 +205,8 @@ class TurnSeen:
     turns are recorded unpaired, as before. `cost` is what the task cost after each
     retrieval; a retrieval it leaves out keeps the cost it had (hooks that don't send it).
     `fixed_failing_command`: a command failed and later worked in this turn (MIT-652); only
-    the `commands` turn nudge reads it. `capture` is the client's capture config (MIT-945).
+    the `commands` turn nudge reads it. `capture` is the client's capture config (MIT-945),
+    already the session's variant when randomized (MIT-948).
     """
 
     paired: bool = True
@@ -200,7 +222,12 @@ def finish_turn(
     used: dict[UUID, UseObservation],
     seen: TurnSeen | None = None,
 ) -> StopResult | None:
-    """Record the model, `used`, observed outcomes (decision 0016), recoveries (MIT-945)."""
+    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
+
+    Every push the holdout drew for gets its holdout check (MIT-958); a held-out push gets
+    only that, no outcome, `used` or cost (MIT-991). Only shown entries are asked about. Also
+    each shown retrieval's event-rule verdict (model A, MIT-959).
+    """
     turn = seen or TurnSeen()
     with conn.transaction():
         task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -211,24 +238,74 @@ def finish_turn(
         runs = test_runs(conn, task_id)
         retrieved = task_retrievals(conn, task_id)
         for item in retrieved:
-            observed = used.get(item.retrieval_id, UseObservation(None))
-            _record_observation(conn, item, runs, observed, paired=turn.paired)
-            if (spent := turn.cost.get(item.retrieval_id)) is not None:
-                set_cost(conn, item.retrieval_id, spent)
+            spent = turn.cost.get(item.retrieval_id)
+            # a held-out entry was never shown, so it gets no outcome to rank it by (MIT-991)
+            if item.injected:
+                observed = used.get(item.retrieval_id, UseObservation(None))
+                _record_observation(conn, item, runs, observed, paired=turn.paired)
+                if spent is not None:
+                    set_cost(conn, item.retrieval_id, spent)
+            if item.holdout_rate is not None:
+                tokens = None if spent is None else spent.tokens_in + spent.tokens_out
+                check = holdout_check(runs, item.retrieved_at, tokens)
+                save_holdout_check(conn, item.retrieval_id, check)
+        shown = [item for item in retrieved if item.injected]
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
+        record_capture_config(conn, task_id, capture_settings(turn.capture))
+        history = task_history(conn, task_id)
+        _record_event_rule(conn, history, retrieved, used)
         if turn.capture.enabled:
-            found, abandoned = detect_episodes(task_history(conn, task_id), turn.capture)
+            found, abandoned = detect_episodes(history, turn.capture)
             save_recoveries(conn, task_id, found, excluded=test_traffic())
             save_abandoned(conn, task_id, abandoned, excluded=test_traffic())
     return StopResult(
         task_id,
         # an entry only pointed at was never seen, so there is nothing to report on it
-        [item.entry_id for item in retrieved if not item.reported and not item.pointer_only],
+        [item.entry_id for item in shown if not item.reported and not item.pointer_only],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
-        searched=bool(retrieved),
+        searched=bool(shown),
         nudge=nudge,
     )
+
+
+def capture_settings(config: CaptureConfig) -> dict[str, object]:
+    """Return what the task records of its capture config (MIT-948): allow-listed fields only.
+
+    The checklist is part of the capture prompt, so both carry that prompt's version. A hosted
+    server records the versions of its own code and the detection settings the client sent.
+    """
+    prompt = capture_version().hash
+    return capture_record(
+        asdict(config)
+        | {
+            "trigger_type": config.trigger,
+            "capture_prompt_version": prompt,
+            "checklist_version": prompt,
+            "matcher_version": KEY_VERSION,
+            "error_signature_version": NORMALIZER_VERSION,
+        }
+    )
+
+
+def _record_event_rule(
+    conn: Connection,
+    history: list[TaskEvent],
+    retrieved: list[TaskRetrieval],
+    used: dict[UUID, UseObservation],
+) -> None:
+    """Judge each entry the agent saw by the event rule (model A), when the hook looked.
+
+    Each Stop judges again over the whole task, so a window still open now is decided later.
+    """
+    now = datetime.now(UTC)
+    for item in retrieved:
+        seen = used.get(item.retrieval_id)
+        # a held-out row is the counterfactual arm: only the shown retrieval is credited
+        if not item.injected or seen is None or not seen.anchors_checked or item.shown_at is None:
+            continue
+        verdict = judge(history, item.shown_at, seen.anchors_at, now, anchored=bool(item.anchors))
+        save_event_rule(conn, item.retrieval_id, verdict)
 
 
 def _turn_nudge(

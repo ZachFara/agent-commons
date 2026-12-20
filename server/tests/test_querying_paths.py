@@ -124,7 +124,7 @@ def test_replay_reports_where_each_path_would_fire_and_logs_nothing(
         ],
     )
     before = db.execute("SELECT count(*) FROM retrievals").fetchone()
-    config = InjectionConfig()
+    config = InjectionConfig(holdout_rate=0.0)
     with_prompts = replace(
         config, paths={**config.paths, "prompt": PathConfig(enabled=True, min_score=0.3)}
     )
@@ -156,7 +156,11 @@ def only_this_tests_rows(db: psycopg.Connection) -> None:
 def pushed(
     db: psycopg.Connection, reporter: uuid.UUID, path: str, *, injected: bool, tokens: int
 ) -> uuid.UUID:
-    """A push of a fresh entry with a used outcome costing `tokens`; return the retrieval id."""
+    """A push of a fresh entry costing `tokens` after it; return the retrieval id.
+
+    A shown push's cost is its outcome's; a held-out push's outcome never counts (MIT-991), so
+    its cost is its holdout check's.
+    """
     entry_id = factories.entry(db, reporter)
     outcome_id = factories.outcome(db, entry_id, reporter, tokens=(tokens, 0))
     row = db.execute(
@@ -166,6 +170,12 @@ def pushed(
     ).fetchone()
     assert row is not None
     retrieval_id: uuid.UUID = row[0]
+    if not injected:
+        db.execute(
+            "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
+            "tokens_after, used_for_credit) VALUES (%s, 'holdout', 'test', %s, false)",
+            (retrieval_id, tokens),
+        )
     return retrieval_id
 
 
@@ -173,12 +183,15 @@ def seed_paths(db: psycopg.Connection, reporter: uuid.UUID) -> None:
     """failure: two injected (1,000 and 3,000 tokens after), one held out (10,000 after)."""
     only_this_tests_rows(db)
     pushed(db, reporter, "failure", injected=True, tokens=1000)
-    pushed(db, reporter, "failure", injected=True, tokens=3000)
+    harmed = pushed(db, reporter, "failure", injected=True, tokens=3000)
     held = pushed(db, reporter, "failure", injected=False, tokens=10000)
-    # A credited harmful verdict on the held-out row; uncredited ones never count.
+    # A credited harmful verdict on a shown row; uncredited verdicts never count. The held-out
+    # row's verdict, written while it was still injected, is saved again: a held-out row's
+    # verdicts are never credited (MIT-958).
     db.execute(
-        "UPDATE attribution_verdicts SET result = 'harmful' WHERE retrieval_id = %s", (held,)
+        "UPDATE attribution_verdicts SET result = 'harmful' WHERE retrieval_id = %s", (harmed,)
     )
+    db.execute("UPDATE attribution_verdicts SET result = result WHERE retrieval_id = %s", (held,))
     db.execute(
         "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
         "result, used_for_credit) VALUES (%s, 'llm_judge', 'test', 'helpful', false)",
@@ -203,7 +216,7 @@ def test_the_report_counts_each_path_with_credited_verdicts_and_net_tokens(
     assert (failure["fired"], failure["injected"], failure["held_out"]) == (3, 2, 1)
     assert failure["tokens_injected"] == 100  # held-out rows inject nothing
     # The factory's outcome is tests_passed and used: diff_check, credited, says helpful.
-    assert (failure["helpful"], failure["harmful"], failure["ignored"]) == (2, 1, 0)
+    assert (failure["helpful"], failure["harmful"], failure["ignored"]) == (1, 1, 0)
     assert failure["net_tokens"] == (10000 - 2000) * 2
     assert paths["install"]["net_tokens"] is None  # nothing held out to compare with
     assert paths["subagent"]["fired"] == 0
@@ -254,7 +267,7 @@ def test_the_dashboard_shows_the_querying_paths(
     assert 'href="/paths" class="active"' in page
     assert (
         '<td class="mono">failure</td><td class="num">3</td><td class="num">2</td>'
-        '<td class="num">1</td> <td class="num">100</td><td class="num">2</td>'
+        '<td class="num">1</td> <td class="num">100</td><td class="num">1</td>'
         '<td class="num">1</td><td class="num">0</td> <td class="num">16000</td>'
     ) in page
     assert '<td class="mono">install</td>' in page

@@ -4,14 +4,15 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from commons.cli import onboarding
 from commons.cli.hooks import HANDLERS, run_hook, send_survival
+from commons.domain.agreement import LABELS
 from commons.domain.corrections import (
     CORRECTION_FIELDS,
     CORRECTION_TABLES,
@@ -28,14 +29,18 @@ from commons.domain.errors import (
     RateLimitedError,
     StoreUnavailableError,
 )
+from commons.domain.holdout import Comparison
 from commons.domain.injection import PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
+from commons.domain.outcomes import DECISIVE_RESULTS
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
 from commons.service import (
+    agreement,
     anchors,
+    capture,
     contributors,
     corrections,
     decay,
@@ -43,11 +48,13 @@ from commons.service import (
     doctor,
     environments,
     fallback,
+    holdout,
     judge,
     keys,
     purges,
     ranking,
     relevance,
+    replay,
     rescan,
     retention,
     reviews,
@@ -67,7 +74,9 @@ from commons.service.hook_install import (
 from commons.service.identity import (
     acting_as,
     active_store,
+    configured_capture,
     configured_injection,
+    configured_replay,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -178,6 +187,11 @@ def _status(_args: argparse.Namespace) -> int:
     )
     flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
     lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
+    if unheld := result.pushes_without_holdout_30d:
+        lines.append(
+            f"holdout OFF for {unheld} push{'' if unheld == 1 else 'es'} in the last 30 days "
+            "(injection.holdout_rate = 0): they can't show whether entries help"
+        )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
@@ -187,6 +201,12 @@ def _share(share: float | None) -> str:
 
 
 def _report_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "section",
+        nargs="?",
+        choices=["attribution"],
+        help="attribution: how far each attribution model agrees with the holdout and replay.",
+    )
     parser.add_argument(
         "--json", action="store_true", help="Print only the per-path figures, as JSON."
     )
@@ -204,9 +224,12 @@ _PATH_COLUMNS = (
 
 
 def _report(args: argparse.Namespace) -> int:
+    if args.section == "attribution":
+        return _attribution_report(json_output=args.json)
     with connect() as conn:
         paths = insights.path_report(conn)
         flags = decay.decay_flags(conn)
+        agreement = insights.event_rule_agreement(conn)
     if args.json:  # read by cost-lens; the shape is in docs/decisions/*-MIT-955-*.md
         sys.stdout.write(json.dumps({"window_days": 30, "paths": paths}, indent=1) + "\n")
         return 0
@@ -223,6 +246,7 @@ def _report(args: argparse.Namespace) -> int:
             + "".join(f"{value:>16}" for value in optional)
         )
     sys.stdout.write("\n")
+    _write_agreement(agreement)
     sys.stdout.write(
         "entries flagged as decaying (advice only; retire from the dashboard):\n"
         if flags
@@ -235,6 +259,54 @@ def _report(args: argparse.Namespace) -> int:
             f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
         )
     return 0
+
+
+def _attribution_report(*, json_output: bool) -> int:
+    """Print each attribution model's agreement with replay and the holdout (MIT-963)."""
+    if json_output:
+        msg = "--json prints the per-path figures; leave it off with `attribution`."
+        raise InvalidInputError(msg)
+    with connect() as conn:
+        rows = agreement.attribution_report(conn)
+    sys.stdout.write(
+        "attribution models against replay (per retrieval) and the holdout (per entry).\n"
+        "Recommendations are advice under the rule in the layered-attribution record;\n"
+        "nothing here changes used_for_credit.\n"
+    )
+    for row in rows:
+        name = row.model if row.family is None else f"  {row.model}, {row.family}"
+        sys.stdout.write(f"\n{name}: {row.recommendation}\n")
+        for reference, found, unit, labels in (
+            ("replay", row.replay, "retrievals", LABELS),
+            ("holdout", row.holdout, "entries", DECISIVE_RESULTS),
+        ):
+            kappa = found.kappa()
+            shown = "n/a" if kappa is None else f"{kappa:.2f}"
+            sys.stdout.write(f"  against {reference}: {found.n} {unit}, kappa {shown}\n")
+            if found.n:
+                sys.stdout.write(
+                    f"    {'model / ' + reference:<18}{''.join(f'{t:>9}' for t in labels)}\n"
+                )
+                for mine in labels:
+                    cells = "".join(f"{found.pairs.get((mine, t), 0):>9}" for t in labels)
+                    sys.stdout.write(f"    {mine:<18}{cells}\n")
+    return 0
+
+
+def _write_agreement(rows: list[dict[str, Any]]) -> None:
+    """Print the event rule's verdicts against the diff check's `used` (MIT-959)."""
+    if not rows:
+        sys.stdout.write("event rule against the diff check, last 30 days: no verdicts\n")
+        return
+    sys.stdout.write("event rule against the diff check's used, last 30 days (retrievals):\n")
+    for row in rows:
+        disagree = (row["event_rule"] in {"helpful", "harmful"} and row["used"] == "no") or (
+            row["event_rule"] == "ignored" and row["used"] in {"yes", "partial"}
+        )
+        mark = "  disagree" if disagree else ""
+        sys.stdout.write(
+            f"  {row['event_rule']:<8} used {row['used']:<8}{row['retrievals']:>8}{mark}\n"
+        )
 
 
 def _admin_arguments(parser: argparse.ArgumentParser) -> None:
@@ -649,7 +721,8 @@ def _inject_arguments(parser: argparse.ArgumentParser) -> None:
 def _inject(args: argparse.Namespace) -> int:
     environment = {"language": args.language} if args.language else None
     cue = Cue(push_path(args.path), args.query, environment)
-    config = configured_injection()
+    # The holdout is off here: a preview shows what the path would push, not this task's draw.
+    config = replace(configured_injection(), holdout_rate=0.0)
     # A fresh task, rolled back: what a session's first push would show, and nothing logged.
     with connect() as conn, conn.transaction(force_rollback=True):
         injection = injection_service.decide_injection(conn, uuid4(), cue, config)
@@ -658,6 +731,15 @@ def _inject(args: argparse.Namespace) -> int:
         return 0
     sys.stdout.write(f"{injection.text}\npreview only, no retrieval logged\n")
     return 0
+
+
+def _holdout_line(compared: Comparison) -> str:
+    """Compare tests passing after pushes that showed the entry and pushes that withheld it."""
+    shown, held = compared.shown, compared.held_out
+    arms = f"passed {shown.successes}/{shown.n} shown, {held.successes}/{held.n} held out"
+    if (estimate := compared.estimate) is None:
+        return f"{arms}; too few to estimate"
+    return f"{arms}; effect {estimate.effect:+.0%} ({estimate.low:+.0%} to {estimate.high:+.0%})"
 
 
 def _fallback_arguments(parser: argparse.ArgumentParser) -> None:
@@ -721,6 +803,7 @@ def _show_arguments(parser: argparse.ArgumentParser) -> None:
 def _show(args: argparse.Namespace) -> int:
     with connect() as conn:
         entry = insights.entry(conn, args.entry_id)
+        compared = holdout.entry_comparison(conn, args.entry_id)
     if entry is None:
         msg = f"No entry {args.entry_id}."
         raise NotFoundError(msg)
@@ -738,6 +821,7 @@ def _show(args: argparse.Namespace) -> int:
         f"  fix:         {entry['fix']}",
         f"  environment: {entry['environment']}",
         f"  domains:     {', '.join(entry['domains'])}",
+        f"  holdout:     {_holdout_line(compared)}",
     ]
     if entry["repro"]:
         lines.insert(6, f"  repro:       {entry['repro']}")
@@ -923,6 +1007,46 @@ def _judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _capture_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="capture_action", required=True)
+    run = actions.add_parser(
+        "run", help="Fork a recovery's session here and let the copy decide whether to propose."
+    )
+    run.add_argument("recovery_id", type=UUID)
+
+
+def _capture(args: argparse.Namespace) -> int:
+    config = configured_capture()
+    status = capture.run(connect, args.recovery_id, str(Path.cwd()), config=config)
+    sys.stdout.write(f"capture {status}\n")
+    return 0
+
+
+def _replay_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="replay_action", required=True)
+    actions.add_parser(
+        "sample", help="Replay today's sample (replay.max_per_day, replay.budget_tokens_per_day)."
+    )
+    run = actions.add_parser("run", help="Replay one retrieval now, whatever the day's limits.")
+    run.add_argument("retrieval_id", type=UUID)
+
+
+def _replay(args: argparse.Namespace) -> int:
+    config = configured_replay()
+    if args.replay_action == "run":
+        done = [replay.run(connect, args.retrieval_id, config)]
+    elif config.max_per_day == 0:
+        sys.stdout.write("replay is off: set replay.max_per_day in the config to turn it on\n")
+        return 0
+    else:
+        done = replay.sample(connect, config)
+    for found in done:
+        why = f" ({found.error})" if found.error else ""
+        sys.stdout.write(f"{found.retrieval_id}: {found.result}, {found.tokens} tokens{why}\n")
+    sys.stdout.write(f"replayed {len(done)}\n")
+    return 0
+
+
 def _no_arguments(_parser: argparse.ArgumentParser) -> None:
     pass
 
@@ -943,7 +1067,8 @@ COMMANDS: dict[str, Command] = {
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
     "report": Command(
-        "Per-path figures (--json for cost-lens), then entries flagged as decaying.",
+        "Per-path figures (--json for cost-lens), then entries flagged as decaying; "
+        "`report attribution` compares the attribution models.",
         _report,
         _report_arguments,
     ),
@@ -983,6 +1108,16 @@ COMMANDS: dict[str, Command] = {
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
         _judge,
         _judge_arguments,
+    ),
+    "capture": Command(
+        "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
+        _capture,
+        _capture_arguments,
+    ),
+    "replay": Command(
+        "Counterfactual replay (attribution model D): `replay sample`, `replay run <id>`.",
+        _replay,
+        _replay_arguments,
     ),
     "rank": Command("Write ranking snapshots (runs daily on its own).", _rank),
     "queue-check": Command(

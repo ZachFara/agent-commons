@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from commons.domain import matcher
 from commons.domain.errors import InvalidInputError
 from commons.domain.recoveries import (
     CaptureConfig,
@@ -249,3 +250,46 @@ def test_recovery_counts_give_shares_only_when_there_is_something_to_share() -> 
     assert RecoveryCounts(0, 0, 0).flaky_share() is None
     assert RecoveryCounts(0, 0, 0).searched_share() is None
     assert RecoveryCounts(3, 1, 1).flaky_share() == 0.25
+
+
+REWRITTEN = f"{SUITE} -x --lf"  # the same check in other words: a different command key
+
+
+def test_a_rewritten_retry_needs_the_learned_matcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exact keys split it in two; the matcher (MIT-946) joins it above its threshold."""
+    task = Task().run(SUITE, 1).edit().run(REWRITTEN, 1).edit().run(REWRITTEN, 0)
+    [found] = detect_recoveries(task.events)
+    assert (found.check_key, found.matched_by, found.attempts) == (SUITE, "classifier", 2)
+    assert found.matcher_version == matcher.MATCHER_VERSION
+    assert not found.flaky
+
+    monkeypatch.setattr(matcher, "THRESHOLD", None)  # off: two episodes, neither recovered
+    assert detect_recoveries(task.events) == []
+
+
+def test_a_pass_of_the_failing_key_stays_an_exact_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # it would match anything
+    task = Task().run(SUITE, 1).edit().run(SUITE, 1).edit().run(SUITE, 0)
+    found = detect_recoveries(task.events)
+    assert [(r.check_key, r.matched_by, r.matcher_version) for r in found] == [
+        (SUITE, "command_key", None)
+    ]
+
+
+def test_a_rewritten_failure_makes_the_original_pass_a_classifier_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The classifier supplied an attempt, so the row must be droppable after a refit."""
+    task = Task().run(SUITE, 1).edit().run(REWRITTEN, 1).edit().run(SUITE, 0)
+    found = detect_recoveries(task.events)
+    assert [(r.check_key, r.matched_by, r.attempts, r.matcher_version) for r in found] == [
+        (SUITE, "classifier", 2, matcher.MATCHER_VERSION)
+    ]
+
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # a false join inflates no exact row
+    task = Task().run(SUITE, 1).edit().run("npm run build", 2).edit().run(SUITE, 1).edit()
+    task.run(SUITE, 0)
+    found = detect_recoveries(task.events)
+    assert [(r.matched_by, r.matcher_version) for r in found] == [
+        ("classifier", matcher.MATCHER_VERSION)
+    ]

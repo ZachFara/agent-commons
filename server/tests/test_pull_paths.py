@@ -75,7 +75,9 @@ def test_commons_get_links_to_the_push_that_named_the_entry(
     query = word()
     entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
     task_id = uuid.uuid4()
-    pushed = injection.decide_injection(db, task_id, Cue("failure", query), InjectionConfig())
+    pushed = injection.decide_injection(
+        db, task_id, Cue("failure", query), InjectionConfig(holdout_rate=0.0)
+    )
     assert pushed is not None
     assert f'commons_get("{entry_id}")' in pushed.text
 
@@ -90,7 +92,9 @@ def test_commons_get_in_another_task_links_to_nothing(
 ) -> None:
     query = word()
     entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
-    injection.decide_injection(db, uuid.uuid4(), Cue("failure", query), InjectionConfig())
+    injection.decide_injection(
+        db, uuid.uuid4(), Cue("failure", query), InjectionConfig(holdout_rate=0.0)
+    )
     task_id = uuid.uuid4()
 
     get(server, entry_id, task_id)

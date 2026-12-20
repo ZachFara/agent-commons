@@ -1,6 +1,5 @@
 """Hooks against a hosted server (decision 0018): only derived data crosses the wire."""
 
-import hashlib
 import io
 import json
 import time
@@ -21,14 +20,16 @@ from typing_extensions import override
 
 import factories
 from commons.cli.main import main
+from commons.domain.injection import Cue
 from commons.domain.keys import KeyOptions
 from commons.domain.observations import DocLookup, ToolUse
 from commons.domain.search import SearchRequest
-from commons.privacy.error_signatures import signature
+from commons.privacy.error_signatures import error_signature, signature
+from commons.privacy.keyed import keyed_hash
 from commons.service import agent_text, hook_client, local_state
 from commons.service import search as search_service
 from commons.service.hook_client import RemoteBackend
-from commons.service.identity import acting_as
+from commons.service.identity import acting_as, serving_hosted
 from commons.service.keys import create_key, issue_key
 from commons.service.local_state import bind_store, cached_frequencies, read_spool
 from commons.store.connection import Connection
@@ -186,7 +187,7 @@ def test_a_failed_runs_signature_travels_beside_it_and_is_rehashed(
     app: Starlette, db: psycopg.Connection
 ) -> None:
     sent: list[dict[str, Any]] = []
-    http = client(app, create_key(db, "signature-dev", admin=False))
+    http = client(app, key_in_mode(db, "signature-dev", "full_trace"))  # whole only there
     http.event_hooks = {"request": [lambda request: sent.append(json.loads(request.content))]}
     session = str(uuid.uuid4())
     task_id = hook_client.on_session_start(RemoteBackend(http), session, None, HOOK_VERSION)
@@ -758,7 +759,10 @@ INTENT = "Rebuild the frontend for jdoe"
 def test_failing_and_passing_bash_runs_cross_as_command_runs(
     app: Starlette, db: psycopg.Connection, mode: str
 ) -> None:
-    """Only the key, exit code and a hash of the description cross, outside full_trace."""
+    """Outside full_trace only the program, its subcommand and a keyed hash of the key cross.
+
+    MIT-983: the description and its hash stay on the machine too.
+    """
     recorder, sent = recording(app, key_in_mode(db, f"runs-{mode}", mode))
     backend = RemoteBackend(recorder)
     session = str(uuid.uuid4())
@@ -770,11 +774,22 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
         )
         hook_client.on_tool_use(backend, use)
 
-    digest = hashlib.sha256(INTENT.encode()).hexdigest()
-    run = {"key": "npm run build", "key_version": 1, "is_test": False, "description_sha256": digest}
+    secret = local_state.install_key()
+    assert secret is not None
+    run: dict[str, Any] = {"key_version": 2, "is_test": False}
     if mode == "full_trace":
-        run["description"] = INTENT
-    assert command_runs(db, task_id) == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
+        run.update(key="npm run build", description=INTENT)
+        run["description_sha256"] = keyed_hash(INTENT, secret)
+    else:
+        run["key"] = f"npm run <args:{keyed_hash('npm run build', secret)[:16]}>"
+    runs = command_runs(db, task_id)
+    words = [found.pop("description_words") for found in runs]  # keyed hashes (MIT-946)
+    assert words[0] == words[1]
+    runs_sent = [body["command_run"] for body in sent if body.get("command_run")]
+    assert runs_sent  # sent beside command_run, whose keys older servers check exactly
+    assert all("description_words" not in run for run in runs_sent)
+    assert runs == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
+    assert [run["key"] for run in runs_sent] == [run["key"]] * 2  # as it left
     rows = json.dumps(
         db.execute(
             "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'", (task_id,)
@@ -783,12 +798,13 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
     assert "tail" not in rows
     assert "/Users" not in rows
     assert ("Rebuild" in json.dumps(sent)) == (mode == "full_trace")
+    assert ("build" in json.dumps(sent)) == (mode == "full_trace")
 
 
 def test_the_server_drops_a_description_outside_full_trace(
     app: Starlette, db: psycopg.Connection
 ) -> None:
-    """A client that sends the description anyway still doesn't get it stored."""
+    """A client that sends the description and the key whole doesn't get them stored (MIT-983)."""
     key = create_key(db, "chatty-client", admin=False)
     session = str(uuid.uuid4())
     task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
@@ -797,9 +813,33 @@ def test_the_server_drops_a_description_outside_full_trace(
     response = post(app, key, "tool-use", {"session_id": session, "command_run": run})
 
     assert response.status_code == 200
+    secret = reporter_secret(db, "chatty-client")
+    hashed = f"pytest <args:{keyed_hash('pytest /Users/<user>/x.py', secret)[:16]}>"  # scrubbed
     assert command_runs(db, task_id) == [
-        {"key": "pytest /Users/<user>/x.py", "key_version": 1, "exit_code": 0, "is_test": True}
+        {"key": hashed, "key_version": 1, "exit_code": 0, "is_test": True}
     ]
+
+
+def test_the_server_scrubs_a_key_before_it_cuts_it(app: Starlette, db: psycopg.Connection) -> None:
+    """MIT-983: a token straddling the cut kept its prefix when the server cut first."""
+    key = key_in_mode(db, "long-key-client", "full_trace")
+    session = str(uuid.uuid4())
+    task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
+    long_key = "pytest " + "a" * 480 + " ghp_" + "t" * 36
+
+    run = {**RUN, "key": long_key, "description": "d " * 999 + "ghp_" + "t" * 36}
+    response = post(app, key, "tool-use", {"session_id": session, "command_run": run})
+
+    assert response.status_code == 200
+    [stored] = command_runs(db, task_id)
+    assert stored["key"] == "pytest " + "a" * 480
+    assert "ghp_" not in json.dumps(stored)
+
+
+def reporter_secret(db: psycopg.Connection, pseudonym: str) -> bytes:
+    row = db.execute("SELECT hash_key FROM reporters WHERE pseudonym = %s", (pseudonym,)).fetchone()
+    assert row is not None
+    return bytes(row[0])
 
 
 @pytest.mark.usefixtures("state")
@@ -1028,17 +1068,17 @@ def pytest_run(session_id: str, command: str, exit_code: int, output: str) -> To
 
 
 @pytest.mark.usefixtures("state")
-@pytest.mark.parametrize(
-    ("mode", "fixed"),
-    [
-        ("entry", "sha256:" + hashlib.sha256(DIVIDES.encode()).hexdigest()),
-        ("full_trace", DIVIDES),
-    ],
-)
+@pytest.mark.parametrize("mode", ["entry", "full_trace"])
 def test_a_suite_pass_fixes_the_single_test_that_failed(
-    app: Starlette, db: psycopg.Connection, mode: str, fixed: str
+    app: Starlette, db: psycopg.Connection, mode: str
 ) -> None:
-    """MIT-944: `pytest` passing after `pytest <one test>` failed fixes that test's id."""
+    """MIT-944: `pytest` passing after `pytest <one test>` failed fixes that test's id.
+
+    Outside full_trace the id is keyed with this install's secret (MIT-983).
+    """
+    secret = local_state.install_key()
+    assert secret is not None
+    fixed = DIVIDES if mode == "full_trace" else "hmac:" + keyed_hash(DIVIDES, secret)
     recorder, sent = recording(app, key_in_mode(db, f"ids-{mode}", mode))
     backend = RemoteBackend(recorder)
     session = str(uuid.uuid4())
@@ -1075,3 +1115,220 @@ def test_a_pass_that_names_no_ids_fixes_no_test(app: Starlette, db: psycopg.Conn
     assert result is not None
     assert result.fixed_test_ids == frozenset()
     assert result.fixed_failing_tests  # unchanged: the turn nudge and eval rely on it
+
+
+def test_the_server_scrubs_and_cuts_a_key_before_it_hashes_it(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    """MIT-983: the server bounds a command run's key itself, whatever the client cut."""
+    key = key_in_mode(db, "long-raw-client", "entry")
+    session = str(uuid.uuid4())
+    task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
+    long_key = "pytest " + "a" * 480 + " ghp_" + "t" * 36
+
+    response = post(
+        app, key, "tool-use", {"session_id": session, "command_run": {**RUN, "key": long_key}}
+    )
+
+    assert response.status_code == 200
+    secret = reporter_secret(db, "long-raw-client")
+    [stored] = command_runs(db, task_id)
+    assert stored["key"] == f"pytest <args:{keyed_hash('pytest ' + 'a' * 480, secret)[:16]}>"
+
+
+def test_a_short_install_key_leaves_the_hashed_fields_out(
+    app: Starlette, db: psycopg.Connection, state: Path
+) -> None:
+    """MIT-983: a hook that read a key still being written hashed under a short one."""
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "install-key").write_bytes(b"short")
+    recorder, sent = recording(app, key_in_mode(db, "short-key", "entry"))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    single = f"pytest {DIVIDES} -q"
+    hook_client.on_tool_use(backend, pytest_run(session, single, 1, "pytest_single_fail.txt"))
+
+    [body] = sent
+    assert body["test_run"]["exit_code"] == 1
+    assert "command_run" not in body
+    assert "test_results" not in body
+    assert local_state.install_key() is None  # never replaced: hashes made with it must match
+
+
+# ------------------------------------------------- what a push cue lets leave (MIT-994)
+
+LEAKY_FAILURE = (
+    "E   ConnectionError: could not reach 'db.acme-corp.internal:5432' "
+    "reading 'acme/billing/settings.yaml'\n"
+    "FAILED tests/test_db.py::test_connects - ConnectionError: boom\n"
+    "1 failed in 0.1s"
+)
+
+
+def recording_all(app: Starlette, key: str) -> tuple[TestClient, dict[str, list[Any]]]:
+    """Return a client for `key` and the JSON bodies it posts, by hook step."""
+    sent: dict[str, list[Any]] = {}
+
+    def record(request: httpx2.Request) -> None:
+        step = request.url.path.rsplit("/", 1)[-1]
+        sent.setdefault(step, []).append(json.loads(request.content or b"{}"))
+
+    recorder = client(app, key)
+    recorder.event_hooks = {"request": [record]}
+    return recorder, sent
+
+
+@pytest.mark.usefixtures("state")
+@pytest.mark.parametrize("mode", ["entry", "full_trace"])
+def test_a_failures_template_leaves_only_in_full_trace(
+    app: Starlette, db: psycopg.Connection, mode: str
+) -> None:
+    """Outside full_trace a signature crosses as its type and hash: no path, host or library."""
+    recorder, sent = recording_all(app, key_in_mode(db, f"template-{mode}", mode))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    failed = pytest_run(session, "pytest -q", 1, LEAKY_FAILURE)
+    found = error_signature(LEAKY_FAILURE)
+    assert found is not None
+    assert "acme" in found.message_template  # what the gate keeps from leaving
+
+    hook_client.on_tool_use(backend, failed)
+    cue = hook_client.failure_cue(failed, failed=True)
+    assert cue is not None
+    backend.inject(session, cue)
+
+    [tool_use], [inject] = sent["tool-use"], sent["inject"]
+    sent_signature = tool_use["test_run_error_signature"]
+    assert sent_signature["hash"] == inject["signature"] == found.hash
+    ((stored,),) = db.execute(
+        "SELECT data->'error_signature' FROM task_events WHERE task_id = %s AND kind = 'test_run'",
+        (task_id,),
+    ).fetchall()
+    assert stored["hash"] == found.hash  # still matches runs of the same error
+    if mode == "full_trace":
+        assert sent_signature["message_template"] == found.message_template
+        assert "acme" in inject["query"]
+    else:
+        assert (sent_signature["message_template"], sent_signature["library"]) == ("", None)
+        assert inject["query"] == "ConnectionError"
+        assert "acme" not in json.dumps(sent)
+        assert (stored["message_template"], stored["library"]) == ("", None)
+
+
+def test_the_server_withholds_an_older_clients_template_in_entry_mode(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    key = key_in_mode(db, "older-template", "entry")
+    session = str(uuid.uuid4())
+    task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
+    body = {
+        "session_id": session,
+        "test_run": {"command": "pytest", "exit_code": 1},
+        "test_run_error_signature": SIGNATURE,
+    }
+
+    with serving_hosted():  # as `commons-server` serves the hook API
+        assert post(app, key, "tool-use", body).status_code == 200
+
+    ((stored,),) = db.execute(
+        "SELECT data->'error_signature' FROM task_events WHERE task_id = %s", (task_id,)
+    ).fetchall()
+    assert (stored["message_template"], stored["library"]) == ("", None)
+    whole = signature("ModuleNotFoundError", "No module named 'yaml'", "yaml", 1)
+    assert stored["hash"] == whole.hash  # computed here from what it sent, then kept
+
+
+def write_repo(root: Path) -> Path:
+    """A repo whose manifests name a public, an internal, a tokened and a path dependency."""
+    root.mkdir()
+    token = "ghp_" + "k" * 36
+    (root / "pyproject.toml").write_text(
+        "[project]\nname = 'app'\ndependencies = [\n"
+        "  'requests>=2.31',\n  'acme-billing==1.4',\n"
+        f"  'tokened @ git+https://user:{token}@github.com/acme/tokened.git',\n]\n",
+        encoding="utf-8",
+    )
+    (root / "package.json").write_text(
+        json.dumps({"dependencies": {"react": "^18.2.0", "left-pad": "file:../left-pad"}}),
+        encoding="utf-8",
+    )
+    return root
+
+
+def index_cue(root: Path) -> Cue:
+    """The SessionStart index's cue, as `commons hook session-start` builds it."""
+    libraries = hook_client.repo_libraries(str(root))
+    return Cue("session_index", " ".join(libraries), {"libraries": libraries})
+
+
+@pytest.mark.parametrize(
+    ("mode", "libraries"),
+    [
+        ("entry", {"requests": ">=2.31", "react": "^18.2.0"}),
+        ("full_trace", {"requests": ">=2.31", "acme-billing": "==1.4", "react": "^18.2.0"}),
+    ],
+)
+def test_the_index_sends_public_names_with_plain_versions_only(
+    app: Starlette, db: psycopg.Connection, state: Path, mode: str, libraries: dict[str, str]
+) -> None:
+    for name in ("requests", "react", "tokened", "left-pad"):
+        db.execute(
+            "INSERT INTO public_packages (name, source) VALUES (%s, 'pypi') ON CONFLICT DO NOTHING",
+            (name,),
+        )
+    turned_on = {"injection": {"session_index": {"enabled": True, "min_score": 0.3}}}
+    (state.parent / "config.json").write_text(json.dumps(turned_on), encoding="utf-8")
+    recorder, sent = recording_all(app, key_in_mode(db, f"index-{mode}", mode))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    backend.inject(session, index_cue(write_repo(state.parent / "repo")))
+
+    [inject] = sent["inject"]
+    assert inject["environment"] == {"libraries": libraries}
+    assert inject["query"] == " ".join(libraries)
+    text = json.dumps(inject)  # public, but direct references: never sent, nor their tokens
+    assert not any(word in text for word in ("ghp_", "git+", "file:", "tokened", "left-pad"))
+
+
+@pytest.mark.usefixtures("state")
+def test_the_index_is_off_on_a_hosted_store_unless_turned_on(
+    app: Starlette, db: psycopg.Connection, state: Path
+) -> None:
+    recorder, sent = recording_all(app, key_in_mode(db, "index-default", "full_trace"))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    assert backend.inject(session, index_cue(write_repo(state.parent / "repo"))) is None
+    assert "inject" not in sent
+
+
+def test_a_local_mode_session_sends_neither_libraries_nor_a_template(
+    app: Starlette, db: psycopg.Connection, state: Path
+) -> None:
+    turned_on = {"injection": {"session_index": {"enabled": True, "min_score": 0.3}}}
+    (state.parent / "config.json").write_text(json.dumps(turned_on), encoding="utf-8")
+    recorder, sent = recording_all(app, key_in_mode(db, "local-session", "entry"))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    local_state.bind_privacy_mode(session, "local")
+    failed = pytest_run(session, "pytest -q", 1, LEAKY_FAILURE)
+    cue = hook_client.failure_cue(failed, failed=True)
+    assert cue is not None
+
+    assert backend.inject(session, index_cue(write_repo(state.parent / "repo"))) is None
+    assert backend.inject(session, cue) is None
+    hook_client.on_tool_use(backend, failed)
+
+    assert "inject" not in sent
+    assert "public-packages" not in sent
+    [tool_use] = sent["tool-use"]
+    assert tool_use["test_run_error_signature"]["message_template"] == ""
+    text = json.dumps(sent)
+    assert not any(word in text for word in ("acme", "requests", "react"))

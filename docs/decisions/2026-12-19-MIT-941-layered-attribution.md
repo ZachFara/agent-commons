@@ -48,3 +48,29 @@ and also corrects for Commons changing the failures it learns from. Replay is ex
 stays sampled. Ranking v0 (decision 0017) keeps working on model B rows until the event rule
 and holdout have data; switching the score to the layered setup is its own change. Built in
 milestone M3 (Attribution v1).
+
+## Comparing the models (MIT-963)
+
+`commons report attribution` and the dashboard's Attribution page (`/attribution`, admin) set
+every model but the two references (A, B, E, F, G, H) against:
+- **replay (D), per retrieval:** the model's decided verdict (helpful, harmful or ignored)
+  against the latest decided replay verdict on the same retrieval;
+- **the holdout (C), per entry:** the model's direction on the entry (helpful or harmful,
+  whichever its verdicts on the entry's shown retrievals said more; ties are left out) against
+  the holdout's effect direction (shown minus held out, only where the 95% interval leaves out
+  zero, both arms at `COMMONS_HOLDOUT_MIN_N`).
+
+Each gets a confusion matrix, Cohen's kappa and n. Undecided verdicts, held-out retrievals,
+excluded rows and deleted entries are left out. Self-reports (E, F) and the LLM judge (G) also
+get a row per model family of the model that gave the verdict (the agent's, or the judge's),
+split by whether it is the entry author's family, to expose self-preference.
+
+**Rule** (`domain/agreement.py`), applied to each row:
+- **credit:** kappa >= 0.6 against replay on >= 50 retrievals, and kappa >= 0.6 against the
+  holdout on >= 20 entries;
+- **tiebreaker:** kappa >= 0.4 against replay on >= 50 retrievals, unless the holdout has
+  >= 20 entries and its kappa is below 0.4;
+- **keep off:** otherwise, including too few cases.
+
+A self-report or judge gets no more than its least trusted family row with >= 50 replays. The
+recommendation is advice: nothing changes `used_for_credit` automatically; Zach decides.
