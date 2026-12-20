@@ -50,7 +50,7 @@ from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks, survival
 from commons.service.hooks import StopResult
-from commons.service.identity import configured_test_runners
+from commons.service.identity import configured_capture, configured_test_runners
 from commons.service.local_state import (
     append_spool,
     bind_privacy_mode,
@@ -82,6 +82,10 @@ class HookBackend(Protocol):
         command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
+        ...
+
+    def prompt(self, session_id: str) -> None:
+        """Mark that the user sent a prompt in the session (MIT-945)."""
         ...
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
@@ -137,6 +141,11 @@ class LocalBackend:
         with self._connection() as conn:
             hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup, command_run)
 
+    def prompt(self, session_id: str) -> None:
+        """Mark that the user sent a prompt in the session."""
+        with self._connection() as conn:
+            hooks.record_prompt(conn, session_id)
+
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
         """Entries retrieved in the session's task."""
         with self._connection() as conn:
@@ -153,7 +162,11 @@ class LocalBackend:
     ) -> StopResult | None:
         """Record the turn's observations."""
         with self._connection() as conn:
-            seen = hooks.TurnSeen(cost=cost, fixed_failing_command=fixed_failing_command is True)
+            seen = hooks.TurnSeen(
+                cost=cost,
+                fixed_failing_command=fixed_failing_command is True,
+                capture=configured_capture(),
+            )
             return hooks.finish_turn(conn, session_id, model, used, seen)
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
@@ -224,6 +237,9 @@ class RemoteBackend:
         command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
+        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them.
+        agent = (command_run or file_change or {}).get("agent_id")
+        file_change, command_run = _without_agent(file_change), _without_agent(command_run)
         body: dict[str, Any] = {
             "session_id": session_id,
             "test_run": test_run,
@@ -250,7 +266,13 @@ class RemoteBackend:
             if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
                 command_run = {k: v for k, v in command_run.items() if k != "description"}
             body["command_run"] = command_run
+        if agent is not None:
+            body["agent_id"] = agent
         self._post("tool-use", body)
+
+    def prompt(self, session_id: str) -> None:
+        """Mark that the user sent a prompt in the session."""
+        self._post("prompt", {"session_id": session_id})
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
         """Entries retrieved in the session's task."""
@@ -306,6 +328,7 @@ class RemoteBackend:
         }
         if fixed_failing_command is not None:
             body["fixed_failing_command"] = fixed_failing_command
+        body["capture"] = asdict(configured_capture())  # servers before MIT-945 ignore it
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -376,6 +399,10 @@ class RemoteBackend:
         return frequencies
 
 
+def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
+    return None if record is None else {k: v for k, v in record.items() if k != "agent_id"}
+
+
 def remote_client(url: str, key: str) -> httpx2.Client:
     """Return an HTTP client for a hosted server, authenticated with the API key."""
     return httpx2.Client(
@@ -417,15 +444,23 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
     test_run, command_run = _runs(use) if use.command is not None else (None, None)
-    file_change: dict[str, object] | None = None
-    if use.file_path is not None and use.new_text is not None:
-        file_change = {
-            "path_sha256": _sha256(use.file_path),
-            "content_sha256": _sha256(use.new_text),
-        }
+    file_change = _file_change(use)
     lookup = _scrubbed(use.doc_lookup)
     if command_run is not None or file_change is not None or lookup is not None:
         backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
+
+
+def _file_change(use: ToolUse) -> dict[str, object] | None:
+    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945)."""
+    if use.file_path is None or use.new_text is None:
+        return None
+    change: dict[str, object] = {
+        "path_sha256": _sha256(use.file_path),
+        "content_sha256": _sha256(use.new_text),
+    }
+    if use.agent_id is not None:
+        change["agent_id"] = use.agent_id
+    return change
 
 
 def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
@@ -464,6 +499,8 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     if use.description:
         command_run["description_sha256"] = _sha256(use.description)
         command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
+    if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
+        command_run["agent_id"] = use.agent_id
     return test_run, command_run
 
 

@@ -40,6 +40,7 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
+from commons.domain.recoveries import capture_config
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.error_signatures import (
@@ -78,6 +79,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "ping": lambda _conn, _body: {},  # answered with the key's scope
         "session-start": _session_start,
         "tool-use": _tool_use,
+        "prompt": _prompt,
         "retrievals": _retrievals,
         "stop": _stop,
         "survival": _survival,
@@ -219,16 +221,33 @@ def _session_start(conn: Connection, body: Body) -> Body:
     return {"task_id": str(task_id), "privacy_mode": mode}
 
 
+def _prompt(conn: Connection, body: Body) -> Body:
+    hooks.record_prompt(conn, _session_id(body))
+    return {}
+
+
 def _tool_use(conn: Connection, body: Body) -> Body:
+    file_change = _file_change(body.get("file_change"))
+    command_run = _command_run(body.get("command_run"))  # absent from hooks before MIT-942
+    if (agent := body.get("agent_id")) is not None:  # a subagent's call (MIT-945)
+        if not (isinstance(agent, str) and _AGENT_ID.fullmatch(agent)):
+            msg = "agent_id must be up to 100 letters, digits, - and _."
+            raise InvalidInputError(msg)
+        for record in (file_change, command_run):
+            if record is not None:
+                record["agent_id"] = agent
     hooks.record_tool_use(
         conn,
         _session_id(body),
         _test_run(body),
-        _file_change(body.get("file_change")),
+        file_change,
         _doc_lookup(body.get("doc_lookup")),
-        _command_run(body.get("command_run")),  # absent from hooks before MIT-942
+        command_run,
     )
     return {}
+
+
+_AGENT_ID = re.compile(r"[\w-]{1,100}", re.ASCII)
 
 
 def _test_run(body: Body) -> dict[str, object] | None:
@@ -554,6 +573,7 @@ def _stop(conn: Connection, body: Body) -> Body:
             paired=matched_in is not None,
             cost=_cost(body.get("cost")),  # absent from hooks older than MIT-600
             fixed_failing_command=body.get("fixed_failing_command") is True,  # since MIT-652
+            capture=capture_config(body.get("capture")),  # absent from hooks before MIT-945
         ),
     )
     if result is None:

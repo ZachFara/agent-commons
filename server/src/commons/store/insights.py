@@ -26,7 +26,11 @@ SELECT d.day,
           AND o.outcome = ANY(%(success)s::outcome_kind[])) AS successes,
        (SELECT count(*) FROM counted_outcomes o WHERE o.created_at::date = d.day
           AND o.outcome IN ('tests_failed', 'error_persisted', 'user_rejected')) AS failures,
-       (SELECT count(*) FROM entries e WHERE e.created_at::date = d.day) AS proposals
+       (SELECT count(*) FROM entries e WHERE e.created_at::date = d.day) AS proposals,
+       (SELECT count(*) FROM counted_recoveries v WHERE v.passed_at::date = d.day
+          AND NOT v.flaky) AS recoveries,
+       (SELECT count(*) FROM counted_recoveries v WHERE v.passed_at::date = d.day
+          AND v.flaky) AS flaky
 FROM days d ORDER BY d.day
 """
 
@@ -283,7 +287,7 @@ GROUP BY m.name ORDER BY approved DESC, m.name
 
 
 def daily_activity(conn: Connection, days: int) -> list[Row]:
-    """Per day for the last `days` days: retrievals, successes, failures, proposals."""
+    """Per day for the last `days` days: retrievals, outcomes, proposals and recoveries."""
     return _rows(conn, _DAILY, {"days": days, **_SUCCESS})
 
 

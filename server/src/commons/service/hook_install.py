@@ -18,6 +18,7 @@ HOOK_EVENTS: tuple[tuple[str, str | None, str, int], ...] = (
     ("SessionStart", None, "session-start", 30),
     ("PostToolUse", POST_TOOL_USE_MATCHER, "post-tool-use", 30),
     ("PostToolUseFailure", "Bash", "post-tool-use-failure", 30),
+    ("UserPromptSubmit", None, "user-prompt-submit", 10),
     ("Stop", None, "stop", 60),
 )
 # Matches our hook commands, old (`uv run ... commons hook x`) and new ("/path/commons" hook x).

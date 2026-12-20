@@ -91,6 +91,18 @@ an entry the risk scanner flagged) or `warn` (push it only as a warning). A miss
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
 logging anything.
 
+The hooks also notice recoveries: a check (a test, a build) that failed at least twice with the
+code changing in between, then passed. Only hashes and counts are stored. Tune or turn this off
+in the `capture` object of the same config:
+
+```json
+"capture": {"enabled": true, "min_failures": 2, "window_minutes": 60}
+```
+
+`min_failures` is how many failures with an edit between them count (1 to 20), and
+`window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
+`commons status` and the dashboard's Overview show the counts.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on
