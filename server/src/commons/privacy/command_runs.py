@@ -54,6 +54,14 @@ def _gated(key: str, secret: bytes) -> str:
     return " ".join([*_kept(key.split()), f"<args:{keyed_hash(key, secret)[:16]}>"])
 
 
+def program_words(key: str) -> str:
+    """Return a command key's program, and its subcommand if it has them; "" if not program-shaped.
+
+    What a hosted install cue sends outside full_trace (MIT-1007).
+    """
+    return " ".join(_kept(key.split()))
+
+
 def _kept(words: list[str]) -> list[str]:
     """Return the program, and its subcommand if it has them, scrubbed; none if not program-shaped.
 

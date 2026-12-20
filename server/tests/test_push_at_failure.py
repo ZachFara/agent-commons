@@ -380,7 +380,7 @@ def test_a_slow_store_is_skipped_and_counted(state: Path) -> None:
     backend = RemoteBackend(
         httpx2.Client(base_url="https://commons.example", transport=httpx2.MockTransport(slow))
     )
-    cue = Cue("failure", "app.SlowError stalled", signature="0" * 16)
+    cue = Cue("failure", "app.SlowError stalled", signature="0" * 16, error_type="SlowError")
 
     assert backend.inject("s", cue) is None
     assert backend.inject("s", cue) is None

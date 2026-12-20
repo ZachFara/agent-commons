@@ -132,6 +132,15 @@ def fetch_text(url: str) -> str:
     return response.text
 
 
+def registry_packages() -> dict[str, str]:
+    """Return the registries' top lists: normalized name -> registry. Sends no name anywhere."""
+    pypi = json.loads(fetch_text(PYPI_TOP))
+    names = {package_name(row["project"]): "pypi" for row in pypi["rows"]}
+    for name in _QUOTED.findall(fetch_text(NPM_TOP)):
+        names.setdefault(package_name(name), "npm")
+    return names
+
+
 def refresh_packages(conn: Connection, *, force: bool = False) -> int | None:
     """Replace the public package list from the registries, at most daily unless `force`.
 
@@ -141,9 +150,6 @@ def refresh_packages(conn: Connection, *, force: bool = False) -> int | None:
     last = packages_refreshed_at(conn)
     if not force and last is not None and datetime.now(UTC) - last < REFRESH_AFTER:
         return None
-    pypi = json.loads(fetch_text(PYPI_TOP))
-    names = {package_name(row["project"]): "pypi" for row in pypi["rows"]}
-    for name in _QUOTED.findall(fetch_text(NPM_TOP)):
-        names.setdefault(package_name(name), "npm")
+    names = registry_packages()
     replace_packages(conn, names)
     return len(names)
