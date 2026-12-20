@@ -12,8 +12,9 @@ ALTER TABLE retrievals
     ADD COLUMN template_version_id uuid REFERENCES prompt_versions (id),
     -- what it added (or would have added) to the agent's context; NULL for search
     ADD COLUMN tokens_injected integer CHECK (tokens_injected >= 0),
-    -- the search that returned it; NULL for pushes and for rows from before this migration
-    ADD COLUMN search_id uuid REFERENCES searches (id);
+    -- the search that returned it; NULL for pushes, for rows from before this migration and
+    -- once retention (decision 0033) has deleted the search
+    ADD COLUMN search_id uuid REFERENCES searches (id) ON DELETE SET NULL;
 CREATE INDEX retrievals_search_idx ON retrievals (search_id);
 
 -- Injection templates are their own version kind: the server owns and renders them.

@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -20,6 +21,7 @@ from commons.service import agent_text, injection
 from commons.service import search as search_service
 from commons.service.keys import create_key
 from commons.store.connection import Connection
+from commons.store.retention import fold_searches_before
 from commons.web.app import build_app
 
 DEFAULT = InjectionConfig()
@@ -282,6 +284,28 @@ def test_search_retrievals_name_their_search_and_path(
     ).fetchone()
     assert search is not None
     assert retrieval == (entry_id, search[0], "search", True, None)
+
+
+def test_retention_deletes_an_old_search_and_its_retrievals_lose_the_link(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    query = word()
+    factories.entry(db, reporter, symptom=f"{query} broke the build")
+    task_id = uuid.uuid4()
+    search_service.search(db, SearchRequest(query, task_id, None, 5), "claude-x")
+    db.execute(
+        "UPDATE searches SET created_at = '2020-01-01T00:00:00Z' WHERE task_id = %s", (task_id,)
+    )
+
+    assert fold_searches_before(db, datetime(2020, 6, 1, tzinfo=UTC)) >= 1
+
+    assert db.execute(
+        "SELECT count(*) FROM searches WHERE task_id = %s", (task_id,)
+    ).fetchone() == (0,)
+    linked = db.execute(
+        "SELECT search_id FROM retrievals WHERE task_id = %s", (task_id,)
+    ).fetchall()
+    assert linked == [(None,)]
 
 
 # ---------------------------------------------------------------- hook output
