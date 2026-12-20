@@ -143,7 +143,9 @@ def test_every_reader_counts_through_the_views() -> None:
         "doc_lookups.py": {"*"},
         "corrections.py": {"*"},
     }
-    raw = re.compile(r"\b(FROM|JOIN) (retrievals|outcomes|searches|doc_lookups)\b")
+    raw = re.compile(
+        r"\b(FROM|JOIN) (retrievals|outcomes|searches|doc_lookups|attribution_verdicts)\b"
+    )
     offenders = []
     for path in READERS.glob("*.py"):
         functions = re.split(r"\n(?=def )", path.read_text(encoding="utf-8"))

@@ -155,12 +155,15 @@ Record `docs/decisions/2026-11-07-MIT-565-github-task-arms.md`; `docs/eval/READM
 
 ## Next
 
+- The Dec 2026 design (DESIGN.md v0.2; records `2026-12-19-MIT-941-hook-driven-capture`,
+  `-push-querying-paths` and `-layered-attribution`, all Proposed) is DESIGN.md §10's Phase 3,
+  tracked as Cairn milestones in the Commons project: M1 Recovery capture, M2 Push querying,
+  M3 Attribution v1, M4 Fallback router, M5 Privacy, pools and pay-in, M6 Decisions for Zach.
 - Zach reviews the integration PR; the four Proposed records (Context7 fallback, prompt
   versions, kill criterion, outcome signals) and the two swarm-research records stay Proposed
   until he accepts them.
 - The eval runs above, in order: one-session checks, then measured batches.
-- Product state: DESIGN.md §10 Phases 1 and 2 are done; the store is collecting data before
-  Phase 3 (after a month of use). Prompt versions now let a change in search, propose or
+- Product state: DESIGN.md §10 Phases 1 and 2 are done; Phase 3 is the milestones above. Prompt versions now let a change in search, propose or
   report rates be tied to the text that caused it.
 - Standing items from before the run: telemetry destination for production (decision 0037:
   Grafana Cloud's free tier, or the self-hosted `observability/` stack; nothing is exported
