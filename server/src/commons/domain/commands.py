@@ -117,7 +117,8 @@ _BUILD = re.compile(
     r"|docker (?:buildx )?build|(?:pnpm|yarn|bun|poetry|bundle) install|make)\b"
 )
 # shortcut: one set of options that take a value across package managers, plus the flags one
-# manager spells the same way (pnpm's `-w` is --workspace-root); add one when a cue misses.
+# manager spells as a plain flag (`-E` is --save-exact in the JS managers, pnpm's `-w` is
+# --workspace-root and `-r` --recursive); add one when a cue misses.
 _VALUED = frozenset(
     {"-w", "--workspace", "--prefix", "--registry", "--tag", "--filter", "-F", "--dir", "-C"}
     | {"--cwd", "-r", "--requirement", "--requirements", "-c", "--constraint", "-e"}
@@ -125,7 +126,12 @@ _VALUED = frozenset(
     | {"--python", "-p", "--group", "-G", "--optional", "--package", "--directory"}
     | {"--project", "--features", "--version", "--git", "--path", "--source", "-E", "--extras"}
 )
-_FLAGS = {"pnpm": frozenset({"-w"})}
+_FLAGS = {
+    "npm": frozenset({"-E"}),
+    "yarn": frozenset({"-E"}),
+    "bun": frozenset({"-E"}),
+    "pnpm": frozenset({"-E", "-w", "-r"}),
+}
 _PACKAGE_NAME = re.compile(r"@?[a-z0-9][\w.+-]*(?:/[\w.+-]+)*", re.IGNORECASE)
 # pip, uv and apt: `name[extras]==1.2`, `name>=1`, `pkg=1.2`.
 _REQUIREMENT = re.compile(r"(?P<name>[\w.+-]+)(?:\[[^\]]*\])?(?P<spec>(?:[=<>!~]=?=?\S*)?)")
