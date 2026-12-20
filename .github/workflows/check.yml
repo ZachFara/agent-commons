@@ -30,6 +30,11 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
+      # Replay grades in bubblewrap; Ubuntu's AppArmor keeps it from making user namespaces.
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: uv run python tools/check.py
 
   # Terraform isn't a Python dev dependency, so infra/ is validated here (decision 0020).
