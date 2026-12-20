@@ -14,13 +14,16 @@ a local store replays: the transcript and the repo are on this machine.
 
 The grading run is outside that sandbox, so it gets none of the user's environment
 (`_check_environment`), and an arm that changed tests, build or config files the session
-didn't edit itself isn't graded (MIT-1002).
+didn't edit itself isn't graded (MIT-1002). What an arm changed is found by comparing digests
+of the clone's files from before and after it, with no git run in the clone (MIT-1009).
 """
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
@@ -261,6 +264,7 @@ def replay(target: ReplayTarget, config: ReplayConfig, execute: Execute, check: 
     arms = []
     for last in (plan.shown, plan.before):
         with scratch(plan.repo, plan.base) as root:
+            checkout = _manifest(root)
             here = root / plan.relative
             roots = (str(plan.repo), str(root))
             apply_edits(edits, plan.repo, root)
@@ -271,7 +275,7 @@ def replay(target: ReplayTarget, config: ReplayConfig, execute: Execute, check: 
             session = str(uuid4())
             _write_session(here, session, arm_copy(plan.lines, last, session, roots))
             fork = _fork(execute, arm_environment(session, config, target.model, command), here)
-            changed = tampered(_changed(root), recorded)
+            changed = tampered(_changed(root, checkout), recorded)
             arms.append(Arm(None if changed else check(command, here), fork, changed))
     return Pair(arms[0], arms[1], target.check_key or "", plan.base, plan.test)
 
@@ -479,36 +483,98 @@ def apply_edits(edits: list[FileEdit], repo: Path, root: Path) -> int:
     return applied
 
 
-def _changed(root: Path) -> list[str]:
-    """Return the clone's changed, added and deleted files, repo-relative.
+def _changed(root: Path, checkout: dict[str, str]) -> list[str]:
+    """Return the clone's changed, added and deleted files since `checkout`, repo-relative.
 
-    shortcut: ignored files aren't listed (a `.gitignore` that hides one is itself a change);
-    list them too if an arm is seen grading through an ignored file.
+    No git runs in the clone once the arm has had it: `.gitattributes` and a filter in
+    `.git/config`, both the arm's to write, would make git run a program here (MIT-1009). A
+    changed `.git/config` or `.git/info` file is listed, which is a grading file.
+    shortcut: new files git would ignore aren't listed (a `.gitignore` that hides one is itself
+    a change); list them too if an arm is seen grading through an ignored file.
     """
-    out = run_git(
-        root,
-        lambda env: subprocess.run(
-            [
-                "/usr/bin/env",
-                "git",
-                "status",
-                "--porcelain",
-                "-z",
-                "--untracked-files=all",
-                "--no-renames",
-            ],
-            cwd=root,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT,
-        ),
-    )
+    now = _manifest(root)
+    changed = {path for path in checkout.keys() | now.keys() if checkout.get(path) != now.get(path)}
+    new = sorted(path for path in changed - checkout.keys() if not path.startswith(".git/"))
+    return sorted(changed - _ignored(root, now, new))
+
+
+def _manifest(root: Path) -> dict[str, str]:
+    """Return a digest of every file in the clone, repo-relative.
+
+    `.git` is left out but for its config and `info` files.
+    """
+    found = {}
+    for top, folders, files in os.walk(root):  # never into a linked folder: it's one entry
+        here = Path(top)
+        if here == root and ".git" in folders:
+            folders.remove(".git")
+        for name in [*folders, *files]:
+            path = here / name
+            if path.is_symlink() or not path.is_dir():
+                found[path.relative_to(root).as_posix()] = _digest(path)
+    git = root / ".git"
+    info = sorted((git / "info").iterdir()) if (git / "info").is_dir() else []
+    for path in [git / "config", *info]:
+        found[path.relative_to(root).as_posix()] = _digest(path)
+    return found
+
+
+def _digest(path: Path) -> str:
+    """Return a file's sha256 and executable bit, a link's target, or another entry's kind."""
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return "link " + str(path.readlink())
+        if not stat.S_ISREG(mode):
+            return f"mode {stat.S_IFMT(mode):o}"
+        with path.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError:
+        return "missing"
+    return ("x " if mode & stat.S_IXUSR else "") + digest
+
+
+def _ignored(root: Path, manifest: dict[str, str], paths: list[str]) -> set[str]:
+    """Return which of `paths` git would ignore.
+
+    Git answers in a new repo holding only copies of the clone's `.gitignore` files, so it
+    reads none of the config or attributes the arm could have written.
+    """
+    if not paths:
+        return set()
+    with tempfile.TemporaryDirectory(prefix="commons-replay-ignore-") as mirror:
+        for relative in manifest:
+            source = root / relative
+            if source.name == ".gitignore" and source.is_file() and not source.is_symlink():
+                copy = Path(mirror, relative)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, copy)
+        out = run_git(
+            mirror,
+            lambda env: subprocess.run(
+                [
+                    "/usr/bin/env",
+                    "sh",
+                    "-c",
+                    (
+                        # check-ignore exits 1 when it ignores none of them
+                        "git init --quiet || exit 2; "
+                        'git check-ignore --no-index -z --stdin; [ "$?" -le 1 ]'
+                    ),
+                ],
+                cwd=mirror,
+                env=env,
+                input="\0".join(paths),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GIT_TIMEOUT,
+            ),
+        )
     if out is None:
         msg = "git can't say which files the arm changed"
         raise UnreplayableError(msg)
-    return [item[3:] for item in out.split("\0") if item]
+    return {path for path in out.split("\0") if path}
 
 
 def _check_environment(command: str, home: Path) -> dict[str, str]:
