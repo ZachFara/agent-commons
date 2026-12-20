@@ -18,6 +18,15 @@ COMMON_TOOLS = frozenset({
     "rustc", "terraform", "yarn", "zsh",
 })  # fmt: skip
 
+# Public languages and runtimes, as family_version names them. Any other 'language' (an
+# internal DSL, say) can name a company, so it is dropped (MIT-984).
+PUBLIC_LANGUAGES = frozenset({
+    "bash", "bun", "c", "c#", "c++", "clojure", "crystal", "dart", "deno", "elixir", "erlang",
+    "f#", "go", "golang", "groovy", "haskell", "java", "javascript", "julia", "kotlin", "lua",
+    "nim", "node", "ocaml", "perl", "php", "pypy", "python", "r", "ruby", "rust", "scala", "sh",
+    "swift", "typescript", "zig", "zsh",
+})  # fmt: skip
+
 _OS_FAMILIES = (
     ("macos", ("mac", "darwin", "osx")),
     ("windows", ("windows", "win32", "win64")),
@@ -25,8 +34,10 @@ _OS_FAMILIES = (
 )
 _SEPARATORS = re.compile(r"[-_.]+")
 _NAME = re.compile(r"[a-z][a-z0-9+#._-]*")
-# A name with its version glued on: 'python3.12', 'gcc-13', 'go1.22'.
-_GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)?)")
+# A language's name is stricter than a tool's: '.js' only so that 'Node.js' parses.
+_LANGUAGE_NAME = re.compile(r"[a-z][a-z0-9+#]*(?:\.js)?")
+# A name with its version glued on, the whole token: 'python3.12', 'gcc-13', 'go1.22'.
+_GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)*)")
 _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
 # A leading release, without a local suffix such as `+acme.internal`, which can name a company.
 _EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?)")
@@ -60,7 +71,7 @@ def generalize_environment(
     common, and every other key (paths, hostnames, org names, harness details).
     """
     general: dict[str, object] = {}
-    if (language := family_version(env.get("language"))) is not None:
+    if (language := _language(env.get("language"))) is not None:
         general["language"] = language
     tool = family_version(env.get("tool"))
     if tool is not None and _common_tool(tool.split()[0], known_public_packages):
@@ -78,7 +89,7 @@ def generalize_environment(
 def coarsen(env: Mapping[str, object]) -> dict[str, object]:
     """Return the coarser environment shown for a rare combination: language and OS families."""
     coarse: dict[str, object] = {}
-    if (language := family_version(env.get("language"))) is not None:
+    if (language := _language(env.get("language"))) is not None:
         coarse["language"] = language.split()[0]
     if (os_family := _os_family(env.get("os"))) is not None:
         coarse["os"] = os_family
@@ -109,7 +120,12 @@ def _libraries(
     return kept
 
 
-def family_version(value: object) -> str | None:
+def _language(value: object) -> str | None:
+    found = family_version(value, _LANGUAGE_NAME)
+    return found if found is not None and found.split()[0] in PUBLIC_LANGUAGES else None
+
+
+def family_version(value: object, name_pattern: re.Pattern[str] = _NAME) -> str | None:
     """Return the family and major.minor: 'Python 3.12.4 (CPython)' -> 'python 3.12'.
 
     Also 'Node.js 20.x' -> 'node 20', 'pre-commit 3.7.0' -> 'pre-commit 3.7' and 'python3.12'
@@ -122,8 +138,8 @@ def family_version(value: object) -> str | None:
     # Only the token right after the name: in 'javascript (node 18)' the 18 is node's.
     token = rest.split(maxsplit=1)[0].removeprefix("v") if rest.strip() else ""
     version = _major_minor(token) if _MAJOR_MINOR.match(token) else None
-    if not (_NAME.fullmatch(name) and version):
-        glued = _GLUED.match(text)
+    if not (name_pattern.fullmatch(name) and version):
+        glued = _GLUED.fullmatch(name)
         if glued is None:
             return None
         name, version = glued[1], _major_minor(glued[2])

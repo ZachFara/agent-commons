@@ -1,7 +1,7 @@
 """Public package names, and how many reporters share an environment (MIT-970)."""
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -33,14 +33,28 @@ def replace_packages(conn: Connection, names: Mapping[str, str]) -> None:
                 copy.write_row((name, source))
 
 
-def reporters_per_environment(conn: Connection, environments: list[dict[str, object]]) -> list[int]:
-    """Return, for each environment, how many distinct reporters' entries have exactly it."""
+# Only approved, live entries count, and only from reporters with a track record: not
+# suspended, holding a key that isn't a test key, and older than `min_age` (decision
+# 2026-12-20-MIT-984), so throwaway keys and junk proposals can't reach k.
+_TRUSTED_REPORTERS = """
+SELECT count(DISTINCT r.id)
+FROM unnest(%(environments)s::jsonb[]) WITH ORDINALITY AS a (environment, i)
+LEFT JOIN entries e ON e.environment = a.environment
+    AND e.status = 'approved' AND e.superseded_by IS NULL AND e.deleted_at IS NULL
+LEFT JOIN reporters r ON r.id = e.created_by
+    AND r.suspended_at IS NULL AND r.created_at <= now() - %(min_age)s
+    AND EXISTS (SELECT 1 FROM api_keys k WHERE k.reporter_id = r.id AND NOT k.test)
+GROUP BY a.i ORDER BY a.i
+"""
+
+
+def reporters_per_environment(
+    conn: Connection, environments: list[dict[str, object]], min_age: timedelta
+) -> list[int]:
+    """Return, for each environment, how many trusted reporters' live entries have exactly it."""
     rows = conn.execute(
-        "SELECT count(DISTINCT e.created_by) "
-        "FROM unnest(%s::jsonb[]) WITH ORDINALITY AS a (environment, i) "
-        "LEFT JOIN entries e ON e.environment = a.environment "
-        "GROUP BY a.i ORDER BY a.i",
-        ([Jsonb(env) for env in environments],),
+        _TRUSTED_REPORTERS,
+        {"environments": [Jsonb(env) for env in environments], "min_age": min_age},
     ).fetchall()
     return [row[0] for row in rows]
 

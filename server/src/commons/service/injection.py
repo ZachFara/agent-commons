@@ -13,7 +13,7 @@ from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
-from commons.service.environments import shared_hits
+from commons.service.environments import find_shared, shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
 from commons.service.rates import limit
 from commons.store.connection import Connection
@@ -26,7 +26,7 @@ from commons.store.retrievals import (
     record_pushes,
     still_failing_pushes,
 )
-from commons.store.search import entry_hits, find_entries, library_hits
+from commons.store.search import entry_hits, library_hits
 from commons.store.searches import Searcher, privacy_mode
 from commons.store.task_events import (
     last_command_run,
@@ -133,10 +133,11 @@ def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Cand
     if cue.path == "session_index":
         libraries = (cue.environment or {}).get("libraries")
         found = library_hits(conn, libraries) if isinstance(libraries, dict) else []
+        found = shared_hits(conn, found)  # MIT-970 k rule, as in search
     else:
-        found = find_entries(conn, request)
+        found = find_shared(conn, request)  # MIT-970 k rule, ranked before the cut (MIT-984)
     check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
-    return [(hit, check) for hit in shared_hits(conn, found)]  # MIT-970 k rule, as in search
+    return [(hit, check) for hit in found]
 
 
 def _seen(
