@@ -118,8 +118,13 @@ def test_a_piped_test_run_is_judged_by_its_summary_not_the_pipe(
     env.run("post-tool-use", bash(session_id, piped, "2 passed in 0.1s"))
     env.run("post-tool-use", bash(session_id, piped, ""))  # no summary: not recorded
 
+    named = {
+        "failed_tests": ["sha256:" + hashlib.sha256(b"t.py::x").hexdigest()],
+        "passed_tests": [],
+        "tests_truncated": False,
+    }
     assert events(database_url, task_id) == [
-        ("test_run", {"command": piped, "exit_code": 1}),
+        ("test_run", {"command": piped, "exit_code": 1, **named}),
         ("test_run", {"command": piped, "exit_code": 0}),
     ]
     assert "failed in" not in json.dumps(spool(session_id))  # output is never kept
@@ -376,3 +381,32 @@ def test_full_trace_keeps_the_redacted_query(
     assert lookups(database_url, task_id) == [
         ("/mongodb/docs", "", "auth with [REDACTED:github_token]", "full_trace", False)
     ]
+
+
+def hashed(test_id: str) -> str:
+    return "sha256:" + hashlib.sha256(test_id.encode()).hexdigest()
+
+
+def test_test_ids_come_from_a_failures_error_text_and_a_cut_output(
+    env: HookEnv, session: tuple[str, str], database_url: str
+) -> None:
+    """A failed Bash call's output is in `error`; a long one is cut and marked truncated."""
+    session_id, task_id = session
+    outputs = Path(__file__).parent / "test_output"
+    failed = "Exit code 1\n" + (outputs / "pytest_single_fail.txt").read_text(encoding="utf-8")
+    env.run("post-tool-use-failure", bash_failed(session_id, "pytest -q", failed))
+    long = (outputs / "pytest_v_long.txt").read_text(encoding="utf-8")
+    env.run("post-tool-use", bash(session_id, "pytest -v 2>&1 | tail", long))
+
+    (_, first), (_, second) = events(database_url, task_id)
+    assert first == {
+        "command": "pytest -q",
+        "exit_code": 1,
+        "failed_tests": [hashed("tests/test_calc.py::test_divides")],
+        "passed_tests": [],
+        "tests_truncated": False,
+    }
+    assert second["exit_code"] == 1  # the summary, as before
+    assert second["failed_tests"] == [hashed("tests/test_many.py::test_row[117]")]
+    assert hashed("tests/test_many.py::test_row[119]") in second["passed_tests"]
+    assert second["tests_truncated"] is True

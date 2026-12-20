@@ -7,7 +7,7 @@ from psycopg import sql
 
 from commons.domain.entries import EntryStatus
 from commons.domain.observations import TaskEventKind
-from commons.domain.outcomes import OutcomeKind
+from commons.domain.outcomes import AttributionModel, OutcomeKind, VerdictResult
 from commons.domain.prompts import PromptKind
 from commons.domain.reporters import PRIVACY_DEFAULTS
 
@@ -17,6 +17,8 @@ MIRRORS: dict[str, tuple[str, ...]] = {
     "outcome_kind": get_args(OutcomeKind),
     "prompt_kind": get_args(PromptKind),
     "task_event_kind": get_args(TaskEventKind),
+    "attribution_model": get_args(AttributionModel),
+    "verdict_result": get_args(VerdictResult),
 }
 
 

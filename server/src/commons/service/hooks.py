@@ -13,6 +13,7 @@ from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
+from commons.privacy.test_ids import shared_test_run
 from commons.service.agent_text import TURN_NUDGES, turn_nudge_setting
 from commons.service.identity import current_reporter, test_traffic
 from commons.service.ranking import rank, ranking_is_stale
@@ -77,7 +78,8 @@ def record_tool_use(
         if task_id is None:
             return
         if test_run is not None:
-            add_task_event(conn, task_id, "test_run", test_run)
+            mode = privacy_mode(conn, reporter, task_id)
+            add_task_event(conn, task_id, "test_run", shared_test_run(test_run, mode))
         if file_change is not None:
             add_task_event(conn, task_id, "file_change", file_change)
         if doc_lookup is not None:
@@ -109,6 +111,7 @@ class StopResult:
     fixed_failing_tests: bool = False  # a failing test run followed later by a passing one
     searched: bool = False  # the task has at least one retrieval
     nudge: str | None = None  # the store's per-turn nudge, when it is on (decision 0034)
+    fixed_test_ids: frozenset[str] = frozenset()  # test ids that failed, then passed (MIT-944)
 
 
 def fixed_failing_tests(runs: list[ObservedRun]) -> bool:
@@ -117,6 +120,20 @@ def fixed_failing_tests(runs: list[ObservedRun]) -> bool:
     return first_failure is not None and any(
         run.exit_code == 0 and run.at > first_failure for run in runs
     )
+
+
+def fixed_test_ids(runs: list[ObservedRun]) -> frozenset[str]:
+    """Return the test ids some run named failed and a later run named passed (MIT-944).
+
+    Unlike `fixed_failing_tests`, a pass counts only for the ids it names, so a whole-suite
+    pass after one test failed fixes that test only if its id is in the pass list.
+    """
+    failed: set[str] = set()
+    fixed: set[str] = set()
+    for run in runs:
+        fixed |= failed & run.passed_tests
+        failed |= run.failed_tests
+    return frozenset(fixed)
 
 
 @dataclass(frozen=True)
@@ -163,6 +180,7 @@ def finish_turn(
         task_id,
         [item.entry_id for item in retrieved if not item.reported],
         fixed_failing_tests=fixed_failing_tests(runs),
+        fixed_test_ids=fixed_test_ids(runs),
         searched=bool(retrieved),
         nudge=nudge,
     )

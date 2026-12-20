@@ -1,0 +1,31 @@
+PASS src/price.test.js
+  ✓ formats price (2 ms)
+
+FAIL src/cart.test.js
+  cart
+    ✓ adds an item (4 ms)
+    ✕ applies discount (2 ms)
+    ○ skipped ships abroad
+
+  ● cart › applies discount
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 50
+    Received: 40
+
+      2 | describe("cart", () => {
+      3 |   test("adds an item", () => { expect(1 + 1).toBe(2); });
+    > 4 |   test("applies discount", () => { expect(40).toBe(50); });
+        |                                               ^
+      5 |   test.skip("ships abroad", () => {});
+      6 | });
+      7 |
+
+      at Object.toBe (src/cart.test.js:4:47)
+
+Test Suites: 1 failed, 1 passed, 2 total
+Tests:       1 failed, 1 skipped, 2 passed, 4 total
+Snapshots:   0 total
+Time:        1.529 s
+Ran all test suites.

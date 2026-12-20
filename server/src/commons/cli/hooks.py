@@ -106,6 +106,7 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
     name = str(payload["tool_name"])
     tool_input = payload.get("tool_input") or {}
     is_bash = name == "Bash"
+    output, cut = _output(payload, failed=failed)
     return ToolUse(
         session_id=str(payload["session_id"]),
         tool_name=name,
@@ -114,7 +115,8 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         new_text=None if is_bash or failed else _new_text(tool_input),
         old_text=None if is_bash or failed else _old_text(tool_input),
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
-        output=_output(payload) if is_bash and not failed else None,
+        output=output if is_bash else None,
+        output_cut=cut,
         doc_lookup=None if failed else doc_lookup(name, tool_input),
         description=_text(tool_input.get("description")) if is_bash else None,
         project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
@@ -125,13 +127,19 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _output(payload: Payload) -> str:
-    """Return the end of a Bash call's output, where test runners print their summary."""
+def _output(payload: Payload, *, failed: bool) -> tuple[str, bool]:
+    """Return the end of a Bash call's output, where runners print summaries; and if it was cut.
+
+    A failed call's output is in its `error` text (decision 0016).
+    """
     response = payload.get("tool_response") or {}
-    if not isinstance(response, dict):
-        return ""
-    text = f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
-    return text[-OUTPUT_TAIL:]
+    if failed:
+        text = str(payload.get("error") or "")
+    elif isinstance(response, dict):
+        text = f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
+    else:
+        text = ""
+    return text[-OUTPUT_TAIL:], len(text) > OUTPUT_TAIL
 
 
 def _old_text(tool_input: Payload) -> str | None:

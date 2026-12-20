@@ -1,0 +1,7 @@
+--- FAIL: TestDiscount (0.00s)
+    --- FAIL: TestDiscount/half (0.00s)
+        calc_test.go:13: got 40, want 50
+FAIL
+FAIL	example.com/shop/calc	0.246s
+ok  	example.com/shop/util	0.439s
+FAIL

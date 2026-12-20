@@ -34,13 +34,20 @@ def test_runs(conn: Connection, task_id: UUID) -> list[ObservedRun]:
     """The task's test runs, oldest first."""
     rows = conn.execute(
         "SELECT data->>'command', (data->>'exit_code')::int, created_at, "
-        "(data->>'at')::timestamptz FROM task_events "
+        "(data->>'at')::timestamptz, data->'failed_tests', data->'passed_tests' FROM task_events "
         "WHERE task_id = %s AND kind = 'test_run' ORDER BY created_at",
         (task_id,),
     ).fetchall()
     return [
-        ObservedRun(command=command, exit_code=code, at=at, client_at=client_at)
-        for command, code, at, client_at in rows
+        ObservedRun(
+            command=command,
+            exit_code=code,
+            at=at,
+            client_at=client_at,
+            failed_tests=frozenset(failed or ()),
+            passed_tests=frozenset(passed or ()),
+        )
+        for command, code, at, client_at, failed, passed in rows
     ]
 
 
