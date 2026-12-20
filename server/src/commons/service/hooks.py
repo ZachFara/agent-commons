@@ -21,7 +21,13 @@ from commons.store.connection import Connection
 from commons.store.doc_lookups import record_doc_lookup
 from commons.store.entries import approved_fixes
 from commons.store.models import model_id
-from commons.store.outcomes import locked_outcome, save_outcome, set_cost, set_used
+from commons.store.outcomes import (
+    locked_outcome,
+    save_outcome,
+    set_cost,
+    set_quote_match,
+    set_used,
+)
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
@@ -228,6 +234,8 @@ def _record_observation(
     record = merge_observation(locked_outcome(conn, item.retrieval_id), last)
     save_outcome(conn, item.retrieval_id, record)
     set_used(conn, item.retrieval_id, seen.used)
+    if seen.quote_match is not None:
+        set_quote_match(conn, item.retrieval_id, seen.quote_match)
 
 
 def _follows_matched_work(run: ObservedRun, seen: UseObservation) -> bool:
