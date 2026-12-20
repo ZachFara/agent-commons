@@ -176,7 +176,8 @@ class Cue:
     `query` is matched the way `search` matches (error text, a package name, a prompt).
     `signature` is a failure's error signature hash: entries with that signature go first,
     and a session is pushed entries for it once, however often it fails (MIT-951).
-    `check` is the command key of the failing check that cued it, if one did.
+    `check` is the command key of the failing check that cued it, if one did. `error_type` is
+    the failure's, the only part of `query` a hosted server gets outside full_trace (MIT-994).
     """
 
     path: PushPath
@@ -184,6 +185,7 @@ class Cue:
     environment: dict[str, object] | None = None
     signature: str | None = None
     check: str | None = None
+    error_type: str | None = None
 
 
 def push_path(value: object) -> PushPath:

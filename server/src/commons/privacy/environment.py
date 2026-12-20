@@ -39,6 +39,9 @@ _LANGUAGE_NAME = re.compile(r"[a-z][a-z0-9+#]*(?:\.js)?")
 # A name with its version glued on, the whole token: 'python3.12', 'gcc-13', 'go1.22'.
 _GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)*)")
 _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
+# A dependency's version spec with no direct reference: no URL (which can carry a token), path,
+# `@`, `git+`, `file:` or local `+suffix`; anything else drops the library (MIT-994).
+_PLAIN_SPEC = re.compile(r"[\w.*,<>=!~^| -]{0,64}", re.ASCII)
 # A leading release, without a local suffix such as `+acme.internal`, which can name a company.
 _EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?)")
 
@@ -84,6 +87,24 @@ def generalize_environment(
         if kept:
             general["libraries"] = kept
     return general
+
+
+def shared_libraries(
+    libraries: Mapping[object, object], known_public_packages: Collection[str] | None
+) -> dict[str, str]:
+    """Return the libraries a push cue may send a hosted server: names with plain version specs.
+
+    A library whose spec is a direct reference is dropped. With `known_public_packages`
+    (normalized names; entry mode), only those names are kept: internal ones name a company.
+    """
+    return {
+        name: " ".join(spec.split())
+        for name, spec in libraries.items()
+        if isinstance(name, str)
+        and isinstance(spec, str)
+        and _PLAIN_SPEC.fullmatch(spec)
+        and (known_public_packages is None or package_name(name) in known_public_packages)
+    }
 
 
 def coarsen(env: Mapping[str, object]) -> dict[str, object]:
