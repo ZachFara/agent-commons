@@ -194,6 +194,18 @@ def test_a_signature_closes_with_the_check_that_failed_in_the_same_runs() -> Non
     assert found.error_signatures == {"5" * 16}
 
 
+def test_a_narrower_test_command_closes_the_full_commands_episode() -> None:
+    """One fix: passing one test, then the full command, is one recovery, not two."""
+    test = "tests/test_a.py::test_x"
+    task = Task().run("pytest tests/test_a.py", 1, tests=((test,), ())).edit()
+    task.run("pytest tests/test_a.py", 1, tests=((test,), ())).edit()
+    task.run("pytest tests/test_a.py::test_x", 0, tests=((), (test,)))
+    task.run("pytest tests/test_a.py", 0, tests=((), (test,)))
+    [found] = detect_recoveries(task.events)
+    assert (found.matched_by, found.check_key, found.attempts) == ("test_id", test, 2)
+    assert not found.flaky
+
+
 def test_the_most_reliable_match_names_the_row() -> None:
     task = Task().run(SUITE, 1, signature="5" * 16).edit().run(SUITE, 1, signature="5" * 16)
     task.edit().run(SUITE, 0)

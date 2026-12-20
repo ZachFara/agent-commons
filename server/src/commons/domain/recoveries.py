@@ -230,12 +230,13 @@ def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
             _fail(failing, check, run)
         elif check in failing:
             closed.append(failing.pop(check))
-    # A signature's episode passes when one of its commands does, or when a check that
-    # failed in the same runs passes: the same failures were fixed.
+    # A signature's or command's episode passes when a check that failed in the same runs
+    # passes: the same failures were fixed (a narrower test command before the full one).
+    # A signature's episode also passes when one of its commands does.
     fixed = {at for episode in closed for at in episode.failed_runs}
     for check, episode in list(failing.items()):
-        passed = run.exit_code == 0 and run.key in episode.keys
-        if check[0] == "error_signature" and (passed or episode.failed_runs & fixed):
+        passed = check[0] == "error_signature" and run.exit_code == 0 and run.key in episode.keys
+        if check[0] != "test_id" and (passed or episode.failed_runs & fixed):
             closed.append(failing.pop(check))
     return closed
 
