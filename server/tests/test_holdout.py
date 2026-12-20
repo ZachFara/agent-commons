@@ -21,8 +21,10 @@ from commons.domain.usage import UseObservation
 from commons.service import holdout, injection, search
 from commons.service.hooks import finish_turn
 from commons.service.identity import acting_as
+from commons.store import decay
 from commons.store.connection import Connection
 from commons.store.models import model_id
+from commons.store.outcome_stats import OUTCOME_STATS, OUTCOME_STATS_PARAMS
 from commons.store.outcomes import save_holdout_check, task_retrieval
 from commons.store.tasks import start_task
 from commons.web import app as web
@@ -197,6 +199,26 @@ def test_held_out_and_shown_pushes_are_judged_the_same_way(
     assert held_judged["diff_check"][-1] is False
     assert shown_unreported == [shown_entry]
     assert held_unreported == []
+
+
+def track_record(db: psycopg.Connection, entry_id: uuid.UUID) -> tuple[object, ...]:
+    """The entry's (used_outcomes, successes) and its count of decay's used outcomes."""
+    stats = db.execute(
+        "SELECT used_outcomes, successes FROM ({stats}) s WHERE entry_id = %(entry)s".replace(
+            "{stats}", OUTCOME_STATS
+        ),
+        {**OUTCOME_STATS_PARAMS, "entry": entry_id},
+    ).fetchone()
+    return (stats, len(decay.used_outcomes(db).get(entry_id, [])))
+
+
+def test_a_held_out_push_is_no_track_record(db: psycopg.Connection, reporter: uuid.UUID) -> None:
+    held, held_entry, _ = pushed_and_stopped(db, reporter, ALWAYS)
+    _, shown_entry, _ = pushed_and_stopped(db, reporter, NEVER)
+
+    assert judged(db, held)["outcome"] == ("yes", "tests_passed")
+    assert track_record(db, held_entry) == (None, 0)
+    assert track_record(db, shown_entry) == ((1, 1), 1)
 
 
 # ---------------------------------------------------------------- the estimate
