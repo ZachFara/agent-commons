@@ -211,6 +211,16 @@ def test_an_edited_block_is_refreshed_in_place(tmp_path: Path) -> None:
     assert claude_md.read_text(encoding="utf-8") == expected
 
 
+def test_removing_a_block_right_after_a_line_keeps_that_line_break(tmp_path: Path) -> None:
+    start, end = agent_text.CLAUDE_MD_MARKERS
+    claude_md = tmp_path / "CLAUDE.md"
+    claude_md.write_text(f"top\n{start}\nold line\n{end}\nbottom\n", encoding="utf-8")
+
+    assert set_claude_md_block(claude_md, present=False)
+
+    assert claude_md.read_text(encoding="utf-8") == "top\nbottom\n"
+
+
 def test_install_hooks_adds_the_block_only_when_asked(tmp_path: Path) -> None:
     settings = tmp_path / "settings.json"
     claude_md = tmp_path / "CLAUDE.md"

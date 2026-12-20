@@ -103,8 +103,9 @@ def install_hooks(settings_path: Path) -> InstallResult:
 
 _START, _END = CLAUDE_MD_MARKERS
 _BLOCK = re.compile(rf"{re.escape(_START)}\n.*?{re.escape(_END)}\n?", re.DOTALL)
-# The block with the newline before it that `set_claude_md_block` added to set it apart.
-_SET_APART = re.compile(rf"\n?{_BLOCK.pattern}", re.DOTALL)
+# The block with the blank line before it that `set_claude_md_block` added to set it apart;
+# a newline that only ends the user's previous line is theirs and stays.
+_SET_APART = re.compile(rf"(?:(?<=\n)\n)?{_BLOCK.pattern}", re.DOTALL)
 
 
 def set_claude_md_block(path: Path, *, present: bool) -> bool:
