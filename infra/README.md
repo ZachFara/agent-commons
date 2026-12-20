@@ -86,7 +86,8 @@ Targets: lose at most a day of data (RPO 24 h), and be back within an hour (RTO 
   with an error naming them, and GitHub emails you about the failed run. A table that has rows
   in production but none in the dump also fails the run.
 - **Restore drill**: on the 2nd of each month the same workflow decrypts the newest backup,
-  restores it, and checks every table's row count against the counts saved at backup time. It
+  restores it, checks every table's row count against the counts saved at backup time, and
+  re-applies production's deletions (`commons admin replay-deletions`). It
   fails if the newest backup is over 48 hours old (nightly backups have stopped). Run it any
   time with `gh workflow run backup -f drill=true`.
 - **GitHub pauses schedules** in a repository with no activity for 60 days. The daily copies
@@ -140,6 +141,10 @@ Targets: lose at most a day of data (RPO 24 h), and be back within an hour (RTO 
    `pg_restore --no-owner --no-privileges --clean --if-exists -d "<new branch URL>" commons.dump`
    (Postgres 18 client tools).
 4. Check it with `uv run python tools/backup_counts.py compare "<new branch URL>" counts.json`.
+   Then re-apply every deletion made since the backup, from the database it replaces:
+   `COMMONS_DATABASE_URL="<new branch URL>" uv run commons migrate && COMMONS_DATABASE_URL="<new
+   branch URL>" uv run commons admin replay-deletions --from "<old production URL>"`
+   (decision 2026-12-19-MIT-968-deletion). Skipping it brings deleted text back.
 5. Point production at it: `gcloud secrets versions add agent-commons-production-database-url
    --data-file=-` with the new URL, then redeploy so Cloud Run reads the new version.
 

@@ -179,6 +179,12 @@ jobs:
           "$PG/pg_restore" --no-owner --no-privileges --exit-on-error -d "$SCRATCH" commons.dump
           uv run python tools/backup_counts.py compare "$SCRATCH" counts.json
           COMMONS_DATABASE_URL="$SCRATCH" uv run commons migrate
+      # Decision 2026-12-19-MIT-968-deletion: a restore re-applies deletions made since the dump.
+      - name: Re-apply production's deletions
+        run: |
+          BACKUP_URL="$(gcloud secrets versions access latest --secret agent-commons-production-backup-url)"
+          echo "::add-mask::$BACKUP_URL"
+          COMMONS_DATABASE_URL="$SCRATCH" uv run commons admin replay-deletions --from "$BACKUP_URL"
 
   # Decision 0028: a failed run emails the owner when the oldest review waits over 3 days.
   review-queue:

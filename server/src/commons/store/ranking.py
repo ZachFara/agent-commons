@@ -20,7 +20,7 @@ FROM counted_attribution_verdicts v
 JOIN counted_retrievals r ON r.id = v.retrieval_id
 JOIN reporters rp ON rp.id = r.reporter_id
 JOIN entries e ON e.id = r.entry_id
-WHERE e.status = 'approved' AND v.used_for_credit
+WHERE e.status = 'approved' AND e.deleted_at IS NULL AND v.used_for_credit
   AND v.result = ANY(%(decisive)s::verdict_result[])
 """
 
@@ -32,7 +32,7 @@ SELECT e.id,
        (SELECT count(*) FILTER (WHERE v.diff_match > 0)::float / nullif(count(v.diff_match), 0)
         FROM counted_attribution_verdicts v JOIN counted_retrievals r ON r.id = v.retrieval_id
         WHERE r.entry_id = e.id AND v.used_for_credit AND v.attribution_model = %(use)s)
-FROM entries e WHERE e.status = 'approved'
+FROM entries e WHERE e.status = 'approved' AND e.deleted_at IS NULL
 """
 
 USE_MODEL: AttributionModel = "diff_check"

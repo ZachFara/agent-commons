@@ -37,6 +37,7 @@ from commons.service import (
     contributors,
     corrections,
     decay,
+    deletions,
     doctor,
     judge,
     keys,
@@ -206,6 +207,17 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     rescans.add_argument(
         "--apply", action="store_true", help="Store the new reports and reopen what needs it."
     )
+    delete = actions.add_parser(
+        "delete-reporter", help="Erase every entry a reporter proposed (a company's request)."
+    )
+    delete.add_argument("pseudonym")
+    delete.add_argument("--by", required=True, help="Who is acting (your pseudonym).")
+    replay = actions.add_parser(
+        "replay-deletions", help="Re-apply another database's deletions here (after a restore)."
+    )
+    replay.add_argument(
+        "--from", dest="source", required=True, help="URL of the database whose log to replay."
+    )
     relevant = actions.add_parser(
         "relevance-candidates", help="Print real searches to label, as JSON lines (0025)."
     )
@@ -262,6 +274,8 @@ def _admin(args: argparse.Namespace) -> int:
         "role": _role,
         "rescan": _rescan,
         "relevance-candidates": _relevance_candidates,
+        "delete-reporter": _delete_reporter,
+        "replay-deletions": _replay_deletions,
     }
     if action in delegated:
         return delegated[action](args)
@@ -349,6 +363,25 @@ def _rescan(args: argparse.Namespace) -> int:
             f"{len(changed)} entr(ies) would change, {reopened} would reopen; "
             "nothing written (use --apply)\n"
         )
+    return 0
+
+
+def _delete_reporter(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        actor = find_reporter(conn, args.by)
+        if actor is None:
+            msg = f"No reporter {args.by!r}."
+            raise NotFoundError(msg)
+        with acting_as(actor):
+            count = deletions.delete_reporter(conn, args.pseudonym)
+    sys.stdout.write(f"deleted {count} entr(ies) of {args.pseudonym}\n")
+    return 0
+
+
+def _replay_deletions(args: argparse.Namespace) -> int:
+    with connect(args.source) as source, connect() as target:
+        count = deletions.replay(target, source)
+    sys.stdout.write(f"re-applied deletions: {count} entr(ies) erased here\n")
     return 0
 
 
@@ -566,6 +599,25 @@ def _mine(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _delete_mine_arguments(parser: argparse.ArgumentParser) -> None:
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--entry", type=UUID, help="The entry to delete (see `commons mine`).")
+    which.add_argument("--all", action="store_true", help="Delete every entry you proposed.")
+
+
+def _delete_mine(args: argparse.Namespace) -> int:
+    entry_id: UUID | None = args.entry
+    server = hosted_server_or_none()
+    if server is not None:
+        with remote_client(*server) as client:
+            count = RemoteBackend(client).delete_mine(entry_id)
+    else:
+        with connect() as conn:
+            count = deletions.delete_mine(conn, entry_id)
+    sys.stdout.write(f"deleted {count} entr(ies): their text is gone for good\n")
+    return 0
+
+
 def _prompts(_args: argparse.Namespace) -> int:
     with connect() as conn:
         versions = insights.prompt_versions(conn)
@@ -712,6 +764,9 @@ COMMANDS: dict[str, Command] = {
     "search": Command("Preview search results (no retrieval logged).", _search, _search_arguments),
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
+    "delete-mine": Command(
+        "Delete your entries: --entry <id>, or --all.", _delete_mine, _delete_mine_arguments
+    ),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
     "judge": Command(
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
