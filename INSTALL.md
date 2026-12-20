@@ -80,7 +80,8 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
   "session_token_budget": 1500,
   "max_entries_per_injection": 2,
   "once_per_entry_per_session": true,
-  "risky": "skip"
+  "risky": "skip",
+  "session_index_size": 3
 }
 ```
 
@@ -91,7 +92,9 @@ an entry the risk scanner flagged) or `warn` (push it only as a warning). A miss
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
 logging anything. On a hosted server these settings can only tighten the defaults above (turn a
 path off, raise a `min_score`, lower the budget), never loosen them, and every push counts
-against the key's search rate limit.
+against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
+repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
+when it is on; every prompt sends its SHA-256, never its text.
 
 ## 5. Agent instructions
 

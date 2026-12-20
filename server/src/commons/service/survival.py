@@ -39,6 +39,16 @@ CHECK_BUDGET = 10.0  # seconds for the daily check, well under SessionStart's 30
 CLOCK_SKEW = timedelta(seconds=5)
 _REF = re.compile(r"refs/[A-Za-z0-9._/-]+")
 Send = Callable[[str, UUID, SurvivalVerdict], None]
+# Config a hostile repo could use to run a program, overridden for every git command. The
+# empty safe.directory resets a user's `safe.directory=*`, so git refuses a repo another
+# user owns even then.
+_HARDENED = {
+    "core.fsmonitor": "false",
+    "diff.external": "",
+    "core.hooksPath": "/dev/null",
+    "log.showSignature": "false",
+    "safe.directory": "",
+}
 
 
 @dataclass(frozen=True)
@@ -187,15 +197,22 @@ def _read(path: Path) -> _Record | None:
 
 
 def _git(
+    repo: Path | str,
     run: Callable[[dict[str, str]], "subprocess.CompletedProcess[str]"],
     *,
     raise_timeout: bool = False,
 ) -> str | None:
-    """Run one git command; its stdout, or None if git is missing or the command failed.
+    """Run one git command in `repo`; its stdout, or None if it failed or can't run safely.
 
-    The environment drops GIT_* variables: inside a git hook they point at another repo.
+    A repo another user owns is skipped. The environment drops GIT_* variables (inside a git
+    hook they point at another repo), reads no system config and sets `_HARDENED`.
     """
+    if not _owned(repo):
+        return None
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env |= {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": str(len(_HARDENED))}
+    for index, (key, value) in enumerate(_HARDENED.items()):
+        env |= {f"GIT_CONFIG_KEY_{index}": key, f"GIT_CONFIG_VALUE_{index}": value}
     try:
         done = run(env)
     except subprocess.TimeoutExpired:
@@ -207,8 +224,16 @@ def _git(
     return done.stdout if done.returncode == 0 else None
 
 
+def _owned(repo: Path | str) -> bool:
+    try:
+        return Path(repo).stat().st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def _common_dir(repo: Path) -> Path | None:
     out = _git(
+        repo,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "rev-parse", "--git-common-dir"],
             cwd=repo,
@@ -217,7 +242,7 @@ def _common_dir(repo: Path) -> Path | None:
             text=True,
             check=False,
             timeout=GIT_TIMEOUT,
-        )
+        ),
     )
     return None if not out else (repo / out.strip()).resolve()
 
@@ -225,6 +250,7 @@ def _common_dir(repo: Path) -> Path | None:
 def _default_branch(repo: Path) -> tuple[str, str] | None:
     """Return the default branch's ref and tip: origin's HEAD, else main, else master."""
     out = _git(
+        repo,
         lambda env: subprocess.run(
             [
                 "/usr/bin/env",
@@ -241,7 +267,7 @@ def _default_branch(repo: Path) -> tuple[str, str] | None:
             text=True,
             check=False,
             timeout=GIT_TIMEOUT,
-        )
+        ),
     )
     found = {}
     for line in (out or "").splitlines():
@@ -255,6 +281,7 @@ def _default_branch(repo: Path) -> tuple[str, str] | None:
 
 def _head_commits(repo: Path) -> list[tuple[str, datetime]]:
     out = _git(
+        repo,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "log", "--format=%H %ct", "--max-count=200", "HEAD"],
             cwd=repo,
@@ -263,7 +290,7 @@ def _head_commits(repo: Path) -> list[tuple[str, datetime]]:
             text=True,
             check=False,
             timeout=GIT_TIMEOUT,
-        )
+        ),
     )
     pairs = (line.split(" ") for line in (out or "").splitlines())
     return [(sha, datetime.fromtimestamp(int(at), UTC)) for sha, at in pairs]
@@ -272,6 +299,7 @@ def _head_commits(repo: Path) -> list[tuple[str, datetime]]:
 def _default_commits(repo: Path, tip: str) -> frozenset[str]:
     """Return the default branch's 200 most recent commits, as far back as HEAD's are read."""
     out = _git(
+        repo,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "log", "--stdin", "--format=%H", "--max-count=200"],
             input=f"{tip}\n",
@@ -281,7 +309,7 @@ def _default_commits(repo: Path, tip: str) -> frozenset[str]:
             text=True,
             check=False,
             timeout=GIT_TIMEOUT,
-        )
+        ),
     )
     return frozenset((out or "").split())
 
@@ -294,6 +322,7 @@ def _default_log(record: _Record, timeout: float) -> str | None:
     if not Path(record.repo).is_dir():
         return None
     return _git(
+        record.repo,
         lambda env: subprocess.run(
             [
                 "/usr/bin/env",
@@ -306,6 +335,7 @@ def _default_log(record: _Record, timeout: float) -> str | None:
                 "--unified=0",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--no-renames",
             ],
             input=f"{record.base}..{record.ref}\n",

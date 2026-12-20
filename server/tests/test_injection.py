@@ -116,6 +116,7 @@ def test_the_config_overrides_the_defaults() -> None:
         {"max_entries_per_injection": 0},
         {"once_per_entry_per_session": 1},
         {"risky": "maybe"},
+        {"session_index_size": -1},
     ],
 )
 def test_a_malformed_config_is_refused(raw: object) -> None:
