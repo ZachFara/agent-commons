@@ -6,16 +6,18 @@ left, and logs a retrieval for each entry it chose, including ones the holdout w
 """
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
+from typing import Literal
 from uuid import UUID
 
 from commons.domain.commands import planned_install
 from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
+from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
-from commons.service.environments import shared_hits
+from commons.service.environments import find_shared, shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
 from commons.service.rates import limit
 from commons.store.connection import Connection
@@ -28,7 +30,7 @@ from commons.store.retrievals import (
     record_pushes,
     still_failing_pushes,
 )
-from commons.store.search import anchored_hits, entry_hits, find_entries, library_hits
+from commons.store.search import anchored_hits, entry_hits, library_hits
 from commons.store.searches import Searcher, privacy_mode
 from commons.store.task_events import (
     last_command_run,
@@ -98,6 +100,8 @@ def _pushes(
     """Choose and fit the cue's entries, and log a retrieval for each."""
     request = SearchRequest(cue.query, task_id, cue.environment, CANDIDATES)
     pushed = pushed_in_task(conn, task_id)
+    if cue.signature in pushed.signatures:
+        return []  # the agent was already shown what this failure matches (MIT-951)
     seen = _seen(conn, task_id, cue.path, pushed, config)
     min_score = config.paths[cue.path].min_score
     chosen = [
@@ -107,7 +111,8 @@ def _pushes(
     ]
     pushes = _fit(chosen, pushed.tokens, task_id, config, cue.path)
     if pushes:
-        _log(conn, request, cue, [push for push, _ in pushes])
+        cue_log = PushCue(request.task_id, cue.path, request.query, cue.signature)
+        log_pushes(conn, cue_log, [push for push, _ in pushes])
     return pushes
 
 
@@ -135,12 +140,14 @@ def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Cand
     if cue.path == "session_index":
         libraries = (cue.environment or {}).get("libraries")
         found = library_hits(conn, libraries) if isinstance(libraries, dict) else []
+        found = shared_hits(conn, found)  # MIT-970 k rule, as in search
     elif cue.path in {"install", "edit"}:
-        found = _anchored(conn, cue)
+        found = shared_hits(conn, _anchored(conn, cue))  # MIT-970 k rule, as in search
     else:
-        found = find_entries(conn, request)
+        found = find_shared(conn, request)  # MIT-970 k rule, ranked before the cut (MIT-984)
+        found = _signature_first(found, cue.signature)
     check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
-    return [(hit, check) for hit in shared_hits(conn, found)]  # MIT-970 k rule, as in search
+    return [(hit, check) for hit in found]
 
 
 def _anchored(conn: Connection, cue: Cue) -> list[SearchHit]:
@@ -203,6 +210,25 @@ def _fit(
     return fitted
 
 
+def _signature_first(hits: list[SearchHit], signature: str | None) -> list[SearchHit]:
+    """Put hits whose symptom has the failure's error signature first, as full matches.
+
+    shortcut: the signature is computed from each text candidate's symptom, so an entry the
+    text match misses is missed; look it up by an indexed entry column once entries keep one.
+    """
+    if signature is None:
+        return hits
+    exact = [
+        replace(hit, relevance=1.0)
+        for hit in hits
+        if (found := error_signature(hit.symptom)) is not None and found.hash == signature
+    ]
+    ids = {hit.entry_id for hit in exact}
+    return sorted(exact, key=lambda hit: hit.score, reverse=True) + [
+        hit for hit in hits if hit.entry_id not in ids
+    ]
+
+
 def _piece(path: PushPath, hit: SearchHit) -> str:
     """One entry's part of the text: its id (Stop), id and title (the index), or the entry."""
     if path == "stop":
@@ -229,16 +255,30 @@ def _eligible(
 
     Search also returns retired entries to callers below their fix version (decision 0026);
     a push injects only approved entries, so those are left to `search` (MIT-941 push §3).
+    Search only demotes an entry for another major version of a library the caller has
+    (`version_factor`); a push skips it (MIT-951).
     """
     return (
         hit.fixed_in is None
+        and hit.version_factor >= 1.0
         and hit.score >= min_score
         and hit.entry_id not in seen
         and not (hit.risks and config.risky == "skip")
     )
 
 
-def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push]) -> None:
+@dataclass(frozen=True)
+class PushCue:
+    """Where a push's retrievals go: its task, the path that fired and the text it saw."""
+
+    task_id: UUID
+    path: PushPath | Literal["fallback"]
+    text: str
+    signature: str | None = None  # the error signature hash a failure push answered
+
+
+def log_pushes(conn: Connection, cue: PushCue, pushes: list[Push]) -> None:
+    """Write one retrieval per entry a push chose, held out or not."""
     reporter_id = current_reporter(conn)
     searcher = Searcher(
         reporter_id=reporter_id,
@@ -251,9 +291,10 @@ def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push])
         msg = "the injection templates have no version"
         raise RuntimeError(msg)
     # The cue is local session text, so like a doc lookup's query it is kept only in full_trace.
-    full = privacy_mode(conn, reporter_id, request.task_id) == "full_trace"
-    query = scrub(request.query) if full else None
-    record_pushes(conn, PushLog(request.task_id, cue.path, query, version_id), pushes, searcher)
+    full = privacy_mode(conn, reporter_id, cue.task_id) == "full_trace"
+    query = scrub(cue.text) if full else None
+    log = PushLog(cue.task_id, cue.path, query, version_id, cue.signature)
+    record_pushes(conn, log, pushes, searcher)
 
 
 def render(hit: SearchHit) -> str:

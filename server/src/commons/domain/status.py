@@ -4,6 +4,7 @@ from uuid import UUID
 
 from commons.domain.decay import DecayFlag, DecayKind
 from commons.domain.entries import EntryStatus
+from commons.domain.recoveries import RecoveryCounts
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class StoreStatus:
     tasks_30d: int
     outcomes_30d: int
     top_entries: list[TopEntry]
+    recoveries_30d: RecoveryCounts
     decaying: tuple[DecayFlag, ...] = ()
 
     def decay_counts(self) -> dict[DecayKind, int]:

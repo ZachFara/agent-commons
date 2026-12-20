@@ -11,6 +11,9 @@ PushPath = Literal[
     "failure", "test_output", "install", "edit", "prompt", "session_index", "stop", "compaction"
 ]
 PUSH_PATHS: tuple[PushPath, ...] = get_args(PushPath)
+# Where an agent asked: the `search` tool, `commons_get`, or either from the commons-researcher
+# subagent, which marks its calls (MIT-954).
+PullPath = Literal["search", "mcp_get", "subagent"]
 RiskyMode = Literal["warn", "skip"]
 
 DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
@@ -154,12 +157,15 @@ class Cue:
     """What a push path saw that might call for an entry: its text and the environment.
 
     `query` is matched the way `search` matches (error text, a package name, a prompt).
+    `signature` is a failure's error signature hash: entries with that signature go first,
+    and a session is pushed entries for it once, however often it fails (MIT-951).
     `check` is the command key of the failing check that cued it, if one did.
     """
 
     path: PushPath
     query: str
     environment: dict[str, object] | None = None
+    signature: str | None = None
     check: str | None = None
 
 

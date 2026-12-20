@@ -98,11 +98,59 @@ against the key's search rate limit. `session_index_size` is how many entry titl
 repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
 when it is on; every prompt sends its SHA-256, never its text.
 
+The `failure` and `test_output` paths fire when a Bash command fails, or when its tests fail
+behind a pipe, and push the fixes for that error once per session. They read the repo's
+lockfiles (`uv.lock`, `poetry.lock`, `requirements*.txt`, `package-lock.json`,
+`pnpm-lock.yaml`, `Cargo.lock`, `go.sum`) for installed versions; only the libraries the error
+names are sent. Against a hosted server a push that takes over 1.5 seconds is skipped, so the
+agent never waits on it; `~/.local/state/agent-commons/injection-timeouts.json` counts the
+skips per path.
+
+When a failure matches no entry, the hook can ask outside instead (decision
+`2026-12-20-MIT-966-fallback-router`): runtime, build and environment errors go to the
+package's GitHub issues and release notes, and API errors to Context7 docs if you switch that
+on. A cheap model (`claude-haiku-5-5`) summarizes the answer, and the agent sees the summary,
+labeled as unverified outside info, with a link. It needs `ANTHROPIC_API_KEY` in the hook's
+environment and is off without it; `GH_TOKEN` or `GITHUB_TOKEN`, if set, lifts GitHub's limit of
+10 unauthenticated searches a minute. What leaves the machine is the package name and the
+error's last line with paths and numbers taken out. Set it in the `fallback` object:
+
+```json
+"fallback": {
+  "enabled": true,
+  "context7": false,
+  "promote_helpful": 3,
+  "promote_reporters": 2
+}
+```
+
+`context7` costs money, so it is off. A summary stays out of search and out of the review queue
+until `promote_helpful` helpful verdicts from `promote_reporters` reporters send it to review.
+`commons fallback "<error text>"` previews the lookup without storing anything, and
+`commons fallback-sources` shows how each kind of source has done.
+
+The hooks also notice recoveries: a check (a test, a build) that failed at least twice with the
+code changing in between, then passed. Only hashes and counts are stored. Tune or turn this off
+in the `capture` object of the same config:
+
+```json
+"capture": {"enabled": true, "min_failures": 2, "window_minutes": 60}
+```
+
+`min_failures` is how many failures with an edit between them count (1 to 20), and
+`window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
+`commons status` and the dashboard's Overview show the counts.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on
 surprise, report at the end) whenever it connects, so don't edit the user's `CLAUDE.md`. If an
 earlier install added an `## Agent Commons` section to `~/.claude/CLAUDE.md`, offer to remove it.
+
+If the user asks for it, `commons install-hooks --claude-md` adds one marked sentence about
+Agent Commons to the `CLAUDE.md` next to the settings file (`~/.claude/CLAUDE.md` by default),
+and `commons install-hooks --remove-claude-md` takes it out again. Nothing else in the file
+changes, and it is never added without the flag.
 
 ## 6. Identity
 

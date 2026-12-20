@@ -26,6 +26,7 @@ from commons.domain.errors import (
     RateLimitedError,
 )
 from commons.domain.injection import Cue
+from commons.domain.lockfiles import is_lockfile, parse_lockfile
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -53,16 +54,24 @@ from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks, survival
 from commons.service.hooks import StopResult
-from commons.service.identity import configured_injection, configured_test_runners, read_config
+from commons.service.identity import (
+    configured_capture,
+    configured_injection,
+    configured_test_runners,
+    read_config,
+)
 from commons.service.injection import inject_for_session
 from commons.service.local_state import (
     append_spool,
     bind_privacy_mode,
     bound_privacy_mode,
     cached_frequencies,
+    cached_libraries,
+    count_skipped_injection,
     prune_spools,
     read_spool,
     save_frequencies,
+    save_libraries,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -165,7 +174,11 @@ class LocalBackend:
     ) -> StopResult | None:
         """Record the turn's observations."""
         with self._connection() as conn:
-            seen = hooks.TurnSeen(cost=cost, fixed_failing_command=fixed_failing_command is True)
+            seen = hooks.TurnSeen(
+                cost=cost,
+                fixed_failing_command=fixed_failing_command is True,
+                capture=configured_capture(),
+            )
             return hooks.finish_turn(conn, session_id, model, used, seen)
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
@@ -206,8 +219,13 @@ class RemoteBackend:
         """Use `client`, already pointed at the server with the API key."""
         self._client = client
 
-    def _post(self, step: str, body: dict[str, Any]) -> dict[str, Any]:
-        response = self._client.post(f"/api/hooks/{step}", json=body)
+    def _post(
+        self, step: str, body: dict[str, Any], timeout: float | None = None
+    ) -> dict[str, Any]:
+        wait = httpx2.USE_CLIENT_DEFAULT if timeout is None else timeout
+        # build_request, not post(timeout=...): Starlette's TestClient refuses a timeout there.
+        request = self._client.build_request("POST", f"/api/hooks/{step}", json=body, timeout=wait)
+        response = self._client.send(request)
         if response.status_code == httpx2.codes.UNAUTHORIZED:
             reason = _error_message(response) or "unknown API key"
             msg = f"The hosted server rejected the API key ({reason}). Run `commons join` again."
@@ -247,6 +265,9 @@ class RemoteBackend:
         command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
+        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them.
+        agent = (command_run or file_change or {}).get("agent_id")
+        file_change, command_run = _without_agent(file_change), _without_agent(command_run)
         body: dict[str, Any] = {
             "session_id": session_id,
             "test_run": test_run,
@@ -273,6 +294,8 @@ class RemoteBackend:
             if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
                 command_run = {k: v for k, v in command_run.items() if k != "description"}
             body["command_run"] = command_run
+        if agent is not None:
+            body["agent_id"] = agent
         self._post("tool-use", body)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
@@ -329,6 +352,7 @@ class RemoteBackend:
         }
         if fixed_failing_command is not None:
             body["fixed_failing_command"] = fixed_failing_command
+        body["capture"] = asdict(configured_capture())  # servers before MIT-945 ignore it
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -365,16 +389,24 @@ class RemoteBackend:
         self._post("prompt", {"session_id": session_id, **prompt})
 
     def inject(self, session_id: str, cue: Cue) -> str | None:
-        """Have the server decide and render the injection, under this machine's config."""
+        """Have the server decide and render the injection, under this machine's config.
+
+        A push must never hold the agent up: past INJECT_TIMEOUT it is skipped and counted.
+        """
         body = {
             "session_id": session_id,
             "path": cue.path,
             "query": cue.query,
             "environment": cue.environment,
+            "signature": cue.signature,
             "check": cue.check,
             "injection": read_config().get("injection"),
         }
-        context = self._post("inject", body).get("context")
+        try:
+            context = self._post("inject", body, INJECT_TIMEOUT).get("context")
+        except httpx2.TimeoutException:
+            count_skipped_injection(cue.path)
+            return None
         return context if isinstance(context, str) else None
 
     def mine(self) -> list[dict[str, Any]]:
@@ -416,6 +448,10 @@ class RemoteBackend:
         return frequencies
 
 
+def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
+    return None if record is None else {k: v for k, v in record.items() if k != "agent_id"}
+
+
 def remote_client(url: str, key: str) -> httpx2.Client:
     """Return an HTTP client for a hosted server, authenticated with the API key."""
     return httpx2.Client(
@@ -424,6 +460,7 @@ def remote_client(url: str, key: str) -> httpx2.Client:
 
 
 REMOTE_TIMEOUT = 10.0
+INJECT_TIMEOUT = 1.5  # seconds; a push arrives while the agent waits on its tool call
 
 
 def on_session_start(
@@ -457,15 +494,23 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
     test_run, command_run = _runs(use) if use.command is not None else (None, None)
-    file_change: dict[str, object] | None = None
-    if use.file_path is not None and use.new_text is not None:
-        file_change = {
-            "path_sha256": _sha256(use.file_path),
-            "content_sha256": _sha256(use.new_text),
-        }
+    file_change = _file_change(use)
     lookup = _scrubbed(use.doc_lookup)
     if command_run is not None or file_change is not None or lookup is not None:
         backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
+
+
+def _file_change(use: ToolUse) -> dict[str, object] | None:
+    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945)."""
+    if use.file_path is None or use.new_text is None:
+        return None
+    change: dict[str, object] = {
+        "path_sha256": _sha256(use.file_path),
+        "content_sha256": _sha256(use.new_text),
+    }
+    if use.agent_id is not None:
+        change["agent_id"] = use.agent_id
+    return change
 
 
 def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
@@ -504,7 +549,72 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     if use.description:
         command_run["description_sha256"] = _sha256(use.description)
         command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
+    if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
+        command_run["agent_id"] = use.agent_id
     return test_run, command_run
+
+
+def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
+    """Return the push cue for a failed Bash call, or a test run that failed behind exit 0.
+
+    The cue is the output's error signature: its hash, its type, template and library as the
+    text to match, and the locked versions of the libraries the output names. None when the
+    call was interrupted, nothing failed, or the output shows no error.
+    """
+    command, output = use.command, use.output or ""
+    if command is None or (failed and use.exit_code is None):
+        return None
+    if not failed:
+        runners = configured_test_runners()
+        if not is_test_command(command, runners) or not observed_exit_code(
+            command, use.exit_code, output, runners
+        ):
+            return None
+    found = error_signature(output)
+    if found is None:
+        return None
+    template = _PLACEHOLDER.sub(" ", found.message_template)
+    query = " ".join(part for part in (found.error_type, template, found.library) if part)
+    named = _named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
+    return Cue(
+        "failure" if failed else "test_output",
+        query,
+        {"libraries": named} if named else None,
+        signature=found.hash,
+    )
+
+
+_PLACEHOLDER = re.compile(r"<\w+>")  # what message_template put in place of literal values
+
+
+def _locked_libraries(session_id: str, project_dir: str | None) -> dict[str, str]:
+    """Return the repo's locked versions, read on the session's first failure and kept."""
+    if (cached := cached_libraries(session_id)) is not None:
+        return cached
+    locked: dict[str, str] = {}
+    root = Path(project_dir) if project_dir else None
+    for path in sorted(root.iterdir()) if root is not None and root.is_dir() else []:
+        if not is_lockfile(path.name) or not path.is_file():
+            continue
+        try:
+            locked.update(parse_lockfile(path.name, path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # a malformed lockfile gives no versions, never a failed hook
+    save_libraries(session_id, locked)
+    return locked
+
+
+def _named_libraries(locked: dict[str, str], output: str) -> dict[str, str]:
+    """Return the locked libraries the output names; only these leave the machine."""
+    text = output.lower()
+    return {
+        name: version
+        for name, version in locked.items()
+        if any(
+            re.search(rf"(?<![\w.@-]){re.escape(spelling)}(?![\w-])", text)
+            for spelling in {name, name.replace("-", "_")}
+        )
+    }
 
 
 def _command_record(use: ToolUse) -> dict[str, object]:

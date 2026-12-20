@@ -46,6 +46,7 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
+from commons.domain.recoveries import capture_config
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.error_signatures import (
@@ -57,7 +58,7 @@ from commons.privacy.error_signatures import (
 )
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, fallback, hooks, imports
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
@@ -229,15 +230,27 @@ def _session_start(conn: Connection, body: Body) -> Body:
 
 
 def _tool_use(conn: Connection, body: Body) -> Body:
+    file_change = _file_change(body.get("file_change"))
+    command_run = _command_run(body.get("command_run"))  # absent from hooks before MIT-942
+    if (agent := body.get("agent_id")) is not None:  # a subagent's call (MIT-945)
+        if not (isinstance(agent, str) and _AGENT_ID.fullmatch(agent)):
+            msg = "agent_id must be up to 100 letters, digits, - and _."
+            raise InvalidInputError(msg)
+        for record in (file_change, command_run):
+            if record is not None:
+                record["agent_id"] = agent
     hooks.record_tool_use(
         conn,
         _session_id(body),
         _test_run(body),
-        _file_change(body.get("file_change")),
+        file_change,
         _doc_lookup(body.get("doc_lookup")),
-        _command_run(body.get("command_run")),  # absent from hooks before MIT-942
+        command_run,
     )
     return {}
+
+
+_AGENT_ID = re.compile(r"[\w-]{1,100}", re.ASCII)
 
 
 def _test_run(body: Body) -> dict[str, object] | None:
@@ -464,11 +477,17 @@ def _inject(conn: Connection, body: Body) -> Body:
             "environment an object and check a string."
         )
         raise InvalidInputError(msg)
+    hashed = body.get("signature")  # the failure paths' error signature hash (MIT-951)
+    if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
+        msg = "signature must be an error signature hash, 16 hex digits."
+        raise InvalidInputError(msg)
     check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
-    cue = Cue(push_path(body["path"]), query, environment, check)
+    cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
     # The client's settings may only tighten the server's defaults, never loosen them.
     config = stricter(injection_config(body.get("injection")), InjectionConfig())
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
+        injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}
     return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
@@ -587,6 +606,7 @@ def _stop(conn: Connection, body: Body) -> Body:
             paired=matched_in is not None,
             cost=_cost(body.get("cost")),  # absent from hooks older than MIT-600
             fixed_failing_command=body.get("fixed_failing_command") is True,  # since MIT-652
+            capture=capture_config(body.get("capture")),  # absent from hooks before MIT-945
         ),
     )
     if result is None:

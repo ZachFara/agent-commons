@@ -127,6 +127,7 @@ class ToolUse:
     doc_lookup: DocLookup | None = None  # Context7 query-docs only
     description: str | None = None  # Bash only: what the agent said the command does
     project_dir: str | None = None  # paths under it stay in a command's key, made relative
+    agent_id: str | None = None  # the subagent that made the call; None for the main agent
 
 
 # The outcomes token columns are int4. Cache reads re-read the context on every call, so a long
@@ -141,6 +142,11 @@ class TaskCost:
     tokens_in: int  # input, cache creation and cache read tokens
     tokens_out: int
     wall_clock_seconds: float
+
+
+def is_install_command(command: str) -> bool:
+    """Return whether a shell command installs packages (pip, uv add, npm install...)."""
+    return INSTALL.search(command) is not None
 
 
 def is_test_command(command: str, extra_patterns: Sequence[str] = ()) -> bool:

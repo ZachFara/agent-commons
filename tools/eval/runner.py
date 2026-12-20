@@ -476,13 +476,16 @@ def session_files(
 
 
 def plugin_copy(workdir: Path) -> Path:
-    """Copy the plugin into the session's temp dir, without its hooks.
+    """Copy the plugin into the session's temp dir: its manifest and skill only.
 
     The plugin's hooks are the ones `commons join` installs, which the session's settings
     already carry (pointing at this checkout's `commons`), so loading both would run each twice.
+    Its subagent and slash command are pull paths of their own (MIT-954), left out so a skill
+    session measures the skill alone.
     """
     target = workdir / "plugin"
-    shutil.copytree(PLUGIN, target, ignore=shutil.ignore_patterns("hooks"), dirs_exist_ok=True)
+    skipped = shutil.ignore_patterns("hooks", "agents", "commands")
+    shutil.copytree(PLUGIN, target, ignore=skipped, dirs_exist_ok=True)
     return target
 
 

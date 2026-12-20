@@ -49,6 +49,7 @@ from commons.service import (
 from commons.service.identity import current_key, current_pseudonym, serving_hosted
 from commons.store import insights
 from commons.store.connection import Connection, connect
+from commons.store.recoveries import recovery_counts
 from commons.store.search import entry_hits
 from commons.web import charts
 from commons.web.admin_auth import Endpoint, admin_only
@@ -149,6 +150,11 @@ class Dashboard:
             }
         )
         return self._render(request, "prompts.html", "prompts", data)
+
+    async def paths(self, request: Request) -> Response:
+        """Render per querying path what it fired, cost and earned over 30 days (MIT-955)."""
+        data = await self._load(lambda conn: {"paths": insights.path_report(conn)})
+        return self._render(request, "paths.html", "paths", data)
 
     async def mine(self, request: Request) -> Response:
         """Render the caller's own entries and what happened to them (decision 0035)."""
@@ -292,7 +298,7 @@ class Dashboard:
         return await self._act(request, run)
 
     async def exclude_task(self, request: Request) -> Response:
-        """Exclude a whole task's retrievals, searches and doc lookups."""
+        """Exclude a whole task's retrievals, searches, doc lookups and recoveries."""
         if not _same_origin(request, hosted=self._hosted):
             return PlainTextResponse("Cross-origin request refused.", status_code=403)
         reason = str((await request.form()).get("reason") or "")
@@ -477,6 +483,15 @@ def _overview_data(conn: Connection) -> dict[str, Any]:
         "funnel": insights.proposal_funnel(conn),
         "buckets": insights.FUNNEL_BUCKETS,
         "approved_use": insights.approved_use(conn),
+        "recovered": recovery_counts(conn, ACTIVITY_DAYS),
+        "recoveries": charts.stacked_bars(
+            days,
+            {
+                "Recoveries": [row["recoveries"] for row in daily],
+                "Flaky": [row["flaky"] for row in daily],
+            },
+            classes=("good-fill", "s1-tint"),
+        ),
     }
 
 
@@ -581,6 +596,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
         ("/activity", pages.activity, "GET", "admin"),
         ("/searches", pages.searches, "GET", "admin"),
         ("/prompts", pages.prompts, "GET", "admin"),
+        ("/paths", pages.paths, "GET", "admin"),
         ("/people", pages.people, "GET", "admin"),
         ("/entries/{entry_id:uuid}/review", pages.review, "POST", "review"),
         ("/keys", pages.create_key, "POST", "admin"),

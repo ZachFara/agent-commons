@@ -1,7 +1,8 @@
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
-from commons.domain.injection import PUSH_PATHS, PushPath
+from commons.domain.injection import PUSH_PATHS, PullPath, PushPath
 from commons.domain.search import SearchHit, SearchRequest
 from commons.store.connection import Connection
 from commons.store.search import _SEARCHABLE
@@ -11,8 +12,8 @@ _INSERT = (
     "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
     "rank_position, score_at_retrieval, relevance, version_factor, outcome_score, "
     "excluded, revision, prompt_version_id, search_id, path, injected, template_version_id, "
-    "tokens_injected, check_event_id) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "tokens_injected, error_signature_hash, check_event_id, pointed_by) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 
@@ -42,6 +43,7 @@ def record_retrievals(
     hits: list[SearchHit],
     searcher: Searcher,
     search_id: UUID,
+    path: PullPath = "search",
 ) -> None:
     """Log one retrievals row per returned entry, with its rank, score and score factors."""
     with conn.cursor() as cursor:
@@ -51,8 +53,10 @@ def record_retrievals(
                 (
                     *_row(hit, rank, request.task_id, request.query, searcher),
                     search_id,
-                    "search",
+                    path,
                     True,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -78,6 +82,7 @@ class Pushed:
 
     entries: frozenset[UUID]  # every entry a push path chose, injected or held out
     tokens: int  # tokens actually injected
+    signatures: frozenset[str]  # error signatures the failure paths answered
 
 
 @dataclass(frozen=True)
@@ -85,11 +90,12 @@ class PushLog:
     """Where a push path's retrievals rows go and what they share."""
 
     task_id: UUID
-    path: PushPath
+    path: PushPath | Literal["fallback"]  # the fallback on a miss shares the push limits
     # the redacted cue in full_trace, else None: a push's cue is local session text (a
     # command's output, a prompt), kept only where traces are shared (DESIGN.md §6)
     query: str | None
     template_version_id: UUID
+    signature: str | None = None  # the error signature hash a failure push answered
 
 
 def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: Searcher) -> None:
@@ -105,7 +111,9 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
                     push.injected,
                     log.template_version_id,
                     push.tokens,
+                    log.signature,
                     push.check_event_id,
+                    None,
                 )
                 for rank, push in enumerate(pushes, start=1)
             ],
@@ -115,13 +123,14 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
 def pushed_in_task(conn: Connection, task_id: UUID) -> Pushed:
     """Return the entries the push paths chose in this task and the tokens they injected."""
     rows = conn.execute(
-        "SELECT entry_id, injected, coalesce(tokens_injected, 0) FROM retrievals "
-        "WHERE task_id = %s AND path = ANY(%s)",
-        (task_id, list(PUSH_PATHS)),
+        "SELECT entry_id, injected, coalesce(tokens_injected, 0), error_signature_hash "
+        "FROM retrievals WHERE task_id = %s AND path = ANY(%s)",
+        (task_id, [*PUSH_PATHS, "fallback"]),
     ).fetchall()
     return Pushed(
-        entries=frozenset(entry for entry, _, _ in rows),
-        tokens=sum(tokens for _, injected, tokens in rows if injected),
+        entries=frozenset(entry for entry, *_ in rows),
+        tokens=sum(tokens for _, injected, tokens, _ in rows if injected),
+        signatures=frozenset(signature for *_, signature in rows if signature is not None),
     )
 
 
@@ -148,3 +157,43 @@ def still_failing_pushes(conn: Connection, task_id: UUID) -> list[tuple[UUID, UU
     """Entries pushed in this task whose check still fails, with that check, first pushed first."""
     rows = conn.execute(_STILL_FAILING, {"task": task_id}).fetchall()
     return [(entry, check) for entry, check, _ in sorted(rows, key=lambda row: row[2])]
+
+
+def pointing_push(
+    conn: Connection, task_id: UUID, entry_id: UUID, reporter_id: UUID
+) -> UUID | None:
+    """Return the latest push that showed this entry in the task, if one did."""
+    row = conn.execute(
+        "SELECT id FROM retrievals WHERE task_id = %s AND entry_id = %s AND reporter_id = %s "
+        "AND path = ANY(%s) AND injected ORDER BY created_at DESC LIMIT 1",
+        (task_id, entry_id, reporter_id, list(PUSH_PATHS)),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+@dataclass(frozen=True)
+class Get:
+    """One entry an agent expanded with `commons_get`, and the push that pointed to it."""
+
+    task_id: UUID
+    hit: SearchHit
+    path: PullPath
+    pointed_by: UUID | None
+
+
+def record_get(conn: Connection, get: Get, searcher: Searcher) -> None:
+    """Log the retrievals row of a `commons_get` call: the whole entry entered the context."""
+    conn.execute(
+        _INSERT,
+        (
+            *_row(get.hit, 1, get.task_id, None, searcher),
+            None,
+            get.path,
+            True,
+            None,
+            get.hit.approx_tokens(),
+            None,
+            None,
+            get.pointed_by,
+        ),
+    )

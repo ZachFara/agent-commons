@@ -42,6 +42,7 @@ from commons.service import (
     deletions,
     doctor,
     environments,
+    fallback,
     judge,
     keys,
     purges,
@@ -58,7 +59,11 @@ from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend, remote_client
-from commons.service.hook_install import default_settings_path, install_hooks
+from commons.service.hook_install import (
+    default_settings_path,
+    install_hooks,
+    set_claude_md_block,
+)
 from commons.service.identity import (
     acting_as,
     active_store,
@@ -70,6 +75,7 @@ from commons.service.identity import (
 )
 from commons.store import insights
 from commons.store.connection import connect
+from commons.store.fallback import source_rates
 from commons.store.migrate import apply_migrations
 from commons.store.reporters import find_reporter
 
@@ -164,15 +170,58 @@ def _status(_args: argparse.Namespace) -> int:
         f"  {top.success_rate():.0%} of {top.used_outcomes}  {top.entry_id}  {top.symptom[:60]}"
         for top in result.top_entries
     ]
+    found = result.recoveries_30d
+    lines.append(
+        f"recoveries in the last 30 days: {found.recoveries} ({_share(found.searched_share())} "
+        f"searched Commons first), plus {found.flaky} flaky checks "
+        f"({_share(found.flaky_share())} of checks that failed and then passed)"
+    )
     flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
     lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
 
-def _report(_args: argparse.Namespace) -> int:
+def _share(share: float | None) -> str:
+    return "n/a" if share is None else f"{share:.0%}"
+
+
+def _report_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json", action="store_true", help="Print only the per-path figures, as JSON."
+    )
+
+
+_PATH_COLUMNS = (
+    "fired",
+    "injected",
+    "held_out",
+    "tokens_injected",
+    "helpful",
+    "harmful",
+    "ignored",
+)
+
+
+def _report(args: argparse.Namespace) -> int:
     with connect() as conn:
+        paths = insights.path_report(conn)
         flags = decay.decay_flags(conn)
+    if args.json:  # read by cost-lens; the shape is in docs/decisions/*-MIT-955-*.md
+        sys.stdout.write(json.dumps({"window_days": 30, "paths": paths}, indent=1) + "\n")
+        return 0
+    sys.stdout.write(
+        "querying paths, last 30 days (verdicts from credited attribution models only):\n"
+        f"  {'path':<14}" + "".join(f"{c:>16}" for c in (*_PATH_COLUMNS, "net_tokens"))
+    )
+    for row in paths:
+        net = "-" if row["net_tokens"] is None else row["net_tokens"]
+        sys.stdout.write(
+            f"\n  {row['path']:<14}"
+            + "".join(f"{row[c]:>16}" for c in _PATH_COLUMNS)
+            + f"{net:>16}"
+        )
+    sys.stdout.write("\n")
     sys.stdout.write(
         "entries flagged as decaying (advice only; retire from the dashboard):\n"
         if flags
@@ -247,7 +296,7 @@ def _correct_arguments(parser: argparse.ArgumentParser) -> None:
     change.add_argument("field", choices=CORRECTION_FIELDS)
     change.add_argument("value", help="used: yes|partial|no|unknown; excluded: true|false")
     task = actions.add_parser(
-        "exclude-task", help="Exclude a task's retrievals, searches and lookups."
+        "exclude-task", help="Exclude a task's retrievals, searches, lookups and recoveries."
     )
     task.add_argument("task_id", type=UUID)
     undo = actions.add_parser("undo", help="Undo a correction (and the rest of its batch).")
@@ -610,6 +659,60 @@ def _inject(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fallback_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("error", help="The failure's output, as a failure path would see it.")
+    parser.add_argument("--library", help="The library it is about, if the text doesn't say.")
+    parser.add_argument("--version", help="The installed version of that library.")
+    parser.add_argument("--language", help="The session's language, e.g. python.")
+
+
+def _fallback(args: argparse.Namespace) -> int:
+    environment: dict[str, object] = {"language": args.language} if args.language else {}
+    if args.library:
+        environment["libraries"] = {args.library: args.version or ""}
+    miss = fallback.classify(Cue("failure", args.error, environment))
+    sys.stdout.write(_fallback_preview(miss) + "\n")
+    return 0
+
+
+def _fallback_preview(miss: fallback.Miss | None) -> str:
+    """Describe what the fallback would do for this miss, asking the sources if it is on."""
+    if miss is None:
+        return "no fallback: not an API or environment error, or no package named"
+    package = miss.package
+    installed = f" {package.installed}" if package.installed else ""
+    head = f"{miss.kind} error in {package.ecosystem}:{package.name}{installed}\n"
+    head += f"sent to sources: {miss.terms}\n"
+    configured = fallback.configured()
+    if configured is None or (miss.kind == "api" and not configured.config.context7):
+        return head + (
+            "fallback is off: fallback.enabled, no ANTHROPIC_API_KEY, or for API errors "
+            "fallback.context7"
+        )
+    found = fallback.look_up(miss, configured)
+    if found is None:
+        return head + "no source answered"
+    summary = found[0]
+    return (
+        f"{head}cause: {summary.cause}\nfix: {summary.fix}\n"
+        f"source: {summary.finding.source} {summary.finding.url}\npreview only, nothing stored"
+    )
+
+
+def _fallback_sources(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        rates = source_rates(conn, 30)
+    for rate in rates:
+        share = f"{rate.helpful / rate.injected:.0%}" if rate.injected else "-"
+        sys.stdout.write(
+            f"{rate.source}: injected {rate.injected}, helpful {rate.helpful} ({share}), "
+            f"harmful {rate.harmful}\n"
+        )
+    if not rates:
+        sys.stdout.write("no fallback summaries injected in the last 30 days\n")
+    return 0
+
+
 def _show_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("entry_id", type=UUID)
 
@@ -760,6 +863,15 @@ def _install_hooks_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--settings", type=Path, default=None, help="Claude Code settings.json to update."
     )
+    claude_md = parser.add_mutually_exclusive_group()
+    claude_md.add_argument(
+        "--claude-md",
+        action="store_true",
+        help="Also add a marked one-line Agent Commons block to the CLAUDE.md next to settings.",
+    )
+    claude_md.add_argument(
+        "--remove-claude-md", action="store_true", help="Remove that block from CLAUDE.md."
+    )
 
 
 def _install_hooks(args: argparse.Namespace) -> int:
@@ -767,10 +879,15 @@ def _install_hooks(args: argparse.Namespace) -> int:
     result = install_hooks(path)
     if not result.changed:
         sys.stdout.write(f"hooks already installed in {path}\n")
-        return 0
-    sys.stdout.write(f"hooks installed in {path}\n")
+    else:
+        sys.stdout.write(f"hooks installed in {path}\n")
     if result.backup_path:
         sys.stdout.write(f"previous settings saved to {result.backup_path}\n")
+    if args.claude_md or args.remove_claude_md:
+        claude_md = path.with_name("CLAUDE.md")
+        changed = set_claude_md_block(claude_md, present=args.claude_md)
+        done = "added to" if args.claude_md else "removed from"
+        sys.stdout.write(f"Agent Commons block {done if changed else 'unchanged in'} {claude_md}\n")
     return 0
 
 
@@ -814,7 +931,11 @@ COMMANDS: dict[str, Command] = {
     "pending": Command("List entries awaiting human review.", _pending),
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
-    "report": Command("List entries flagged as stale, absorbed or dormant.", _report),
+    "report": Command(
+        "Per-path figures (--json for cost-lens), then entries flagged as decaying.",
+        _report,
+        _report_arguments,
+    ),
     "join": Command(
         "Join a hosted server: check the key, save it, install hooks.",
         onboarding.join,
@@ -831,6 +952,14 @@ COMMANDS: dict[str, Command] = {
     "search": Command("Preview search results (no retrieval logged).", _search, _search_arguments),
     "inject": Command(
         "Preview what a push path would inject (no retrieval logged).", _inject, _inject_arguments
+    ),
+    "fallback": Command(
+        "Preview the fallback for a failure Commons has no entry for (nothing stored).",
+        _fallback,
+        _fallback_arguments,
+    ),
+    "fallback-sources": Command(
+        "Helpful rate of fallback summaries by source over 30 days.", _fallback_sources
     ),
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
