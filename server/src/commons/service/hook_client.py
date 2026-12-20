@@ -367,9 +367,10 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     """
     command = use.command or ""
     at = datetime.now(UTC).isoformat()
-    is_test = _is_test(command)
+    runners = configured_test_runners()
+    is_test = is_test_command(command, runners)
     code = (
-        observed_exit_code(command, use.exit_code, use.output or "", configured_test_runners())
+        observed_exit_code(command, use.exit_code, use.output or "", runners)
         if is_test
         else use.exit_code
     )
@@ -377,7 +378,7 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     if is_test and code is not None:
         test_run = {"command": scrub(command_tail(command)), "exit_code": code, "at": at}
     command_run: dict[str, object] = {
-        "key": scrub(command_key(command, use.project_dir)),
+        "key": scrub(command_key(command, use.project_dir, runners)),
         "key_version": KEY_VERSION,
         "exit_code": code,
         "is_test": is_test,
@@ -461,10 +462,6 @@ def _turn_commands(records: list[dict[str, object]]) -> list[CommandRun]:
 
 def _exit_code(value: object) -> int | None:
     return value if isinstance(value, int) else None
-
-
-def _is_test(command: str) -> bool:
-    return is_test_command(command, configured_test_runners())
 
 
 def _evidence(records: list[dict[str, object]], retrieved_at: datetime) -> list[Evidence]:

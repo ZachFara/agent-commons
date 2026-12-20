@@ -174,8 +174,10 @@ def test_configured_test_runners_count(
     settings = json.loads(config.read_text(encoding="utf-8"))
     config.write_text(json.dumps({**settings, "test_runners": [r"\./check\.sh"]}), encoding="utf-8")
     session_id, task_id = session
-    env.run("post-tool-use", bash(session_id, "./check.sh"))
+    env.run("post-tool-use", bash(session_id, "./check.sh && git status"))
     assert [kind for kind, _ in events(database_url, task_id)] == ["test_run"]
+    (run,) = command_runs(database_url, task_id)
+    assert (run["key"], run["is_test"]) == ("check.sh", True)
 
 
 # Every Bash call as a command run with a normalized key (MIT-942).

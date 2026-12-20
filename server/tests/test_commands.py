@@ -22,7 +22,7 @@ KEYS: list[tuple[str, str]] = [
         "python -m pytest /Users/z/app/tests/test_x.py::TestA::test_b -vv --tb=short",
         "pytest tests/test_x.py::TestA::test_b",
     ),
-    ("python3.12 -m pytest -k 'auth or login'", "pytest -k <str>"),
+    ("python3.12 -m pytest -k 'auth or login'", "pytest -k <str:f625cc34>"),
     (".venv/bin/pytest server/tests/test_cli.py --color=yes", "pytest server/tests/test_cli.py"),
     ("cd server && uv run --no-sync pytest -q", "pytest"),
     ("pytest && echo done", "pytest"),
@@ -55,14 +55,14 @@ KEYS: list[tuple[str, str]] = [
         "docker compose -f /Users/z/app/db/compose.yml up -d",
         "docker compose -f db/compose.yml up -d",
     ),
-    ("docker exec 4f2a9c1b7e3d psql -c 'select 1'", "docker exec <hash> psql -c <str>"),
+    ("docker exec 4f2a9c1b7e3d psql -c 'select 1'", "docker exec <hash> psql -c <str:822ae07d>"),
     # uv and pip.
     ("uv sync --all-extras", "uv sync --all-extras"),
     ("uv add 'httpx>=0.27'", "uv add httpx>=0.27"),
     ("pip install -q requests==2.32.3", "pip install requests==2.32.3"),
     ("nice -n 10 pip3 install -r requirements.txt", "pip install -r requirements.txt"),
     # git.
-    ("git commit -m 'fix the thing'", "git commit -m <str>"),
+    ("git commit -m 'fix the thing'", "git commit -m <str:995f01a9>"),
     ("git show 4f2a9c1b7e3d", "git show <hash>"),
     ("git log --oneline -20", "git log --oneline -20"),
     ("git -C /Users/z/other status", "git -C <path> status"),
@@ -74,7 +74,7 @@ KEYS: list[tuple[str, str]] = [
     ("ls /private/var/folders/xy/T/tmp1 -la", "ls <tmp> -la"),
     ("journalctl --since 2026-12-19T10:00:00Z", "journalctl --since <time>"),
     ("python scripts/report.py --at 1766140800", "python scripts/report.py --at <time>"),
-    ("python -c 'import sys; print(sys.version)'", "python -c <str>"),
+    ("python -c 'import sys; print(sys.version)'", "python -c <str:bb8af111>"),
     ("uvicorn app:main --port=8002", "uvicorn app:main --port=<port>"),
     ("ls ~/projects/x", "ls <path>"),
     # Nothing but plumbing: the last command stays; a quote that never closes has no key.
@@ -108,6 +108,10 @@ DIFFERENT = [
     ("make lint", "make test"),
     ("cargo test -p a", "cargo test -p b"),
     ("pip install foo", "pip install bar"),
+    # Quoted targets stay apart: each becomes a digest of its own text.
+    ("pytest -k 'auth or login'", "pytest -k 'not slow'"),
+    ('jest -t "renders header"', 'jest -t "submits form"'),
+    ('bash -c "pytest tests/a.py"', 'bash -c "pytest tests/b.py"'),
 ]
 
 
@@ -119,6 +123,12 @@ def test_retries_of_one_check_share_a_key(first: str, second: str) -> None:
 @pytest.mark.parametrize(("first", "second"), DIFFERENT)
 def test_different_checks_keep_different_keys(first: str, second: str) -> None:
     assert command_key(first, PROJECT) != command_key(second, PROJECT)
+
+
+def test_a_configured_runner_is_the_main_command() -> None:
+    """The key names the command whose result `is_test` and the exit code carry."""
+    assert command_key("make check && git status") == "git status"
+    assert command_key("make check && git status", extra_patterns=[r"make check"]) == "make check"
 
 
 def test_without_a_project_every_absolute_path_is_a_placeholder() -> None:
