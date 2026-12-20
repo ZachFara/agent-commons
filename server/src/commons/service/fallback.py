@@ -9,14 +9,15 @@ as unverified outside info. Each error signature is looked up once and cached in
 After enough helpful credited verdicts from enough reporters the entry joins the review queue.
 
 What may leave the machine follows the session's privacy mode (MIT-992): nothing in local
-mode, and in entry mode only the generalized error line about a package on the public list.
+mode, and in entry mode only the error line's plain words and public names, about a package
+on the public list.
 A hosted server keeps each reporter's lookups apart and looks them up again after EXPIRE, so
 one client's error text never plants an entry that other tenants are shown.
 """
 
 import hashlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -40,7 +41,7 @@ from commons.domain.fallback import (
 )
 from commons.domain.injection import Cue, InjectionConfig, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
-from commons.privacy.environment import package_name
+from commons.privacy.environment import generalize_terms, package_name, term_roots
 from commons.privacy.redaction import redact_proposal, scrub
 from commons.privacy.risks import scan_proposal
 from commons.service import agent_text
@@ -148,32 +149,33 @@ def fallback_injection(
     """Look the miss up outside (or in the cache) and inject the summary, logging it."""
     on = cue.path in FALLBACK_PATHS and config.paths[cue.path].enabled
     miss = classify(cue) if on else None
-    if (
-        miss is None
-        or (miss.kind == "api" and not fallback.config.context7)
-        or not _may_leave(conn, task_id, miss.package)
-    ):
+    if miss is None or (miss.kind == "api" and not fallback.config.context7):
         return None
-    if _commons_matches(conn, task_id, cue, config):
-        return None  # held out or already shown: not a miss, and the holdout must stay clean
+    miss = _leaving(conn, task_id, miss)
+    # A match held out or already shown is not a miss, and the holdout must stay clean.
+    if miss is None or _commons_matches(conn, task_id, cue, config):
+        return None
     entry_id = _entry_for(conn, task_id, miss, fallback)
     if entry_id is None:
         return None
     return _push(conn, PushCue(task_id, "fallback", cue.query), entry_id, config)
 
 
-def _may_leave(conn: Connection, task_id: UUID, package: Package) -> bool:
-    """Whether the session's privacy mode lets this miss leave the machine (DESIGN.md section 6).
+def _leaving(conn: Connection, task_id: UUID, miss: Miss) -> Miss | None:
+    """Return the miss as it may leave the machine, or None if it may not (DESIGN.md §6).
 
-    Local mode sends nothing. Entry mode sends only generalized text, which never names an
-    internal package, so the package must be on the public list (`commons admin
-    refresh-packages`); full trace sends the scrubbed error line whatever the package.
+    It follows the session's privacy mode. Local mode sends nothing. Entry mode sends only
+    generalized text: the package must be on the public list (`commons admin
+    refresh-packages`), and so must every name the error line carries, or that name stays
+    home. Full trace sends the scrubbed error line as it is.
     """
     mode = privacy_mode(conn, current_reporter(conn), task_id)
     if mode != "entry":
-        return mode == "full_trace"
-    name = package_name(package.name)
-    return name in known_packages(conn, [name])
+        return miss if mode == "full_trace" else None
+    name = package_name(miss.package.name)
+    known = known_packages(conn, term_roots(miss.terms) | {name})
+    terms = generalize_terms(miss.terms, known)
+    return replace(miss, terms=terms) if name in known and terms else None
 
 
 def _commons_matches(conn: Connection, task_id: UUID, cue: Cue, config: InjectionConfig) -> bool:

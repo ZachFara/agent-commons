@@ -32,6 +32,7 @@ from commons.domain.fallback import (
 )
 from commons.domain.injection import Cue, InjectionConfig, PathConfig
 from commons.domain.search import SearchRequest
+from commons.privacy.environment import generalize_terms, term_roots
 from commons.service import agent_text, fallback, fallback_sources, injection, ranking
 from commons.service.identity import acting_as, serving_hosted
 from commons.store.reporters import upsert_reporter
@@ -636,6 +637,42 @@ def test_entry_mode_names_only_public_packages_outside(
         fallback.fallback_injection(db, uuid.uuid4(), cue, DEFAULT, setup(recorded(sent))) is None
     )
     assert [r.url.path for r in sent] == ["/pypi/acme_billing/json"]
+
+
+def test_entry_mode_keeps_internal_names_in_the_error_line_home(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    """A public package's frame doesn't make the internal module beside it public."""
+    del reporter
+    error = (
+        "Traceback (most recent call last):\n"
+        '  File "/srv/.venv/lib/python3.12/site-packages/numpy/core/multiarray.py", line 1\n'
+        "acme_billing.ledger.LedgerError: version mismatch with numpy.core.multiarray"
+    )
+    sent: list[httpx2.Request] = []
+    shown = fallback.fallback_injection(
+        db, uuid.uuid4(), numpy_cue(error), DEFAULT, setup(recorded(sent))
+    )
+
+    assert shown is not None
+    [search] = [r for r in sent if r.url.path == "/search/issues"]
+    query = search.url.params["q"]
+    turn = json.dumps(summarizer_turn(sent))
+    symptom = db.execute("SELECT symptom FROM entries WHERE id = %s", shown.entry_ids).fetchone()
+    for outbound in (query, turn, str(symptom)):
+        assert "acme" not in outbound.lower()
+        assert "LedgerError" not in outbound
+    assert "version mismatch with numpy.core.multiarray" in query
+
+
+def test_entry_mode_terms_keep_plain_words_builtins_codes_and_public_names() -> None:
+    terms = "TypeError: Foo.bar is not a function, E0432 ERR_REQUIRE_ESM in NumPy acme-core"
+    assert generalize_terms(terms, {"numpy"}) == (
+        "TypeError: is not a function, E0432 ERR_REQUIRE_ESM in NumPy"
+    )
+    assert term_roots(terms) == {
+        "typeerror", "foo", "e0432", "err-require-esm", "numpy", "acme-core"
+    }  # fmt: skip
 
 
 def test_a_hosted_lookup_is_never_shown_to_another_tenant(

@@ -5,6 +5,7 @@ can identify a company even with names stripped. Pure functions; the package lis
 the caller. Decision: docs/decisions/2026-12-19-MIT-970-environment-generalization.md.
 """
 
+import builtins
 import re
 from collections.abc import Collection, Mapping
 
@@ -84,6 +85,50 @@ def generalize_environment(
         if kept:
             general["libraries"] = kept
     return general
+
+
+# Error classes every Python or JavaScript program shares, so naming one names no one.
+BUILTIN_ERRORS = frozenset(
+    name for name in dir(builtins) if name.endswith(("Error", "Exception", "Warning", "Exit"))
+) | {"AggregateError", "EvalError", "RangeError", "ReferenceError", "URIError"}
+# Compiler and npm error codes: `E0432`, `TS2305`, `ERR_MODULE_NOT_FOUND`.
+_ERROR_CODE = re.compile(r"(?:E|TS)\d+|ERR_[A-Z_]+")
+# What marks a word as a name in code: a separator, a digit or a camel hump.
+_IN_CODE = re.compile(r"[._:\d-]|[a-z][A-Z]")
+_ROOT = re.compile(r"\.|::")
+
+
+def term_roots(terms: str) -> set[str]:
+    """Return the normalized package each name in the error terms starts with."""
+    return {_root(word) for word in _words(terms) if _IN_CODE.search(word)}
+
+
+def generalize_terms(terms: str, known_public_packages: Collection[str]) -> str:
+    """Return the error terms with every name dropped that isn't builtin or public.
+
+    Kept: plain words, builtin error classes, error codes, and names whose first part is a
+    package in `known_public_packages` (`numpy.core.multiarray`, `NumPy`). Dropped: any other
+    dotted, underscored, hyphenated, numbered or camel-case name, such as an internal module
+    or class. shortcut: a plain lowercase word that is an internal name is kept, since it
+    reads like English; upgrade if entry-mode lookups are seen carrying one.
+    """
+    kept = [
+        token
+        for token, word in zip(terms.split(), _words(terms), strict=True)
+        if not _IN_CODE.search(word)
+        or word in BUILTIN_ERRORS
+        or _ERROR_CODE.fullmatch(word)
+        or _root(word) in known_public_packages
+    ]
+    return " ".join(kept)
+
+
+def _words(terms: str) -> list[str]:
+    return [token.rstrip(":,;.!?") for token in terms.split()]
+
+
+def _root(word: str) -> str:
+    return package_name(_ROOT.split(word, maxsplit=1)[0])
 
 
 def coarsen(env: Mapping[str, object]) -> dict[str, object]:
