@@ -7,8 +7,14 @@ summarizes what came back in its own words; the summary is stored as a provision
 entry (shown by this path only, never by search) and injected on the `fallback` path, labeled
 as unverified outside info. Each error signature is looked up once and cached in the store.
 After enough helpful credited verdicts from enough reporters the entry joins the review queue.
+
+What may leave the machine follows the session's privacy mode (MIT-992): nothing in local
+mode, and in entry mode only the generalized error line about a package on the public list.
+A hosted server keeps each reporter's lookups apart and looks them up again after EXPIRE, so
+one client's error text never plants an entry that other tenants are shown.
 """
 
+import hashlib
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -34,6 +40,7 @@ from commons.domain.fallback import (
 )
 from commons.domain.injection import Cue, InjectionConfig, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
+from commons.privacy.environment import package_name
 from commons.privacy.redaction import redact_proposal, scrub
 from commons.privacy.risks import scan_proposal
 from commons.service import agent_text
@@ -46,10 +53,11 @@ from commons.service.fallback_sources import (
     release_notes,
     run_ctx7,
 )
-from commons.service.identity import current_model, current_reporter, read_config
+from commons.service.identity import current_model, current_reporter, is_hosted, read_config
 from commons.service.injection import CANDIDATES, Injection, PushCue, held_out, log_pushes
 from commons.store.connection import Connection
 from commons.store.entries import insert_entry, set_risk_report
+from commons.store.environments import known_packages
 from commons.store.fallback import (
     Answer,
     cached_lookup,
@@ -68,6 +76,7 @@ SUMMARIZER_MODEL = "claude-haiku-5-5"
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 TIMEOUT = 8.0  # seconds per outside request; the hook waits on these
 RECHECK = timedelta(days=7)  # a lookup that found nothing is tried again after this
+EXPIRE = timedelta(days=30)  # on a hosted server, a lookup's answer is looked up again after this
 FALLBACK_PATHS = ("failure", "test_output")  # the paths whose cue is an error
 SOURCE_LABELS = {"github_issue": "GitHub issue", "changelog": "release notes", "docs": "docs"}
 
@@ -78,7 +87,6 @@ class Fallback:
 
     config: FallbackConfig
     anthropic_key: str
-    github_token: str | None = None
     transport: httpx2.BaseTransport | None = None  # tests replay recorded responses
     run: Ctx7 = run_ctx7
 
@@ -94,16 +102,14 @@ def configured() -> Fallback | None:
     """Return the fallback as this machine's config and environment set it; None when off.
 
     It needs ANTHROPIC_API_KEY for the summarizer: without a summary nothing is shown, since
-    raw outside text never is. GitHub is called with GH_TOKEN or GITHUB_TOKEN if set
-    (shortcut: `gh auth token` is not asked, so a gh login without either variable searches
-    unauthenticated, at 10 searches a minute).
+    raw outside text never is. GitHub is searched without a token, at 10 searches a minute
+    (`fallback_sources` says why).
     """
     config = _config()
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not config.enabled or not key:
         return None
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    return Fallback(config, key, token)
+    return Fallback(config, key)
 
 
 def fallback_for_session(
@@ -140,14 +146,13 @@ def fallback_injection(
     conn: Connection, task_id: UUID, cue: Cue, config: InjectionConfig, fallback: Fallback
 ) -> Injection | None:
     """Look the miss up outside (or in the cache) and inject the summary, logging it."""
-    on = (
-        cue.path in FALLBACK_PATHS
-        and config.paths[cue.path].enabled
-        # local mode: nothing leaves the machine (DESIGN.md section 6)
-        and privacy_mode(conn, current_reporter(conn), task_id) != "local"
-    )
+    on = cue.path in FALLBACK_PATHS and config.paths[cue.path].enabled
     miss = classify(cue) if on else None
-    if miss is None or (miss.kind == "api" and not fallback.config.context7):
+    if (
+        miss is None
+        or (miss.kind == "api" and not fallback.config.context7)
+        or not _may_leave(conn, task_id, miss.package)
+    ):
         return None
     if _commons_matches(conn, task_id, cue, config):
         return None  # held out or already shown: not a miss, and the holdout must stay clean
@@ -155,6 +160,20 @@ def fallback_injection(
     if entry_id is None:
         return None
     return _push(conn, PushCue(task_id, "fallback", cue.query), entry_id, config)
+
+
+def _may_leave(conn: Connection, task_id: UUID, package: Package) -> bool:
+    """Whether the session's privacy mode lets this miss leave the machine (DESIGN.md section 6).
+
+    Local mode sends nothing. Entry mode sends only generalized text, which never names an
+    internal package, so the package must be on the public list (`commons admin
+    refresh-packages`); full trace sends the scrubbed error line whatever the package.
+    """
+    mode = privacy_mode(conn, current_reporter(conn), task_id)
+    if mode != "entry":
+        return mode == "full_trace"
+    name = package_name(package.name)
+    return name in known_packages(conn, [name])
 
 
 def _commons_matches(conn: Connection, task_id: UUID, cue: Cue, config: InjectionConfig) -> bool:
@@ -165,11 +184,12 @@ def _commons_matches(conn: Connection, task_id: UUID, cue: Cue, config: Injectio
 
 
 def _entry_for(conn: Connection, task_id: UUID, miss: Miss, fallback: Fallback) -> UUID | None:
-    cached = cached_lookup(conn, miss.signature)
-    if cached is not None and (
-        cached.entry_id is not None or datetime.now(UTC) - cached.checked_at < RECHECK
-    ):
-        return cached.entry_id
+    signature = _cache_key(conn, miss)
+    cached = cached_lookup(conn, signature)
+    if cached is not None:
+        keep = RECHECK if cached.entry_id is None else EXPIRE if is_hosted() else None
+        if keep is None or datetime.now(UTC) - cached.checked_at < keep:
+            return cached.entry_id
     try:
         found = look_up(miss, fallback)
     except (httpx2.HTTPError, RateLimitedError, ValueError):
@@ -179,8 +199,15 @@ def _entry_for(conn: Connection, task_id: UUID, miss: Miss, fallback: Fallback) 
         if found is not None and (entry_id := _store(conn, task_id, miss, *found)):
             answer = Answer(entry_id, found[0].finding.source, found[0].finding.url)
         package = f"{miss.package.ecosystem}:{miss.package.name}"
-        record_lookup(conn, miss.signature, miss.kind, package, answer)
+        record_lookup(conn, signature, miss.kind, package, answer)
     return None if answer is None else answer.entry_id
+
+
+def _cache_key(conn: Connection, miss: Miss) -> str:
+    """Return the miss's signature; on a hosted server, the requesting reporter's own copy."""
+    if not is_hosted():
+        return miss.signature
+    return hashlib.sha256(f"{miss.signature}\n{current_reporter(conn)}".encode()).hexdigest()
 
 
 def look_up(miss: Miss, fallback: Fallback) -> tuple[Summary, str] | None:
@@ -201,8 +228,8 @@ def look_up(miss: Miss, fallback: Fallback) -> tuple[Summary, str] | None:
         if miss.kind == "api":
             findings = [f for f in [docs(fallback.run, miss.package, miss.terms)] if f]
         elif found.repo is not None:
-            notes = release_notes(http, found.repo, miss.package, fallback.github_token)
-            findings = issues(http, found.repo, miss.terms, fallback.github_token)
+            notes = release_notes(http, found.repo, miss.package)
+            findings = issues(http, found.repo, miss.terms)
             findings += [notes] if notes else []
         if not findings:
             return None

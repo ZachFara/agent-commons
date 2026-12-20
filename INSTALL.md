@@ -111,9 +111,13 @@ When a failure matches no entry, the hook can ask outside instead (decision
 package's GitHub issues and release notes, and API errors to Context7 docs if you switch that
 on. A cheap model (`claude-haiku-5-5`) summarizes the answer, and the agent sees the summary,
 labeled as unverified outside info, with a link. It needs `ANTHROPIC_API_KEY` in the hook's
-environment and is off without it; `GH_TOKEN` or `GITHUB_TOKEN`, if set, lifts GitHub's limit of
-10 unauthenticated searches a minute. What leaves the machine is the package name and the
-error's last line with paths and numbers taken out. Set it in the `fallback` object:
+environment and is off without it. GitHub is searched without a token (10 searches a minute),
+because the repository comes from metadata the package's author writes. What leaves the machine
+is the package name and the error's last line with paths, numbers and search qualifiers taken
+out, and only as the session's privacy mode allows: nothing in `local` mode, and in `entry`
+mode only for packages on the public list (`commons admin refresh-packages`). Summaries that
+carry a command or a host name are dropped. On a hosted server each reporter's lookups are kept
+apart and looked up again after 30 days. Set it in the `fallback` object:
 
 ```json
 "fallback": {

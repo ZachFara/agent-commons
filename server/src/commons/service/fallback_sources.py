@@ -1,7 +1,9 @@
 """The outside sources the fallback asks (MIT-966): package registries, GitHub, Context7.
 
 Every reply here is untrusted text. It goes only to the summarizer, clipped, and is never
-stored or shown to the agent.
+stored or shown to the agent. GitHub is called without a token (MIT-992): the repository comes
+from registry metadata the package's author writes, so a token would let any package steer
+authenticated requests at repositories the token can see.
 """
 
 import os
@@ -16,10 +18,22 @@ import httpx2
 from commons.domain.fallback import Finding, Package
 
 ISSUES = 2  # issues handed to the summarizer per lookup
+SEARCHED = 10  # issues read per search, so maintainers' and fixed ones can be preferred
 RELEASES = 5  # newest releases read when the installed one is unknown or not found
 MAX_SOURCE_CHARS = 3000
 CTX7_TIMEOUT = 20.0
-_GITHUB_REPO = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?]|$)")
+# Owner and name never start with a dot, so `.` and `..` can't walk to other API paths.
+_GITHUB_REPO = re.compile(
+    r"github\.com[/:]([A-Za-z0-9_-][\w.-]*)/([A-Za-z0-9_-][\w.-]*?)(?:\.git)?(?:[/#?]|$)",
+    re.ASCII,
+)
+# A search qualifier (`repo:x`, `-user:y`) or operator in the error text could widen the search.
+_QUALIFIER = re.compile(r"\w:\S")
+_OPERATORS = frozenset({"AND", "OR", "NOT"})
+_TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_NAME_PARTS = re.compile(r"[a-z0-9]+")
+MIN_NAME_PART = 3  # shorter parts of a package name (`py`, `js`) match too many repositories
+_GENERIC_PARTS = frozenset({"python", "node", "rust", "lib", "sys", "core", "api", "sdk", "cli"})
 
 
 Ctx7 = Callable[[list[str]], str | None]  # runs the Context7 CLI with these arguments
@@ -53,26 +67,40 @@ def registry(http: httpx2.Client, package: Package) -> Registry | None:
     if package.ecosystem == "pypi":
         info = body.get("info") or {}
         links = [*(info.get("project_urls") or {}).values(), info.get("home_page")]
-        return Registry(_repo(links), info.get("version"))
+        return Registry(_repo(links, package.name), info.get("version"))
     if package.ecosystem == "npm":
         repository = body.get("repository")
         link = repository.get("url") if isinstance(repository, dict) else repository
-        return Registry(_repo([link]), (body.get("dist-tags") or {}).get("latest"))
+        return Registry(_repo([link], package.name), (body.get("dist-tags") or {}).get("latest"))
     crate = body.get("crate") or {}
-    return Registry(_repo([crate.get("repository")]), crate.get("max_version"))
+    return Registry(_repo([crate.get("repository")], package.name), crate.get("max_version"))
 
 
-def _repo(links: list[object]) -> str | None:
+def _repo(links: list[object], package: str) -> str | None:
     for link in links:
         if isinstance(link, str) and (match := _GITHUB_REPO.search(link)):
-            return f"{match[1]}/{match[2]}"
+            repo = f"{match[1]}/{match[2]}"
+            if plausible_repo(repo, package):
+                return repo
     return None
 
 
-def _github(http: httpx2.Client, path: str, token: str | None, params: dict[str, str]) -> object:
+def plausible_repo(repo: str, package: str) -> bool:
+    """Whether a distinctive part of the package's name appears in the repository's path.
+
+    `openssl-sys` fits `rust-openssl/rust-openssl` and `pyyaml` fits `yaml/pyyaml`; a package
+    whose metadata points at an unrelated repository is not searched there. shortcut: a
+    package named unlike its repository (`grpcio` in `grpc/grpc`) gets no GitHub lookup;
+    match on the registry's own repository field if that costs real misses.
+    """
+    parts = _NAME_PARTS.findall(package.lower())
+    return any(
+        len(p) >= MIN_NAME_PART and p not in _GENERIC_PARTS and p in repo.lower() for p in parts
+    )
+
+
+def _github(http: httpx2.Client, path: str, params: dict[str, str]) -> object:
     headers = {"Accept": "application/vnd.github+json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     response = http.get(f"https://api.github.com{path}", params=params, headers=headers)
     limited = response.headers.get("x-ratelimit-remaining") == "0"
     if response.status_code == httpx2.codes.TOO_MANY_REQUESTS or (
@@ -83,15 +111,25 @@ def _github(http: httpx2.Client, path: str, token: str | None, params: dict[str,
     return response.json()
 
 
-def issues(http: httpx2.Client, repo: str, terms: str, token: str | None) -> list[Finding]:
-    """Search the repo's issues for the normalized error; the best few, with their text."""
+def search_query(terms: str, repo: str) -> str:
+    """Return the issue search, the error's qualifiers and operators dropped to stay in `repo`."""
+    words = [w for w in terms.split() if not _QUALIFIER.search(w) and w not in _OPERATORS]
+    return " ".join([*words, f"repo:{repo}", "is:issue"])
+
+
+def issues(http: httpx2.Client, repo: str, terms: str) -> list[Finding]:
+    """Search the repo's issues for the normalized error; the best few, with their text.
+
+    Issues a maintainer wrote or that were closed as fixed come first, then search order.
+    """
     found = _github(
-        http,
-        "/search/issues",
-        token,
-        {"q": f"{terms} repo:{repo} is:issue", "per_page": str(ISSUES)},
+        http, "/search/issues", {"q": search_query(terms, repo), "per_page": str(SEARCHED)}
     )
     items = found.get("items", []) if isinstance(found, dict) else []
+    mine = [
+        i for i in items if isinstance(i, dict) and _on_github(i.get("html_url"), f"{repo}/issues/")
+    ]
+    mine.sort(key=lambda i: not _vouched(i))
     return [
         Finding(
             "github_issue",
@@ -99,16 +137,19 @@ def issues(http: httpx2.Client, repo: str, terms: str, token: str | None) -> lis
             str(item.get("title") or ""),
             str(item.get("body") or "")[:MAX_SOURCE_CHARS],
         )
-        for item in items[:ISSUES]
-        if isinstance(item, dict) and _on_github(item.get("html_url"))
+        for item in mine[:ISSUES]
     ]
 
 
-def release_notes(
-    http: httpx2.Client, repo: str, package: Package, token: str | None
-) -> Finding | None:
+def _vouched(issue: dict[str, object]) -> bool:
+    """Written by a maintainer or collaborator, or closed as completed (fixed)."""
+    closed = issue.get("state") == "closed" and issue.get("state_reason") == "completed"
+    return closed or issue.get("author_association") in _TRUSTED_AUTHORS
+
+
+def release_notes(http: httpx2.Client, repo: str, package: Package) -> Finding | None:
     """Release notes newer than the installed version (the newest few if that is unknown)."""
-    releases = _github(http, f"/repos/{repo}/releases", token, {"per_page": "20"})
+    releases = _github(http, f"/repos/{repo}/releases", {"per_page": "20"})
     newer: list[dict[str, object]] = []
     for release in releases if isinstance(releases, list) else []:
         tag = str(release.get("tag_name") or "")
@@ -116,7 +157,7 @@ def release_notes(
             break
         newer.append(release)
     newer = newer[:RELEASES]
-    if not newer or not _on_github(newer[0].get("html_url")):
+    if not newer or not _on_github(newer[0].get("html_url"), f"{repo}/releases/"):
         return None
     text = "\n\n".join(f"{r.get('tag_name')}:\n{r.get('body') or ''}" for r in newer)
     since = f" after {package.installed}" if package.installed else ""
@@ -133,9 +174,10 @@ def _names_version(tag: str, version: str) -> bool:
     return re.search(rf"(?:^|[^\d.]){re.escape(version)}$", tag) is not None
 
 
-def _on_github(url: object) -> bool:
-    """Check a link is GitHub's own page: a fallback never shows a link an issue wrote."""
-    return isinstance(url, str) and url.startswith("https://github.com/")
+def _on_github(url: object, under: str) -> bool:
+    """Check a link is the repo's own GitHub page: a fallback never shows a link an issue wrote."""
+    # GitHub's paths ignore case, and a registry may spell the repo differently.
+    return isinstance(url, str) and url.lower().startswith(f"https://github.com/{under}".lower())
 
 
 def run_ctx7(arguments: list[str]) -> str | None:
