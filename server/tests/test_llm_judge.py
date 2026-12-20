@@ -59,6 +59,15 @@ def test_answers_are_read_as_yes_or_no_per_rubric_item() -> None:
     assert judge_result({}) == "unknown"
 
 
+def test_applied_but_unchecked_is_unknown_not_harmful() -> None:
+    prompt = render_judge_prompt(ENTRY, ["+ /r/req.txt: markupsafe<2.1"], ())
+    assert "`key: unclear`" in prompt
+    assert "check ran after the change and failed" in prompt
+    answers = parse_answers("applied: yes\ncheck_passed: unclear\n")
+    assert answers == {"applied": True, "check_passed": None}
+    assert judge_result(answers) == "unknown"
+
+
 def test_model_families() -> None:
     assert model_family("claude-opus-5-5") == "anthropic"
     assert model_family("anthropic/claude-sonnet-4") == "anthropic"

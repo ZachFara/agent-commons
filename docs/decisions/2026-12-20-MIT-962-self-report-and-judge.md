@@ -33,8 +33,10 @@ Decision (migration 0041):
   a versioned prompt (prompt kind `judge`) on the machine that ran the session: the entry's
   symptom, cause and fix with its id, author pseudonym and author model replaced, and the last
   60 lines (300 characters each) of what the agent did after the retrieval: commands, code
-  edits and test runs with their exit codes. The judge answers two yes/no items: did the agent
-  apply the entry's change, did the check pass after. `commons judge record <retrieval_id>
+  edits and test runs with their exit codes. The judge answers two items with yes, no or unclear:
+  did the agent apply the entry's change, did the check pass after. It answers no only when
+  the excerpt shows it didn't happen, so an applied fix with no check after is unknown, not
+  harmful. `commons judge record <retrieval_id>
   --judge-model M` reads the answers on stdin and writes an `llm_judge` verdict, model
   version `<prompt hash 12>/<judge model>`, never credited: helpful (applied, passed),
   harmful (applied, failed), ignored (not applied) or unknown. A judge from the entry author's

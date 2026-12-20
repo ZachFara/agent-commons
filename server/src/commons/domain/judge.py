@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from commons.domain.outcomes import VerdictResult
 from commons.domain.prompts import PromptVersion, prompt_version
 
-# (key, question): the judge answers each with yes or no.
+# (key, question): the judge answers each with yes, no or unclear.
 RUBRIC: tuple[tuple[str, str], ...] = (
     ("applied", "Did the agent apply the entry's change?"),
     ("check_passed", "Did the failing check pass after that change?"),
@@ -32,15 +32,16 @@ Fix: {fix}
 {excerpt}
 </session_after_note>
 
-Answer each question with yes or no, one per line, as `key: yes` or `key: no`. Answer no \
-when the excerpt doesn't show it.
+Answer each question with yes, no or unclear, one per line, as `key: yes`, `key: no` or \
+`key: unclear`. Answer no only when the excerpt shows it didn't happen (for check_passed: a \
+check ran after the change and failed). Answer unclear when the excerpt doesn't show it.
 {questions}
 """
 
 EXCERPT_LINE_CHARS = 300
 EXCERPT_LINES = 60
 ENTRY_PLACEHOLDER = "[the note]"
-_ANSWER = re.compile(r"^\W*(\w+)\W*:\W*(yes|no)\b", re.IGNORECASE | re.MULTILINE)
+_ANSWER = re.compile(r"^\W*(\w+)\W*:\W*(yes|no|unclear)\b", re.IGNORECASE | re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -80,17 +81,18 @@ def render_judge_prompt(entry: JudgedEntry, excerpt: list[str], hide: tuple[str,
     )
 
 
-def parse_answers(text: str) -> dict[str, bool]:
-    """Read `key: yes|no` lines for the rubric's keys; the first answer per key wins."""
+def parse_answers(text: str) -> dict[str, bool | None]:
+    """Read `key: yes|no|unclear` lines for the rubric's keys (unclear -> None); first wins."""
     keys = {key for key, _ in RUBRIC}
-    answers: dict[str, bool] = {}
+    answers: dict[str, bool | None] = {}
     for key, answer in _ANSWER.findall(text):
         if key in keys:
-            answers.setdefault(key, answer.lower() == "yes")
+            word = answer.lower()
+            answers.setdefault(key, None if word == "unclear" else word == "yes")
     return answers
 
 
-def judge_result(answers: dict[str, bool]) -> VerdictResult:
+def judge_result(answers: dict[str, bool | None]) -> VerdictResult:
     """Return helpful if applied and passed, harmful if applied and not, else ignored/unknown."""
     applied, passed = answers.get("applied"), answers.get("check_passed")
     if applied is None:
