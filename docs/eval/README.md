@@ -515,6 +515,39 @@ uv run python tools/agent_eval.py counterfactuals --condition github-arms --stor
 (`github-arms`), on the tasks in `EVAL_ARMS_TASKS` and the store `EVAL_STORE`. It refuses to run
 without both. Ask the owner before running it, because it uses the subscription.
 
+## Scenario configs
+
+`uv run python tools/agent_eval.py config docs/eval/configs/<name>.json` runs the same sessions
+under each of a config's feature variants, each as its own condition `<condition>-<variant>`,
+so `report --condition <condition>-<a> --condition <condition>-<b>` compares them.
+
+```json
+{
+  "condition": "push-vs-pull",
+  "scenarios": ["known-silent-rename"],
+  "arms": ["commons"], "models": ["sonnet"], "runs": 2,
+  "store": null, "seed_wave": false, "capture": false,
+  "variants": {
+    "push": {"injection": {"holdout_rate": 0}},
+    "pull-only": {"injection": {"failure": {"enabled": false}, "session_index_size": 0}}
+  }
+}
+```
+
+- **The repo and the task** are the scenario's (`scenarios`: any name `--scenario` takes,
+  written scenarios and GitHub tasks alike).
+- **The memories** are the scenario's seeded entries, or, with `store`, an experiment store
+  (see "The experiment store"); each session still gets a clone of its own.
+- **The features** are a variant's `injection` and `capture` sections, merged into the
+  session's commons config as INSTALL.md describes them. They are parsed as the hooks parse
+  them, so a misspelt path or switch refuses the config before any session starts. Set
+  `holdout_rate` to 0 unless the holdout is what you're testing, or 15% of pushes vanish.
+- `capture: true` forks each session at its recoveries afterwards (`run --capture`).
+
+Each session's line adds `pushed=<path>:<entries>(<tokens>t)`, `held=` (entries the holdout
+withheld) and `recoveries=` (recoveries the hooks detected), and its saved result keeps every
+retrieval's path, whether it was shown, and its tokens.
+
 ## Trial ledger
 
 `trials.jsonl` is append-only: one line per session, stamped with the **variant** name and a

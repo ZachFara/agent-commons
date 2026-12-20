@@ -1,0 +1,24 @@
+{
+  "condition": "push-vs-pull",
+  "scenarios": ["known-silent-rename", "known-default-flip"],
+  "arms": ["commons"],
+  "models": ["sonnet"],
+  "runs": 2,
+  "variants": {
+    "push": {
+      "injection": {"holdout_rate": 0}
+    },
+    "pull-only": {
+      "injection": {
+        "holdout_rate": 0,
+        "session_index_size": 0,
+        "failure": {"enabled": false},
+        "test_output": {"enabled": false},
+        "install": {"enabled": false},
+        "edit": {"enabled": false},
+        "stop": {"enabled": false},
+        "compaction": {"enabled": false}
+      }
+    }
+  }
+}

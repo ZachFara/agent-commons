@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 
+from commons.domain.injection import injection_config
+from commons.domain.recoveries import capture_config
 from commons.service import agent_text
 from commons.service.reviews import PENDING_LIMIT, pending
 from commons.store.counterfactuals import CounterfactualRun, known_entries, record_run
@@ -213,11 +215,83 @@ def arms(args: argparse.Namespace) -> int:
             print(error, file=sys.stderr)
             return 2
         jobs = [replace(job, store=store) for job in jobs]
+    features = getattr(args, "features", "")
+    capture = getattr(args, "capture", False)
+    jobs = [replace(job, features=features, capture=capture) for job in jobs]
     print(
         f"{len(names)} scenarios x {len(chosen)} arms x {args.runs} runs x "
         f"{len(models)} models = {len(jobs)}"
     )
     return run_jobs(jobs, args)
+
+
+# What a scenario config file may hold (docs/eval/README.md, "Scenario configs").
+CONFIG_KEYS = frozenset(
+    {
+        "condition",
+        "scenarios",
+        "arms",
+        "models",
+        "runs",
+        "store",
+        "seed_wave",
+        "capture",
+        "variants",
+    }
+)
+
+
+def features_json(raw: object) -> str:
+    """Return a variant's features as canonical JSON, refusing what the hooks would refuse.
+
+    Only the `injection` and `capture` sections, each parsed as the commons config parses it,
+    so a misspelt path or switch fails here rather than silently running with its default.
+    """
+    if not isinstance(raw, dict) or set(raw) - {"injection", "capture"}:
+        msg = "a variant's features hold only `injection` and `capture` sections"
+        raise ValueError(msg)
+    injection_config(raw.get("injection"))
+    capture_config(raw.get("capture"))
+    return json.dumps(raw, sort_keys=True)
+
+
+def scenario_config(args: argparse.Namespace) -> int:
+    """Run a scenario config: each variant's features over the same scenarios, arms and runs.
+
+    Each variant runs as its own condition, `<condition>-<variant>`, so `report --condition`
+    compares them side by side.
+    """
+    spec = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    unknown = set(spec) - CONFIG_KEYS
+    missing = {"condition", "scenarios", "variants"} - set(spec)
+    if unknown or missing or not isinstance(spec["variants"], dict) or not spec["variants"]:
+        print(f"bad config: unknown {sorted(unknown)}, missing {sorted(missing)}", file=sys.stderr)
+        return 2
+    try:
+        variants = {name: features_json(raw) for name, raw in spec["variants"].items()}
+    except ValueError as error:  # InvalidInputError is one
+        print(f"bad features: {error}", file=sys.stderr)
+        return 2
+    status = 0
+    for name, features in variants.items():
+        status |= arms(
+            argparse.Namespace(
+                scenario=spec["scenarios"],
+                arm=spec.get("arms", ["commons"]),
+                runs=spec.get("runs", 1),
+                model=spec.get("models", ["sonnet"]),
+                condition=f"{spec['condition']}-{name}",
+                no_hooks=False,
+                resume=args.resume,
+                concurrency=args.concurrency,
+                store=spec.get("store"),
+                seed_wave=spec.get("seed_wave", False),
+                smoke=False,
+                capture=spec.get("capture", False),
+                features=features,
+            )
+        )
+    return status
 
 
 def plan_arms(names: list[str], arms: list[str], runs: int, models: list[str]) -> list[runner.Job]:
@@ -1389,6 +1463,14 @@ def main() -> int:
             "arms", help="Each task with Commons and Context7, Context7, Commons, and neither."
         )
     )
+    config_parser = commands.add_parser(
+        "config", help="Run a scenario config file: its variants' features over its scenarios."
+    )
+    config_parser.add_argument("file", help="e.g. docs/eval/configs/failure-push.json")
+    config_parser.add_argument(
+        "--resume", action="store_true", help="Skip sessions that already have a clean result."
+    )
+    config_parser.add_argument("--concurrency", type=int, default=4)
     counterfactuals_parser = commands.add_parser(
         "counterfactuals", help="Write a condition's arm pairs to the store's counterfactual_runs."
     )
@@ -1422,6 +1504,7 @@ def main() -> int:
         "trials": lambda _args: by_variant(),
         "search": wording_search,
         "arms": arms,
+        "config": scenario_config,
         "counterfactuals": counterfactuals,
         "compare": compare,
         "review-sheet": review_sheet,
