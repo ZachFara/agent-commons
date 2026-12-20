@@ -52,14 +52,10 @@ class Injection:
     entry_ids: tuple[UUID, ...]
 
 
-# Share of chosen entries the holdout withholds; 0 until the holdout's own ticket sets it.
-HOLDOUT_RATE = 0.0
-
-
-def held_out(task_id: UUID, entry_id: UUID) -> bool:
+def held_out(task_id: UUID, entry_id: UUID, rate: float) -> bool:
     """Whether the holdout withholds this entry, by a draw replays of the session repeat."""
     seed = hashlib.sha256(f"{task_id}:{entry_id}".encode()).digest()
-    return int.from_bytes(seed[:8]) / 2**64 < HOLDOUT_RATE
+    return int.from_bytes(seed[:8]) / 2**64 < rate
 
 
 def inject_for_session(
@@ -191,7 +187,8 @@ def _fit(
     """Render hits in order while they fit the session's budget, up to the path's cap.
 
     Each is charged as if it were shown alone. The holdout comes last, so a withheld entry is
-    one that would have been shown.
+    one that would have been shown. A risky entry is shown only as a warning, which is never
+    held out, so it makes no draw (MIT-958).
     """
     cap = config.session_index_size if path == "session_index" else config.max_entries_per_injection
     fitted: list[tuple[Push, str]] = []
@@ -203,10 +200,12 @@ def _fit(
         if spent + tokens > config.session_token_budget:
             continue
         spent += tokens
-        injected = not held_out(task_id, hit.entry_id)
-        fitted.append(
-            (Push(hit=hit, tokens=tokens, injected=injected, check_event_id=check), piece)
+        rate = None if hit.risks else config.holdout_rate
+        injected = rate is None or not held_out(task_id, hit.entry_id, rate)
+        push = Push(
+            hit=hit, tokens=tokens, injected=injected, holdout_rate=rate, check_event_id=check
         )
+        fitted.append((push, piece))
     return fitted
 
 

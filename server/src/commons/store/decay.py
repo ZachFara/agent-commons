@@ -52,7 +52,8 @@ WHERE {live} AND e.created_at < now() - make_interval(days => %(days)s)
 """.replace("{live}", _LIVE)
 
 # Every used outcome with a known result, with its using model (the retrieval's). The asker's
-# libraries come from the search, kept only in full_trace mode (decision 0024).
+# libraries come from the search, kept only in full_trace mode (decision 0024). Held-out pushes
+# are skipped: the agent never saw the entry (MIT-958).
 _USED_OUTCOMES = sql.SQL("""
 SELECT r.entry_id, trim(m.name || ' ' || m.version), m.created_at, o.created_at,
        o.outcome = ANY(%(success)s::outcome_kind[]),
@@ -60,7 +61,8 @@ SELECT r.entry_id, trim(m.name || ' ' || m.version), m.created_at, o.created_at,
 FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
 JOIN entries e ON e.id = r.entry_id JOIN models m ON m.id = r.model_id
 LEFT JOIN counted_searches s ON {linked}
-WHERE {live} AND o.used IN ('yes', 'partial') AND o.outcome NOT IN ('unknown', 'abandoned')
+WHERE {live} AND r.injected AND o.used IN ('yes', 'partial')
+  AND o.outcome NOT IN ('unknown', 'abandoned')
 """).format(linked=_RETRIEVALS_OF_SEARCH, live=sql.SQL(_LIVE))
 
 

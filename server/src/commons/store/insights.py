@@ -117,7 +117,7 @@ SELECT r.entry_id,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY o.tokens_in::bigint + o.tokens_out)
            FILTER (WHERE o.outcome <> ALL(%(success)s::outcome_kind[])) AS median_failure
 FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
-WHERE r.entry_id = ANY(%(ids)s) AND o.used IN ('yes', 'partial')
+WHERE r.entry_id = ANY(%(ids)s) AND r.injected AND o.used IN ('yes', 'partial')
   AND o.outcome NOT IN ('unknown', 'abandoned')
   AND o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL
 GROUP BY r.entry_id
@@ -126,7 +126,8 @@ GROUP BY r.entry_id
 # Every counted retrieval of an entry, by what came of it. The buckets add up: retrieved =
 # not_used + used_unknown + used, and used = worked + failed + no_result. A retrieval with no
 # counted outcome (none yet, or the outcome excluded) is used_unknown, like `used IS NULL`.
-# Worked and failed match `_DAILY` and `_COSTS`; no_result is `unknown` or `abandoned`.
+# Worked and failed match `_DAILY` and `_COSTS`; no_result is `unknown` or `abandoned`. Held-out
+# pushes are left out here and in `_COSTS`: the entry page shows them in the holdout card.
 _FUNNEL = """
 SELECT count(*) AS retrieved,
        count(*) FILTER (WHERE o.used = 'no') AS not_used,
@@ -140,7 +141,7 @@ SELECT count(*) AS retrieved,
        count(*) FILTER (WHERE o.used IN ('yes', 'partial')
            AND o.outcome IN ('unknown', 'abandoned')) AS no_result
 FROM counted_retrievals r LEFT JOIN counted_outcomes o ON o.retrieval_id = r.id
-WHERE r.entry_id = %(id)s
+WHERE r.entry_id = %(id)s AND r.injected
 """
 
 # The retrievals `r` that a search `s` returned. A retrieval has no search id: it is written

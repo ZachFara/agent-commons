@@ -61,23 +61,30 @@ class TaskRetrieval:
     retrieved_at: datetime
     reported: bool
     quoted_change: str | None = None  # the agent's claim to check (model E)
+    injected: bool = True  # false when the holdout withheld it: the agent never saw it
+    holdout_rate: float | None = None  # the holdout drew it at this rate; None if no draw
     # only the SessionStart index or the Stop pointer named it: the agent never saw the entry
     pointer_only: bool = False
 
 
 def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
-    """Each entry the task's reporter retrieved in this task, at its earliest retrieval."""
+    """Each entry the task's reporter retrieved in this task, at its earliest retrieval.
+
+    An entry the holdout withheld and that was later shown (by `search`, say) has both: the
+    held-out row is its counterfactual arm and the shown one is the retrieval it is credited on.
+    """
     with conn.cursor(row_factory=class_row(TaskRetrieval)) as cursor:
         cursor.execute(
-            "SELECT DISTINCT ON (r.entry_id) r.id AS retrieval_id, r.entry_id, e.fix, "
+            "SELECT DISTINCT ON (r.entry_id, r.injected) r.id AS retrieval_id, r.entry_id, e.fix, "
             "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported, "
-            "o.evidence->'applied'->>'quoted_change' AS quoted_change, "
+            "o.evidence->'applied'->>'quoted_change' AS quoted_change, r.injected, "
+            "r.holdout_rate, "
             "bool_and(r.path IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
             "AS pointer_only "
             "FROM retrievals r JOIN tasks t ON t.id = r.task_id AND t.reporter_id = r.reporter_id "
             "JOIN entries e ON e.id = r.entry_id "
             "LEFT JOIN outcomes o ON o.retrieval_id = r.id "
-            "WHERE r.task_id = %s ORDER BY r.entry_id, r.created_at, r.rank_position",
+            "WHERE r.task_id = %s ORDER BY r.entry_id, r.injected, r.created_at, r.rank_position",
             (task_id,),
         )
         return cursor.fetchall()

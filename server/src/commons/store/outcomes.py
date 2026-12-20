@@ -3,6 +3,7 @@ from uuid import UUID
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from commons.domain.holdout import HOLDOUT_VERSION, HoldoutCheck
 from commons.domain.observations import TaskCost
 from commons.domain.outcomes import OutcomeRecord, Usage
 from commons.domain.survival import SURVIVAL_VERSION, SurvivalVerdict
@@ -13,12 +14,14 @@ from commons.store.rows import returned_id
 def task_retrieval(
     conn: Connection, task_id: UUID, entry_id: UUID, reporter_id: UUID
 ) -> UUID | None:
-    """Return this reporter's earliest retrieval of the entry in the task, if any.
+    """Return this reporter's earliest retrieval of the entry in the task that showed it.
 
-    Outcomes attach to the earliest one, so a task counts once however often it searched.
+    Outcomes attach to the earliest one, so a task counts once however often it searched. A
+    held-out push never showed the entry, so a report is never about it (MIT-958).
     """
     row = conn.execute(
         "SELECT id FROM retrievals WHERE task_id = %s AND entry_id = %s AND reporter_id = %s "
+        "AND injected "
         "ORDER BY created_at, rank_position LIMIT 1",
         (task_id, entry_id, reporter_id),
     ).fetchone()
@@ -93,6 +96,28 @@ def save_survival(conn: Connection, retrieval_id: UUID, verdict: SurvivalVerdict
             verdict.result(),
             verdict.survived_days,
             Jsonb({"landed": verdict.landed, "reverted": verdict.reverted}),
+        ),
+    )
+
+
+def save_holdout_check(conn: Connection, retrieval_id: UUID, check: HoldoutCheck) -> None:
+    """Write what followed a push, shown or held out (model C): never credited per retrieval.
+
+    A Stop that sent no cost keeps the tokens an earlier one recorded.
+    """
+    conn.execute(
+        "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
+        "check_passed, attempts_after, tokens_after, used_for_credit) "
+        "VALUES (%s, 'holdout', %s, %s, %s, %s, false) "
+        "ON CONFLICT (retrieval_id, attribution_model, model_version) DO UPDATE SET "
+        "check_passed = EXCLUDED.check_passed, attempts_after = EXCLUDED.attempts_after, "
+        "tokens_after = coalesce(EXCLUDED.tokens_after, attribution_verdicts.tokens_after)",
+        (
+            retrieval_id,
+            HOLDOUT_VERSION,
+            check.check_passed,
+            check.attempts_after,
+            check.tokens_after,
         ),
     )
 
