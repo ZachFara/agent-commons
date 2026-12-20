@@ -3,6 +3,7 @@ from uuid import UUID
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from commons.domain.event_rule import EVENT_RULE_VERSION, EventVerdict
 from commons.domain.holdout import HOLDOUT_VERSION, HoldoutCheck
 from commons.domain.observations import TaskCost
 from commons.domain.outcomes import OutcomeRecord, Usage
@@ -96,6 +97,28 @@ def save_survival(conn: Connection, retrieval_id: UUID, verdict: SurvivalVerdict
             verdict.result(),
             verdict.survived_days,
             Jsonb({"landed": verdict.landed, "reverted": verdict.reverted}),
+        ),
+    )
+
+
+def save_event_rule(conn: Connection, retrieval_id: UUID, verdict: EventVerdict) -> None:
+    """Write the retrieval's event-rule verdict (model A), credited beside the diff check."""
+    conn.execute(
+        "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
+        "result, anchors_touched, check_passed, attempts_after, used_for_credit, evidence) "
+        "VALUES (%s, 'event_rule', %s, %s, %s, %s, %s, true, %s) "
+        "ON CONFLICT (retrieval_id, attribution_model, model_version) DO UPDATE SET "
+        "result = EXCLUDED.result, anchors_touched = EXCLUDED.anchors_touched, "
+        "check_passed = EXCLUDED.check_passed, attempts_after = EXCLUDED.attempts_after, "
+        "evidence = EXCLUDED.evidence",
+        (
+            retrieval_id,
+            EVENT_RULE_VERSION,
+            verdict.result,
+            verdict.anchors_touched,
+            verdict.check_passed,
+            verdict.attempts_after,
+            Jsonb({"reason": verdict.reason}),
         ),
     )
 

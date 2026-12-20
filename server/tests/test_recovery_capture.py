@@ -20,6 +20,7 @@ from commons.cli.main import main
 from commons.domain.keys import KeyOptions
 from commons.domain.observations import ToolUse
 from commons.domain.recoveries import RecoveryCounts
+from commons.privacy.keyed import keyed_hash
 from commons.service import agent_text, corrections, hook_client, hooks
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend
 from commons.service.keys import create_key, issue_key
@@ -123,7 +124,14 @@ def test_stop_stores_a_recovery_once(local: LocalBackend, db: psycopg.Connection
 
     [found] = recoveries(db, task_id)
     assert found[:7] == ("test", "command_key", 2, False, False, "pending", False)
-    assert found[8] == hashlib.sha256(b"command_key:pytest tests/test_billing.py").hexdigest()
+    secret = db.execute(
+        "SELECT r.hash_key FROM tasks t JOIN reporters r ON r.id = t.reporter_id WHERE t.id = %s",
+        (task_id,),
+    ).fetchone()
+    assert secret is not None
+    # Entry mode keeps the key as its program and a keyed hash (MIT-983).
+    key = f"pytest <args:{keyed_hash('pytest tests/test_billing.py', bytes(secret[0]))[:16]}>"
+    assert found[8] == hashlib.sha256(f"command_key:{key}".encode()).hexdigest()
     stored = str(db.execute("SELECT * FROM recoveries WHERE task_id = %s", (task_id,)).fetchall())
     assert "billing" not in stored
 

@@ -10,10 +10,13 @@ import pytest
 from psycopg.types.json import Jsonb
 
 import factories
-from commons.domain.commands import PlannedInstall, planned_install
+from commons.domain.commands import MAX_KEY_LENGTH, PlannedInstall, planned_install
 from commons.domain.injection import Cue, InjectionConfig
-from commons.service import hook_client
+from commons.domain.search import SearchHit
+from commons.service import hook_client, injection
+from commons.store.connection import Connection
 from commons.store.reporters import find_reporter
+from commons.store.search import anchored_hits
 from hook_env import HookEnv
 
 
@@ -216,6 +219,23 @@ def test_commands_that_are_not_installs_or_builds_send_nothing(
     assert asked == []
 
 
+def test_a_long_builds_cue_is_scrubbed_before_it_is_cut(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+    monkeypatch.setattr(
+        hook_client.LocalBackend, "inject", lambda _s, _id, cue: sent.append(cue.query)
+    )
+    # The token starts just before the key's cut: cut first, its prefix would escape scrub().
+    command = "docker build " + "--build-arg A=b " * 29 + "--build-arg X=ghp_" + "a" * 36 + " ."
+
+    session.before("Bash", {"command": command})
+
+    [query] = sent
+    assert len(query) <= MAX_KEY_LENGTH
+    assert "ghp_" not in query
+
+
 def test_an_edit_pushes_entries_anchored_to_the_file(session: Session) -> None:
     name = unique("conf") + ".ini"
     nested = session.entry([{"kind": "file", "value": f"server/{name}"}])
@@ -229,6 +249,30 @@ def test_an_edit_pushes_entries_anchored_to_the_file(session: Session) -> None:
     assert str(anywhere) in context
     assert str(elsewhere) not in context
     assert sorted(session.pushed()) == sorted([(nested, "edit"), (anywhere, "edit")])
+
+
+def test_a_very_long_edit_path_sends_a_bounded_number_of_suffixes(
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = unique("conf") + ".ini"
+    entry_id = factories.entry(db, reporter, anchors=Jsonb([{"kind": "file", "value": name}]))
+    sent: list[list[str]] = []
+
+    def spy(conn: Connection, libraries: dict[str, object], files: list[str]) -> list[SearchHit]:
+        sent.append(files)
+        return anchored_hits(conn, libraries, files=files)
+
+    monkeypatch.setattr(injection, "anchored_hits", spy)
+    path = "a/" * 10_000 + f"server/{name}"
+
+    config = InjectionConfig(holdout_rate=0.0)  # the holdout is tested elsewhere
+    shown = injection.decide_injection(db, uuid.uuid4(), Cue("edit", path), config)
+
+    assert shown is not None
+    assert shown.entry_ids == (entry_id,)
+    [files] = sent
+    assert len(files) == injection.MAX_EDIT_PATH_PARTS
+    assert files[-2:] == [f"server/{name}", name]
 
 
 def test_a_file_outside_the_project_is_matched_by_its_name_only(

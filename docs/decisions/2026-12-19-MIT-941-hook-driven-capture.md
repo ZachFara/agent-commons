@@ -63,6 +63,11 @@ forks; hosted recoveries stay `pending`. Measured so far:
   rules read all 18,508 from cache, so the fork denies edits and commands through
   `--settings`. In the one eval smoke fork (Sonnet, `docs/eval/README.md`), 28,635 input
   tokens came from cache and 28,974 were written, so about half; why is open.
+- Tools (MIT-995): the denylist left web, subagent and every other MCP server's tools open to a
+  prompt injection in the transcript, so the fork now runs deny by default (`capture.FORK_FLAGS`):
+  no built-in tools, only the commons server, no settings files, `dontAsk` with `search`,
+  `propose` and `report` allowed. That gives up the cache: forking a 21,210-token Haiku session
+  wrote 22,512 tokens to the cache and read 29,654 over three calls.
 - Cost: a fork's `total_cost_usd` and `modelUsage` include the parent session's, so only the
   run's `usage` is recorded in `capture_cost`.
 - Behavior: in the smoke run the fork answered the checklist one line each and declined

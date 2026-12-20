@@ -147,8 +147,9 @@ in the `capture` object of the same config:
 With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
 copy of the session is resumed in the background (`claude -p --resume <session>
 --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
-proposes it if so. It can't edit files or run commands, and it goes through review like any
-proposal. It costs a session turn per fork, mostly cached. Turn it on in the same object:
+proposes it if so. It can call only Commons' search, propose and report (no other tool, MCP server, or rule
+from your settings files), and it goes through review like any proposal. It costs a session
+turn per fork, about the session's size in input tokens. Turn it on in the same object:
 
 ```json
 "capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
@@ -156,8 +157,46 @@ proposal. It costs a session turn per fork, mostly cached. Turn it on in the sam
 
 `max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
 fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
-own, which keeps its prompt cache). `commons capture run <recovery id>` runs one fork by hand
+own). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
+
+Counterfactual replay (attribution model D) checks, on a sample, whether an entry changed what
+happened: it resumes a copy of the session twice from the moment the entry was shown, once with
+the entry and once without, each in a throwaway clone of the repo, and runs the failing check
+after each. It never touches your working tree, but each replay costs two agent runs, so it is
+off by default. Turn it on with a `replay` object in the same config:
+
+```json
+"replay": {"max_per_day": 2, "budget_tokens_per_day": 2000000, "max_turns": 30}
+```
+
+`max_per_day` (0 to 100, 0 is off) caps replays in any 24 hours, `budget_tokens_per_day` stops
+new ones once they have spent that many tokens (cache reads included), `max_turns` (1 to 200)
+bounds each arm, and `model` sets the arms' model (default: the session's own). Run
+`commons replay sample` when you want it to run (from cron, for example); it takes disputed
+entries first, then possibly poisoned ones, then often-shown ones, then a small random share.
+`commons replay run <retrieval id>` replays one retrieval now. The arms don't get your Claude
+Code setup: none of your settings files or permission rules, no MCP servers or claude.ai
+connectors, no web tools and no subagents. They read and edit files in the clone
+(`acceptEdits`), and their only Bash command is the failing check itself, run in Claude Code's
+sandbox (writes stay in the clone, no network). Where Claude Code's sandbox can't start (Linux
+without bubblewrap), the arms fail and the replay records `unknown`. The check that grades each
+arm runs outside that sandbox, in the clone, as it ran in your session.
+
+Each session's capture settings are recorded on its task, as named fields and a hash (no paths
+or free text): `min_failures`, `window_minutes`, the trigger, `model`, and the versions of the
+capture prompt, the command matcher and the error signatures. A fork's entries carry the same
+record. To compare settings, let each session run under one of several, picked by its session
+id:
+
+```json
+"capture": {"trigger": "fork", "randomize": true,
+            "configs": [{"min_failures": 2}, {"min_failures": 3, "window_minutes": 30}]}
+```
+
+Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `trigger` and `model`
+over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
+approvals per config.
 
 ## 5. Agent instructions
 
