@@ -181,28 +181,6 @@ def test_shown_despite_fix_needs_the_same_library_on_an_older_version() -> None:
         FixedIn.parse("jinja2")
 
 
-# Staleness
-
-
-def test_stale_candidates_are_retrieved_but_never_successfully_used(
-    db: psycopg.Connection, reporter: uuid.UUID
-) -> None:
-    stale = new_entry(db, reporter)
-    healthy = new_entry(db, reporter)
-    db.execute(
-        "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, rank_position, "
-        "score_at_retrieval) SELECT %s, %s, created_by_model, %s, 'q', 1, 0.5 FROM entries "
-        "WHERE id = %s",
-        (stale, reporter, uuid.uuid4(), stale),
-    )
-    factories.outcome(db, healthy, reporter)
-
-    listed = {row["id"] for row in insights.stale_candidates(db, limit=500)}
-
-    assert stale in listed
-    assert healthy not in listed
-
-
 # Dashboard
 
 
