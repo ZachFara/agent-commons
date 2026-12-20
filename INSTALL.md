@@ -81,6 +81,7 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
   "max_entries_per_injection": 2,
   "once_per_entry_per_session": true,
   "risky": "skip",
+  "holdout_rate": 0.15,
   "session_index_size": 3
 }
 ```
@@ -91,9 +92,11 @@ and `compaction`; all are on at `min_score` 0.3 except `prompt`, and `install` a
 nothing has failed yet. Once a session has been shown
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
-error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
-logging anything. On a hosted server these settings can only tighten the defaults above (turn a
-path off, raise a `min_score`, lower the budget), never loosen them, and every push counts
+error, not ignored. `holdout_rate` is the share of pushes withheld at random, so Commons can
+tell whether its entries help (0.10 to 0.20, or 0 to turn it off, which `commons status`
+flags). `commons inject <path> "<error text>"` shows what a path would push, without logging
+anything or applying the holdout. On a hosted server these settings can only tighten the defaults above (turn a
+path off, raise a `min_score`, lower the budget, raise `holdout_rate`), never loosen them, and every push counts
 against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
 repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
 when it is on; every prompt sends its SHA-256, never its text.
@@ -144,8 +147,9 @@ in the `capture` object of the same config:
 With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
 copy of the session is resumed in the background (`claude -p --resume <session>
 --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
-proposes it if so. It can't edit files or run commands, and it goes through review like any
-proposal. It costs a session turn per fork, mostly cached. Turn it on in the same object:
+proposes it if so. It can call only Commons' search, propose and report (no other tool, MCP server, or rule
+from your settings files), and it goes through review like any proposal. It costs a session
+turn per fork, about the session's size in input tokens. Turn it on in the same object:
 
 ```json
 "capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
@@ -153,7 +157,7 @@ proposal. It costs a session turn per fork, mostly cached. Turn it on in the sam
 
 `max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
 fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
-own, which keeps its prompt cache). `commons capture run <recovery id>` runs one fork by hand
+own). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
 
 Each session's capture settings are recorded on its task, as named fields and a hash (no paths

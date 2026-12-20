@@ -5,14 +5,22 @@ Everything that reads the user's machine (spool, transcript) is in `hook_client`
 """
 
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from uuid import UUID
 
 from commons.domain.commands import KEY_VERSION
 from commons.domain.errors import NotPermittedError
+from commons.domain.event_rule import judge
+from commons.domain.holdout import holdout_check
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import CaptureConfig, capture_record, detect_recoveries
+from commons.domain.recoveries import (
+    CaptureConfig,
+    TaskEvent,
+    capture_record,
+    detect_recoveries,
+)
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
@@ -27,6 +35,8 @@ from commons.store.entries import approved_fixes
 from commons.store.models import model_id
 from commons.store.outcomes import (
     locked_outcome,
+    save_event_rule,
+    save_holdout_check,
     save_outcome,
     save_survival,
     set_cost,
@@ -203,7 +213,12 @@ def finish_turn(
     used: dict[UUID, UseObservation],
     seen: TurnSeen | None = None,
 ) -> StopResult | None:
-    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945)."""
+    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
+
+    Held-out pushes are judged exactly like shown ones, and every push the holdout drew for
+    also gets its holdout check (MIT-958). Only shown entries are asked about. Also each shown
+    retrieval's event-rule verdict (model A, MIT-959).
+    """
     turn = seen or TurnSeen()
     with conn.transaction():
         task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -216,20 +231,28 @@ def finish_turn(
         for item in retrieved:
             observed = used.get(item.retrieval_id, UseObservation(None))
             _record_observation(conn, item, runs, observed, paired=turn.paired)
-            if (spent := turn.cost.get(item.retrieval_id)) is not None:
+            spent = turn.cost.get(item.retrieval_id)
+            if spent is not None:
                 set_cost(conn, item.retrieval_id, spent)
+            if item.holdout_rate is not None:
+                tokens = None if spent is None else spent.tokens_in + spent.tokens_out
+                check = holdout_check(runs, item.retrieved_at, tokens)
+                save_holdout_check(conn, item.retrieval_id, check)
+        shown = [item for item in retrieved if item.injected]
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
         record_capture_config(conn, task_id, capture_settings(turn.capture))
+        history = task_history(conn, task_id)
+        _record_event_rule(conn, history, retrieved, used)
         if turn.capture.enabled:
-            found = detect_recoveries(task_history(conn, task_id), turn.capture)
+            found = detect_recoveries(history, turn.capture)
             save_recoveries(conn, task_id, found, excluded=test_traffic())
     return StopResult(
         task_id,
         # an entry only pointed at was never seen, so there is nothing to report on it
-        [item.entry_id for item in retrieved if not item.reported and not item.pointer_only],
+        [item.entry_id for item in shown if not item.reported and not item.pointer_only],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
-        searched=bool(retrieved),
+        searched=bool(shown),
         nudge=nudge,
     )
 
@@ -251,6 +274,26 @@ def capture_settings(config: CaptureConfig) -> dict[str, object]:
             "error_signature_version": NORMALIZER_VERSION,
         }
     )
+
+
+def _record_event_rule(
+    conn: Connection,
+    history: list[TaskEvent],
+    retrieved: list[TaskRetrieval],
+    used: dict[UUID, UseObservation],
+) -> None:
+    """Judge each entry the agent saw by the event rule (model A), when the hook looked.
+
+    Each Stop judges again over the whole task, so a window still open now is decided later.
+    """
+    now = datetime.now(UTC)
+    for item in retrieved:
+        seen = used.get(item.retrieval_id)
+        # a held-out row is the counterfactual arm: only the shown retrieval is credited
+        if not item.injected or seen is None or not seen.anchors_checked or item.shown_at is None:
+            continue
+        verdict = judge(history, item.shown_at, seen.anchors_at, now, anchored=bool(item.anchors))
+        save_event_rule(conn, item.retrieval_id, verdict)
 
 
 def _turn_nudge(

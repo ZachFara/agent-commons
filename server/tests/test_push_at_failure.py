@@ -341,8 +341,10 @@ def app(db: psycopg.Connection) -> Starlette:
 
 @pytest.mark.usefixtures("state")
 def test_a_hosted_store_gets_the_signature_and_keeps_its_hash(
-    app: Starlette, db: psycopg.Connection
+    app: Starlette, db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A client can't turn the server's holdout off, so this test makes it never withhold.
+    monkeypatch.setattr("commons.service.injection.held_out", lambda *_: False)
     http = TestClient(
         app, headers={"authorization": f"Bearer {create_key(db, 'push-failure', admin=False)}"}
     )

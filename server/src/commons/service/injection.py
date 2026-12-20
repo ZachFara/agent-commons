@@ -42,6 +42,8 @@ from commons.store.task_events import (
 CANDIDATES = 10  # hits considered per cue, before the path's threshold and the limits
 _RECORD_CHARS = 60  # "helped 7 of 9 times on <library> <version>"
 _TITLE_CHARS = 80  # an entry's title in the SessionStart index: its symptom, clipped
+# An edit's path is untrusted: its suffixes all go to SQL, so keep their number and size bounded.
+MAX_EDIT_PATH_PARTS = 16
 
 
 @dataclass(frozen=True)
@@ -52,14 +54,10 @@ class Injection:
     entry_ids: tuple[UUID, ...]
 
 
-# Share of chosen entries the holdout withholds; 0 until the holdout's own ticket sets it.
-HOLDOUT_RATE = 0.0
-
-
-def held_out(task_id: UUID, entry_id: UUID) -> bool:
+def held_out(task_id: UUID, entry_id: UUID, rate: float) -> bool:
     """Whether the holdout withholds this entry, by a draw replays of the session repeat."""
     seed = hashlib.sha256(f"{task_id}:{entry_id}".encode()).digest()
-    return int.from_bytes(seed[:8]) / 2**64 < HOLDOUT_RATE
+    return int.from_bytes(seed[:8]) / 2**64 < rate
 
 
 def inject_for_session(
@@ -156,12 +154,12 @@ def _anchored(conn: Connection, cue: Cue) -> list[SearchHit]:
     An install's cue is its command key: entries anchored to that command, or to a package it
     installs (at the requested version). An edit's is the file's repo-relative path, matched
     against file anchors as any of its trailing parts: `alembic.ini` matches
-    `server/alembic.ini`.
+    `server/alembic.ini`. Only the last MAX_EDIT_PATH_PARTS parts count (MIT-998).
     """
     libraries = (cue.environment or {}).get("libraries")
     versions = dict(libraries) if isinstance(libraries, dict) else {}
     if cue.path == "edit":
-        parts = PurePosixPath(cue.query.strip()).parts
+        parts = PurePosixPath(cue.query.strip()).parts[-MAX_EDIT_PATH_PARTS:]
         files = ["/".join(parts[start:]) for start in range(len(parts))]
         return anchored_hits(conn, versions, files=files)
     planned = planned_install(cue.query)
@@ -191,7 +189,8 @@ def _fit(
     """Render hits in order while they fit the session's budget, up to the path's cap.
 
     Each is charged as if it were shown alone. The holdout comes last, so a withheld entry is
-    one that would have been shown.
+    one that would have been shown. A risky entry is shown only as a warning, which is never
+    held out, so it makes no draw (MIT-958).
     """
     cap = config.session_index_size if path == "session_index" else config.max_entries_per_injection
     fitted: list[tuple[Push, str]] = []
@@ -203,10 +202,12 @@ def _fit(
         if spent + tokens > config.session_token_budget:
             continue
         spent += tokens
-        injected = not held_out(task_id, hit.entry_id)
-        fitted.append(
-            (Push(hit=hit, tokens=tokens, injected=injected, check_event_id=check), piece)
+        rate = None if hit.risks else config.holdout_rate
+        injected = rate is None or not held_out(task_id, hit.entry_id, rate)
+        push = Push(
+            hit=hit, tokens=tokens, injected=injected, holdout_rate=rate, check_event_id=check
         )
+        fitted.append((push, piece))
     return fitted
 
 

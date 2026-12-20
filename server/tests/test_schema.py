@@ -82,6 +82,7 @@ TABLES = {
         "capture_config_hash",
     },
     "deletions": {"requested_by", "entry_ids"},
+    "alias_sources": {"canonical_id", "source_entry_id", "alias"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
     "purges": {
         "reporter_id",
@@ -127,6 +128,7 @@ TABLES = {
         "injected",
         "template_version_id",
         "tokens_injected",
+        "holdout_rate",
         "search_id",
         "error_signature_hash",
         "check_event_id",
