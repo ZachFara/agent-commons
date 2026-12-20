@@ -1,0 +1,36 @@
+[1m============================= test session starts ==============================[0m
+platform darwin -- Python 3.12.12, pytest-9.1.1, pluggy-1.7.0 -- /home/dev/shop/.venv/bin/python
+rootdir: /home/dev/shop
+configfile: pyproject.toml
+plugins: anyio-4.15.1, platformdirs-4.13.5
+[1mcollecting ... [0mcollected 6 items
+
+tests/test_calc.py::test_adds [32mPASSED[0m[32m                                     [ 16%][0m
+tests/test_calc.py::test_divides [31mFAILED[0m[31m                                  [ 33%][0m
+tests/test_calc.py::test_positive[1] [32mPASSED[0m[31m                              [ 50%][0m
+tests/test_calc.py::test_positive[2] [32mPASSED[0m[31m                              [ 66%][0m
+tests/test_calc.py::test_slow [33mSKIPPED[0m (slow)[31m                             [ 83%][0m
+tests/test_calc.py::test_needs_db [31mERROR[0m[31m                                  [100%][0m
+
+==================================== ERRORS ====================================
+[31m[1m_______________________ ERROR at setup of test_needs_db ________________________[0m
+
+    [0m[37m@pytest[39;49;00m.fixture[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mbroken[39;49;00m():[90m[39;49;00m
+>       [94mraise[39;49;00m [96mRuntimeError[39;49;00m([33m"[39;49;00m[33mno db[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+[1m[31mE       RuntimeError: no db[0m
+
+[1m[31mtests/test_calc.py[0m:19: RuntimeError
+=================================== FAILURES ===================================
+[31m[1m_________________________________ test_divides _________________________________[0m
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_divides[39;49;00m():[90m[39;49;00m
+>       [94massert[39;49;00m [94m1[39;49;00m / [94m2[39;49;00m == [94m1[39;49;00m[90m[39;49;00m
+[1m[31mE       assert (1 / 2) == 1[0m
+
+[1m[31mtests/test_calc.py[0m:7: AssertionError
+[36m[1m=========================== short test summary info ============================[0m
+[33mSKIPPED[0m [1] tests/test_calc.py:13: slow
+[31mERROR[0m tests/test_calc.py::[1mtest_needs_db[0m - RuntimeError: no db
+[31mFAILED[0m tests/test_calc.py::[1mtest_divides[0m - assert (1 / 2) == 1
+[31m=============== [31m[1m1 failed[0m, [32m3 passed[0m, [33m1 skipped[0m, [31m[1m1 error[0m[31m in 0.07s[0m[31m ================[0m

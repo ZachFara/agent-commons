@@ -6,12 +6,15 @@ directory and the hook exits 0 with no output.
 
 import json
 import logging
+import os
 from collections.abc import Callable
 from typing import Any, TextIO
+from uuid import UUID
 
 from commons.domain.errors import NotInitializedError
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
-from commons.service import agent_text, hook_client
+from commons.domain.survival import SurvivalVerdict
+from commons.service import agent_text, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
 from commons.service.identity import hosted_server, store_label
@@ -46,6 +49,10 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
     if feedback := backend.feedback():  # off unless the store turns it on (decision 0035)
         context = f"{context} {feedback}"
+    try:
+        survival.check_daily(send_survival)  # model H, for earlier sessions
+    except Exception:
+        logger.exception("survival check failed")
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
@@ -100,11 +107,17 @@ def backend_for(session_id: str) -> HookBackend:
     return RemoteBackend(remote_client(*server))
 
 
+def send_survival(session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+    """Send a survival verdict to the store that session's hooks used."""
+    backend_for(session_id).survival(session_id, retrieval_id, verdict)
+
+
 def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
     """Parse a PostToolUse / PostToolUseFailure payload (shapes checked in decision 0016)."""
     name = str(payload["tool_name"])
     tool_input = payload.get("tool_input") or {}
     is_bash = name == "Bash"
+    output, cut = _output(payload, failed=failed)
     return ToolUse(
         session_id=str(payload["session_id"]),
         tool_name=name,
@@ -113,18 +126,31 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         new_text=None if is_bash or failed else _new_text(tool_input),
         old_text=None if is_bash or failed else _old_text(tool_input),
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
-        output=_output(payload) if is_bash and not failed else None,
+        output=output if is_bash else None,
+        output_cut=cut,
         doc_lookup=None if failed else doc_lookup(name, tool_input),
+        description=_text(tool_input.get("description")) if is_bash else None,
+        project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
     )
 
 
-def _output(payload: Payload) -> str:
-    """Return the end of a Bash call's output, where test runners print their summary."""
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _output(payload: Payload, *, failed: bool) -> tuple[str, bool]:
+    """Return the end of a Bash call's output, where runners print summaries; and if it was cut.
+
+    A failed call's output is in its `error` text (decision 0016).
+    """
     response = payload.get("tool_response") or {}
-    if not isinstance(response, dict):
-        return ""
-    text = f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
-    return text[-OUTPUT_TAIL:]
+    if failed:
+        text = str(payload.get("error") or "")
+    elif isinstance(response, dict):
+        text = f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
+    else:
+        text = ""
+    return text[-OUTPUT_TAIL:], len(text) > OUTPUT_TAIL
 
 
 def _old_text(tool_input: Payload) -> str | None:
@@ -154,8 +180,12 @@ def _exit_code(payload: Payload, *, failed: bool) -> int | None:
 def _stop(payload: Payload) -> HookOutput:
     transcript = payload.get("transcript_path")
     session_id = str(payload["session_id"])
+    cwd = payload.get("cwd")
     result = hook_client.on_stop(
-        backend_for(session_id), session_id, str(transcript) if transcript else None
+        backend_for(session_id),
+        session_id,
+        str(transcript) if transcript else None,
+        cwd if isinstance(cwd, str) else None,
     )
     if result is None or payload.get("stop_hook_active"):
         return None
