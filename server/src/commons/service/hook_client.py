@@ -16,7 +16,12 @@ from uuid import UUID
 
 import httpx2
 
-from commons.domain.errors import NotInitializedError, NotPermittedError, RateLimitedError
+from commons.domain.errors import (
+    InvalidInputError,
+    NotInitializedError,
+    NotPermittedError,
+    RateLimitedError,
+)
 from commons.domain.observations import (
     MAX_TOKENS,
     DocLookup,
@@ -277,6 +282,17 @@ class RemoteBackend:
         """Return the key holder's entries, from the server (`commons mine`)."""
         entries: list[dict[str, Any]] = self._post("mine", {})["entries"]
         return entries
+
+    def delete_mine(self, entry_id: UUID | None) -> int:
+        """Erase one of the key holder's entries, or all of them (`commons delete-mine`)."""
+        body: dict[str, Any] = {"all": True} if entry_id is None else {"entry_id": str(entry_id)}
+        try:
+            deleted: int = self._post("delete-mine", body)["deleted"]
+        except httpx2.HTTPStatusError as error:
+            if error.response.status_code != httpx2.codes.BAD_REQUEST:
+                raise
+            raise InvalidInputError(_error_message(error.response) or "refused") from error
+        return deleted
 
     def similar(self, text: str) -> list[tuple[str, float]]:
         """Return the server's live entries most like `text` (for imports, decision 0031)."""

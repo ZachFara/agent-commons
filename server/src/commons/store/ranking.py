@@ -14,7 +14,7 @@ FROM counted_outcomes o
 JOIN counted_retrievals r ON r.id = o.retrieval_id
 JOIN reporters rp ON rp.id = r.reporter_id
 JOIN entries e ON e.id = r.entry_id
-WHERE e.status = 'approved' AND o.used IN ('yes', 'partial')
+WHERE e.status = 'approved' AND e.deleted_at IS NULL AND o.used IN ('yes', 'partial')
   AND o.outcome NOT IN ('unknown', 'abandoned')
 """
 
@@ -26,7 +26,7 @@ SELECT e.id,
                / nullif(count(*) FILTER (WHERE o.used IS NOT NULL), 0)
         FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
         WHERE r.entry_id = e.id)
-FROM entries e WHERE e.status = 'approved'
+FROM entries e WHERE e.status = 'approved' AND e.deleted_at IS NULL
 """
 
 

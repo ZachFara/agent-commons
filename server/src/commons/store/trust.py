@@ -12,6 +12,7 @@ from commons.store.reviews import IN_QUEUE, add_review
 _HISTORIES = """
 SELECT rp.id,
   (SELECT count(*) FROM entries e WHERE e.created_by = rp.id AND e.status = 'approved'
+     AND e.deleted_at IS NULL
      AND NOT (e.provisional AND NOT e.human_reviewed AND e.confirmed_at IS NULL)),
   (SELECT count(*) FROM entries e WHERE e.created_by = rp.id),
   (SELECT count(*) FROM entries e WHERE e.created_by = rp.id AND e.status = 'rejected'

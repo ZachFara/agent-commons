@@ -21,7 +21,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from commons.domain.entries import Proposal
-from commons.domain.errors import InvalidInputError, NotPermittedError, RateLimitedError
+from commons.domain.errors import (
+    InvalidInputError,
+    NotFoundError,
+    NotPermittedError,
+    RateLimitedError,
+)
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_TOKENS,
@@ -34,7 +39,7 @@ from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
 from commons.domain.usage import UseObservation
 from commons.privacy.redaction import scrub
-from commons.service import agent_text, contributors, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, hooks, imports
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
@@ -62,6 +67,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
         "mine": _mine,
+        "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
         "import": _import,
     }
@@ -299,6 +305,21 @@ def _retrievals(conn: Connection, body: Body) -> Body:
 
 def _mine(conn: Connection, _body: Body) -> Body:
     return {"entries": [_mine_json(entry) for entry in contributors.my_entries(conn)]}
+
+
+def _delete_mine(conn: Connection, body: Body) -> Body:
+    """Erase one of the key holder's entries (`entry_id`), or all of them (`all: true`)."""
+    if body.get("all") is True:
+        entry_id = None
+    elif isinstance(body.get("entry_id"), str):
+        entry_id = UUID(body["entry_id"])
+    else:
+        msg = "Send entry_id, or all: true."
+        raise InvalidInputError(msg)
+    try:
+        return {"deleted": deletions.delete_mine(conn, entry_id)}
+    except NotFoundError as error:
+        raise InvalidInputError(str(error)) from error
 
 
 def _mine_json(entry: dict[str, Any]) -> Body:
