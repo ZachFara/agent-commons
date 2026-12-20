@@ -70,6 +70,12 @@ through `approve` and `reject`, and the risk scan is regexes (`privacy/risks.py`
 classifier (`2026-11-08-MIT-648-entry-flag-classifier.md`) is proposed; if it uses an LLM, its
 prompt is a `judge` surface.
 
+Two more conditional surfaces from note section 15 have no ticket. The extractor prompt is the
+alternative to the capture fork; `MIT-947` builds the fork instead, and an extractor would be a
+`capture` surface. No end-of-session vote question is planned: model F (`MIT-962`) reads the
+existing `agent_assessment` in `report`, which is versioned as `server`; a vote question added
+later would be `hooks` if the Stop hook asks it, or `server` if a tool does.
+
 ## LLM-written text our code relies on
 
 Not an LLM reading our text, but an LLM's text driving our decisions, so it gets the same
