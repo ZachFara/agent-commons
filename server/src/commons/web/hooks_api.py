@@ -28,6 +28,7 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
+from commons.domain.injection import Cue, injection_config, push_path
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -44,6 +45,7 @@ from commons.domain.usage import UseObservation
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
 from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
@@ -74,6 +76,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
+        "inject": _inject,
         "mine": _mine,
         "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
@@ -384,6 +387,20 @@ def _retrievals(conn: Connection, body: Body) -> Body:
             for item in items
         ]
     }
+
+
+def _inject(conn: Connection, body: Body) -> Body:
+    """Render a push path's injection on the server, which owns the templates (MIT-950)."""
+    query, environment = body["query"], body.get("environment")
+    if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
+        msg = "query must be a string and environment an object."
+        raise InvalidInputError(msg)
+    cue = Cue(push_path(body["path"]), query, environment)
+    config = injection_config(body.get("injection"))
+    injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:
+        return {"context": None, "entry_ids": []}
+    return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
 
 
 def _mine(conn: Connection, _body: Body) -> Body:

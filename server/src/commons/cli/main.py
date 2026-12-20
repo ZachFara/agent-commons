@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from commons.cli import onboarding
 from commons.cli.hooks import HANDLERS, run_hook, send_survival
@@ -28,6 +28,7 @@ from commons.domain.errors import (
     RateLimitedError,
     StoreUnavailableError,
 )
+from commons.domain.injection import PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
@@ -51,6 +52,7 @@ from commons.service import (
     survival,
     trust,
 )
+from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend, remote_client
@@ -58,6 +60,7 @@ from commons.service.hook_install import default_settings_path, install_hooks
 from commons.service.identity import (
     acting_as,
     active_store,
+    configured_injection,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -543,6 +546,26 @@ def _search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inject_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("path", choices=PUSH_PATHS, help="The push path that saw the cue.")
+    parser.add_argument("query", help="What it saw: error text, a package name, a prompt.")
+    parser.add_argument("--language", help="The session's language, e.g. python.")
+
+
+def _inject(args: argparse.Namespace) -> int:
+    environment = {"language": args.language} if args.language else None
+    cue = Cue(push_path(args.path), args.query, environment)
+    config = configured_injection()
+    # A fresh task, rolled back: what a session's first push would show, and nothing logged.
+    with connect() as conn, conn.transaction(force_rollback=True):
+        injection = injection_service.decide_injection(conn, uuid4(), cue, config)
+    if injection is None:
+        sys.stdout.write("nothing to inject (disabled, below the threshold, or no match)\n")
+        return 0
+    sys.stdout.write(f"{injection.text}\npreview only, no retrieval logged\n")
+    return 0
+
+
 def _show_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("entry_id", type=UUID)
 
@@ -762,6 +785,9 @@ COMMANDS: dict[str, Command] = {
     "admin": Command("Hosted mode administration.", _admin, _admin_arguments),
     "doctor": Command("Check this machine's setup and say what to fix.", _doctor),
     "search": Command("Preview search results (no retrieval logged).", _search, _search_arguments),
+    "inject": Command(
+        "Preview what a push path would inject (no retrieval logged).", _inject, _inject_arguments
+    ),
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
     "delete-mine": Command(
