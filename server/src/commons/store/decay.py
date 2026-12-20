@@ -6,7 +6,7 @@ from uuid import UUID
 
 from psycopg import sql
 
-from commons.domain.decay import ModelUse, VersionOutcome
+from commons.domain.decay import ModelUse, UsedOutcome
 from commons.domain.outcomes import SUCCESS_OUTCOMES
 from commons.store.connection import Connection
 from commons.store.insights import _RETRIEVALS_OF_SEARCH
@@ -39,7 +39,7 @@ SELECT entry_id, model_id, count(*) FROM counted_retrievals WHERE {window} GROUP
 """.replace("{window}", _WINDOW)
 
 _SNAPSHOTS = """
-SELECT entry_id, used_rate, success_rate FROM ranking_snapshots
+SELECT entry_id, computed_at, used_rate, success_rate FROM ranking_snapshots
 WHERE computed_at > now() - make_interval(weeks => %(weeks)s) ORDER BY entry_id, computed_at
 """
 
@@ -51,13 +51,15 @@ WHERE {live} AND e.created_at < now() - make_interval(days => %(days)s)
                   AND r.created_at > now() - make_interval(days => %(days)s))
 """.replace("{live}", _LIVE)
 
-# The asker's libraries come from the search, kept only in full_trace mode (decision 0024).
-_VERSION_OUTCOMES = sql.SQL("""
-SELECT r.entry_id, e.environment->'libraries', s.environment->'libraries',
-       o.outcome = ANY(%(success)s::outcome_kind[])
+# Every used outcome with a known result, with its using model (the retrieval's). The asker's
+# libraries come from the search, kept only in full_trace mode (decision 0024).
+_USED_OUTCOMES = sql.SQL("""
+SELECT r.entry_id, trim(m.name || ' ' || m.version), m.created_at, o.created_at,
+       o.outcome = ANY(%(success)s::outcome_kind[]),
+       e.environment->'libraries', s.environment->'libraries'
 FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
-JOIN entries e ON e.id = r.entry_id
-JOIN counted_searches s ON {linked}
+JOIN entries e ON e.id = r.entry_id JOIN models m ON m.id = r.model_id
+LEFT JOIN counted_searches s ON {linked}
 WHERE {live} AND o.used IN ('yes', 'partial') AND o.outcome NOT IN ('unknown', 'abandoned')
 """).format(linked=_RETRIEVALS_OF_SEARCH, live=sql.SQL(_LIVE))
 
@@ -96,29 +98,32 @@ def model_uses(conn: Connection, weeks: int) -> dict[UUID, list[ModelUse]]:
     }
 
 
-def version_outcomes(conn: Connection) -> dict[UUID, list[VersionOutcome]]:
-    """Per entry: used outcomes with a known result, by the asker's version of its libraries."""
-    found: dict[UUID, list[VersionOutcome]] = defaultdict(list)
-    rows = conn.execute(_VERSION_OUTCOMES, {"success": list(SUCCESS_OUTCOMES)}).fetchall()
-    for entry_id, entry_libraries, asked, success in rows:
-        if not isinstance(entry_libraries, dict) or not isinstance(asked, dict):
-            continue
-        names = {name.lower() for name in entry_libraries}
-        found[entry_id] += [
-            VersionOutcome(library=name, version=version, success=bool(success))
-            for name, version in asked.items()
+def used_outcomes(conn: Connection) -> dict[UUID, list[UsedOutcome]]:
+    """Per entry: used outcomes with a known result, their model and the asker's versions."""
+    found: dict[UUID, list[UsedOutcome]] = defaultdict(list)
+    rows = conn.execute(_USED_OUTCOMES, {"success": list(SUCCESS_OUTCOMES)}).fetchall()
+    for entry_id, model, seen, at, success, entry_libraries, asked in rows:
+        names = (
+            {name.lower() for name in entry_libraries}
+            if isinstance(entry_libraries, dict)
+            else set()
+        )
+        versions = {
+            name: version
+            for name, version in (asked.items() if isinstance(asked, dict) else ())
             if name.lower() in names and isinstance(version, str)
-        ]
+        }
+        found[entry_id].append(UsedOutcome(model, seen, at, bool(success), versions))
     return dict(found)
 
 
 def snapshot_series(
     conn: Connection, weeks: int
-) -> dict[UUID, list[tuple[float | None, float | None]]]:
-    """(used_rate, success_rate) per entry from the window's ranking snapshots, oldest first."""
-    series: dict[UUID, list[tuple[float | None, float | None]]] = defaultdict(list)
-    for entry_id, used, success in conn.execute(_SNAPSHOTS, {"weeks": weeks}).fetchall():
-        series[entry_id].append((used, success))
+) -> dict[UUID, list[tuple[datetime, float | None, float | None]]]:
+    """(computed_at, used_rate, success_rate) per entry, from the window's snapshots."""
+    series: dict[UUID, list[tuple[datetime, float | None, float | None]]] = defaultdict(list)
+    for entry_id, at, used, success in conn.execute(_SNAPSHOTS, {"weeks": weeks}).fetchall():
+        series[entry_id].append((at, used, success))
     return dict(series)
 
 

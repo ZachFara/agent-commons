@@ -1,6 +1,7 @@
 """Decay and absorption flags (DESIGN.md §7 "v1", MIT-965): types only."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -18,6 +19,7 @@ class DecayFlag:
     reason: str
     trend: float  # weekly change in retrievals per 100 searches, over the trend window
     fixed_in: dict[str, str] | None = None  # proposed for stale entries, when a version is known
+    model: str | None = None  # the using model version where the change appeared; not dormant
 
 
 @dataclass(frozen=True)
@@ -31,9 +33,11 @@ class ModelUse:
 
 
 @dataclass(frozen=True)
-class VersionOutcome:
-    """A used outcome with a known result, and the asker's version of one entry library."""
+class UsedOutcome:
+    """A used outcome with a known result: who used the entry, when, and on which versions."""
 
-    library: str
-    version: str
+    model: str
+    model_seen: datetime  # when the using model was first seen, which orders model versions
+    at: datetime
     success: bool
+    libraries: Mapping[str, str] = field(default_factory=dict)  # asker's entry-library versions

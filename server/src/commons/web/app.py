@@ -99,7 +99,6 @@ class Dashboard:
                 "entries": _with_costs(
                     conn, insights.entries(conn, status=status, query=query, order=order)
                 ),
-                "stale": insights.stale_candidates(conn),
                 "decaying": decay.decay_flags(conn),
                 "failing": _failing(conn),
                 "failing_days": REOPEN_WINDOW_DAYS,

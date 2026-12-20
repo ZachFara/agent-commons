@@ -172,7 +172,8 @@ def _report(_args: argparse.Namespace) -> int:
     )
     for flag in flags:
         sys.stdout.write(
-            f"  {flag.kind:<8}  {flag.entry_id}  {flag.symptom[:60]}\n"
+            f"  {flag.kind:<8}  {flag.entry_id}  {flag.symptom[:60]}"
+            f"{f'  ({flag.model})' if flag.model else ''}\n"
             f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
         )
     return 0

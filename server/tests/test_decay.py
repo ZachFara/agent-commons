@@ -13,8 +13,15 @@ from starlette.testclient import TestClient
 
 import factories
 from commons.cli.main import main
-from commons.domain.decay import DecayFlag, ModelUse, VersionOutcome
-from commons.ranking.decay import absorbed, share_trend, slope, success_fell, version_drop
+from commons.domain.decay import DecayFlag, ModelUse, UsedOutcome
+from commons.ranking.decay import (
+    absorbed,
+    model_drop,
+    share_trend,
+    slope,
+    success_fell,
+    version_drop,
+)
 from commons.service.decay import decay_flags
 from commons.store.connection import Connection
 from commons.store.models import model_id
@@ -37,10 +44,14 @@ def test_share_trend_falls_when_retrievals_fall_against_steady_searches() -> Non
     assert share_trend([0, 0], [0, 0]) == 0.0
 
 
-def outcomes(library: str, version: str, successes: int, failures: int) -> list[VersionOutcome]:
-    return [VersionOutcome(library, version, success=True)] * successes + [
-        VersionOutcome(library, version, success=False)
-    ] * failures
+def outcomes(
+    library: str, version: str, successes: int, failures: int, model: str = "m", days: int = 0
+) -> list[UsedOutcome]:
+    seen, at = LONG_AGO + timedelta(days=days), LONG_AGO + timedelta(days=days + 1)
+    return [
+        UsedOutcome(model, seen, at, success, {library: version})
+        for success in [True] * successes + [False] * failures
+    ]
 
 
 def test_version_drop_finds_the_first_version_where_the_helpful_rate_fell() -> None:
@@ -58,13 +69,37 @@ def test_version_drop_needs_samples_on_both_sides_and_a_real_fall() -> None:
     assert version_drop(outcomes("x", "main", 3, 0) + outcomes("x", "dev", 0, 3)) is None
 
 
-def test_success_fell_needs_use_to_hold() -> None:
-    falling = [(0.9, 0.9), (0.9, 0.8), (0.8, 0.5)]
-    assert success_fell(falling) == (0.9, 0.5)
-    assert success_fell([*falling[:2], (0.3, 0.5)]) is None  # no longer used: not stale
-    assert success_fell([(0.9, 0.9), (0.9, 0.7)]) is None
-    assert success_fell([(0.9, None), (None, None)]) is None
-    assert success_fell([]) is None
+def test_model_drop_finds_the_model_version_where_the_helpful_rate_fell() -> None:
+    old = outcomes("x", "1.0", 3, 0, model="old", days=0)
+    new = outcomes("x", "1.0", 0, 3, model="new", days=100)
+    assert model_drop(new + old) == ("new", 1.0, 0.0)
+    assert model_drop(old + outcomes("x", "1.0", 0, 2, model="new", days=100)) is None
+    assert model_drop(old + outcomes("x", "1.0", 3, 0, model="new", days=100)) is None
+
+
+def snapshots(
+    *rows: tuple[int, float | None, float | None],
+) -> list[tuple[datetime, float | None, float | None]]:
+    """(day, used_rate, success_rate) rows, day counted from LONG_AGO."""
+    return [(LONG_AGO + timedelta(days=day), used, success) for day, used, success in rows]
+
+
+def test_success_fell_needs_use_to_hold_and_enough_outcomes_after_the_peak() -> None:
+    falling = snapshots((0, 0.9, 0.9), (10, 0.9, 0.8), (20, 0.8, 0.5))
+    after = outcomes("x", "1.0", 1, 2, model="new", days=4)  # outcomes on day 5
+    assert success_fell(falling, after) == (0.9, 0.5, "new")
+    assert success_fell([*falling[:2], *snapshots((20, 0.3, 0.5))], after) is None  # not used
+    assert success_fell(snapshots((0, 0.9, 0.9), (10, 0.9, 0.7)), after) is None
+    assert success_fell(snapshots((0, 0.9, None), (10, None, None)), after) is None
+    assert success_fell([], after) is None
+    assert success_fell(falling, after[1:]) is None  # 2 outcomes after the peak: too few
+    assert success_fell(falling, outcomes("x", "1.0", 1, 2, days=-5)) is None  # before the peak
+
+
+def test_one_success_then_one_failure_is_not_stale() -> None:
+    # Snapshot rates are all-time: 1 of 1, then 1 of 2. Two outcomes say nothing yet.
+    series = snapshots((0, 1.0, 1.0), (1, 1.0, 0.5))
+    assert success_fell(series, outcomes("x", "1.0", 0, 1, days=0)) is None
 
 
 def use(model: str, days_ago: int, searches: int, retrievals: int) -> ModelUse:
@@ -107,7 +142,24 @@ def test_an_entry_failing_after_a_library_release_is_stale_with_a_fixed_in(
 
     [flag] = mine(db, entry_id, "stale")
     assert (flag.kind, flag.fixed_in) == ("stale", {"library": "jinja2", "version": "3.1"})
-    assert "fell from 100% to 0% at jinja2 3.1" in flag.reason
+    assert flag.model == "claude-opus-5-5"
+    assert "fell from 100% to 0% at jinja2 3.1 with claude-opus-5-5" in flag.reason
+
+
+def test_an_entry_failing_for_a_newer_model_is_stale_at_that_model(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = factories.entry(db, reporter)
+    old, new = (f"decay-{name}-{uuid.uuid4()}" for name in ("old", "new"))
+    old_id = model_id(db, old)
+    db.execute("UPDATE models SET created_at = now() - interval '1 year' WHERE id = %s", (old_id,))
+    for model, result in [(old_id, "tests_passed")] * 3 + [(model_id(db, new), "tests_failed")] * 3:
+        outcome: dict[str, object] = {"used": "yes", "outcome": result}
+        factories.retrieval(db, entry_id, reporter, uuid.uuid4(), outcome, model_id=model)
+
+    [flag] = mine(db, entry_id, "stale")
+    assert (flag.model, flag.fixed_in) == (new, None)
+    assert flag.reason == f"helpful rate fell from 100% to 0% from {new} on"
 
 
 def test_an_entry_still_used_but_working_less_is_stale_from_its_snapshots(
@@ -121,11 +173,16 @@ def test_an_entry_still_used_but_working_less_is_stale_from_its_snapshots(
             "VALUES (%s, now() - make_interval(days => %s), 0.5, 1, %s, %s)",
             (entry_id, days_ago, used, success),
         )
-    factories.retrieval(db, entry_id, reporter, uuid.uuid4())  # not dormant
+    for result in ["tests_passed", "tests_failed", "tests_failed"]:  # since the peak; not dormant
+        outcome: dict[str, object] = {"used": "yes", "outcome": result}
+        factories.retrieval(db, entry_id, reporter, uuid.uuid4(), outcome)
 
     [flag] = mine(db, entry_id, "stale")
-    assert (flag.kind, flag.fixed_in) == ("stale", None)
-    assert flag.reason == "still used, but success rate fell from 90% to 40%"
+    assert (flag.kind, flag.fixed_in, flag.model) == ("stale", None, "claude-opus-5-5")
+    assert flag.reason == (
+        "still used, but success rate fell from 90% to 40%; "
+        "first failure after the peak with claude-opus-5-5"
+    )
 
 
 def test_an_entry_newer_models_stopped_hitting_is_absorbed(
@@ -179,6 +236,8 @@ def test_status_counts_flags_and_report_and_entries_page_list_them(
     after = call(server, "status", {})["decaying"]
     assert after["dormant"] - before["dormant"] == 1
     assert set(after) == {"stale", "absorbed", "dormant"}
+    listed = call(server, "status", {})["decaying_entries"]
+    assert {"entry_id": str(entry_id), "kind": "dormant", "model": None} in listed
 
     @contextmanager
     def test_connection() -> Iterator[Connection]:
@@ -192,5 +251,5 @@ def test_status_counts_flags_and_report_and_entries_page_list_them(
 
     client = TestClient(web.build_app(test_connection), base_url="http://127.0.0.1:8765")
     page = client.get("/entries").text
-    assert "Decay flags" in page
+    assert "Candidates to retire or revise" in page
     assert "decay-dormant-symptom" in page

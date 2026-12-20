@@ -302,6 +302,9 @@ def _described(tool: Tool, role: str, shown: agent_text.Variant) -> Tool:
     return tool.model_copy(update={"parameters": {**tool.parameters, "properties": properties}})
 
 
+DECAYING_LISTED = 20
+
+
 def _status_json(result: StoreStatus) -> dict[str, Any]:
     return {
         "entries_by_status": result.entries_by_status,
@@ -321,6 +324,11 @@ def _status_json(result: StoreStatus) -> dict[str, Any]:
             for top in result.top_entries
         ],
         "decaying": result.decay_counts(),
+        # Stale first; the counts above cover the rest, `commons report` lists every one.
+        "decaying_entries": [
+            {"entry_id": str(flag.entry_id), "kind": flag.kind, "model": flag.model}
+            for flag in result.decaying[:DECAYING_LISTED]
+        ],
     }
 
 
