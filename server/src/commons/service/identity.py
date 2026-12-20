@@ -22,8 +22,6 @@ from commons.store.connection import Connection, database_label
 from commons.store.models import model_id
 from commons.store.reporters import find_reporter, pseudonym_of, upsert_reporter
 
-UNKNOWN_MODEL = "unknown"
-
 # Hosted mode (decision 0018): identity comes only from the request's API key, never from a
 # config file on the server. The entry point sets _HOSTED; each request sets _REQUEST_REPORTER.
 _HOSTED: ContextVar[bool] = ContextVar("commons_hosted", default=False)
@@ -165,7 +163,7 @@ def current_reporter(conn: Connection) -> UUID:
 
 def current_model(conn: Connection, model: str | None) -> UUID:
     """Return the model row for the calling model (decision 0009), or `unknown`."""
-    return model_id(conn, (model or "").strip() or UNKNOWN_MODEL)
+    return model_id(conn, model)
 
 
 def current_pseudonym(conn: Connection) -> str:

@@ -19,3 +19,8 @@ land. Model-attribution analysis must treat self-reported model ids as lower con
 
 Amendment (2026-10-24, T10): `report` takes no `model` argument. The outcome attaches to a
 retrieval, which already records the model that searched.
+
+Amendment (2026-12-20, MIT-987): the raw string must look like a model id (1-128 characters of
+letters, digits and `._:/[]-`, starting with a letter or digit), or it is stored as `unknown`.
+Model names are reporter-supplied text that `status` shows outside `data`, so they may not
+carry prose. Rows stored before this are re-checked where `status` shows them.

@@ -30,7 +30,8 @@
       "entry_id": "The entry's id.",
       "agent_assessment": "Your honest judgement: did the entry help, and why?",
       "outcome": "What happened, if you know. Observed outcomes from hooks win.",
-      "evidence": "Optional supporting facts, e.g. the test command and its result."
+      "evidence": "Optional supporting facts, e.g. the test command and its result.",
+      "applied": "Optional, if you applied the entry: its id and a line you changed, checked against what you edited and ran."
     }
   },
   "tool/approve": {

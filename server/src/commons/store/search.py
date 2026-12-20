@@ -21,11 +21,12 @@ from commons.store.outcome_stats import OUTCOME_STATS, OUTCOME_STATS_PARAMS
 CANDIDATES = 50
 
 # What search can show: approved entries, and retired ones with a fix version (shown to callers
-# before the fix, decision 0026), never those of a suspended (purged) reporter (0029). Word
+# before the fix, decision 0026), never deleted ones (MIT-968) or those of a suspended (purged)
+# reporter (0029). Word
 # rarity is counted over the same set, or a retired entry's own words would count as unknown
 # and it could never match.
 _SEARCHABLE = """(
-    e.superseded_by IS NULL
+    e.superseded_by IS NULL AND e.deleted_at IS NULL
     AND (e.status = 'approved' OR (e.status = 'retired' AND e.fixed_in IS NOT NULL))
     AND NOT EXISTS (
         SELECT 1 FROM reporters sr WHERE sr.id = e.created_by AND sr.suspended_at IS NOT NULL
@@ -162,6 +163,7 @@ SELECT e.id,
     tsvector_to_array(to_tsvector('english', e.cause || ' ' || e.fix)) AS body_words
 FROM q, entries e
 WHERE q.text <> '' AND e.status IN ('approved', 'pending') AND e.superseded_by IS NULL
+  AND e.deleted_at IS NULL
   AND e.id <> ALL(%(exclude)s) AND e.search_vector @@ q.text::tsquery
 ORDER BY ts_rank_cd(e.search_vector, q.text::tsquery) DESC
 LIMIT %(candidates)s
@@ -171,9 +173,12 @@ LIMIT %(candidates)s
 # Word frequencies over everything duplicates are checked against: approved and pending.
 _FREQUENCY_LIVE = """
 SELECT word, count(*) FROM entries e, unnest(tsvector_to_array(e.search_vector)) AS word
-WHERE e.status IN ('approved', 'pending') AND word = ANY(%(words)s) GROUP BY word
+WHERE e.status IN ('approved', 'pending') AND e.deleted_at IS NULL AND word = ANY(%(words)s)
+GROUP BY word
 """
-_LIVE = "SELECT count(*) FROM entries WHERE status IN ('approved', 'pending')"
+_LIVE = (
+    "SELECT count(*) FROM entries WHERE status IN ('approved', 'pending') AND deleted_at IS NULL"
+)
 
 
 def similar_entries(

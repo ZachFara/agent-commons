@@ -26,11 +26,12 @@ def database_label() -> str:
     return f"{params.get('dbname', '?')} on {params.get('host', '?')}"
 
 
-def connect() -> Connection:
-    """Open a connection to the configured database, or raise StoreUnavailableError."""
+def connect(url: str | None = None) -> Connection:
+    """Open a connection to `url` or the configured database, or raise StoreUnavailableError."""
+    url = url or database_url()
     try:
-        return psycopg.connect(database_url())
+        return psycopg.connect(url)
     except psycopg.OperationalError as error:
-        host = conninfo_to_dict(database_url()).get("host", "?")
+        host = conninfo_to_dict(url).get("host", "?")
         msg = f"Can't reach the database at {host}. Is Postgres running? (`make db`)"
         raise StoreUnavailableError(msg) from error

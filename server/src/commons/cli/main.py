@@ -11,7 +11,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from commons.cli import onboarding
-from commons.cli.hooks import HANDLERS, run_hook
+from commons.cli.hooks import HANDLERS, run_hook, send_survival
 from commons.domain.corrections import (
     CORRECTION_FIELDS,
     CORRECTION_TABLES,
@@ -37,7 +37,10 @@ from commons.domain.trust import ROLES
 from commons.service import (
     contributors,
     corrections,
+    decay,
+    deletions,
     doctor,
+    judge,
     keys,
     purges,
     ranking,
@@ -46,6 +49,7 @@ from commons.service import (
     retention,
     reviews,
     seeds,
+    survival,
     trust,
 )
 from commons.service import injection as injection_service
@@ -158,7 +162,26 @@ def _status(_args: argparse.Namespace) -> int:
         f"  {top.success_rate():.0%} of {top.used_outcomes}  {top.entry_id}  {top.symptom[:60]}"
         for top in result.top_entries
     ]
+    flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
+    lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
     sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def _report(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        flags = decay.decay_flags(conn)
+    sys.stdout.write(
+        "entries flagged as decaying (advice only; retire from the dashboard):\n"
+        if flags
+        else "entries flagged as decaying: none\n"
+    )
+    for flag in flags:
+        sys.stdout.write(
+            f"  {flag.kind:<8}  {flag.entry_id}  {flag.symptom[:60]}"
+            f"{f'  ({flag.model})' if flag.model else ''}\n"
+            f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
+        )
     return 0
 
 
@@ -186,6 +209,17 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
     rescans.add_argument(
         "--apply", action="store_true", help="Store the new reports and reopen what needs it."
+    )
+    delete = actions.add_parser(
+        "delete-reporter", help="Erase every entry a reporter proposed (a company's request)."
+    )
+    delete.add_argument("pseudonym")
+    delete.add_argument("--by", required=True, help="Who is acting (your pseudonym).")
+    replay = actions.add_parser(
+        "replay-deletions", help="Re-apply another database's deletions here (after a restore)."
+    )
+    replay.add_argument(
+        "--from", dest="source", required=True, help="URL of the database whose log to replay."
     )
     relevant = actions.add_parser(
         "relevance-candidates", help="Print real searches to label, as JSON lines (0025)."
@@ -243,6 +277,8 @@ def _admin(args: argparse.Namespace) -> int:
         "role": _role,
         "rescan": _rescan,
         "relevance-candidates": _relevance_candidates,
+        "delete-reporter": _delete_reporter,
+        "replay-deletions": _replay_deletions,
     }
     if action in delegated:
         return delegated[action](args)
@@ -330,6 +366,25 @@ def _rescan(args: argparse.Namespace) -> int:
             f"{len(changed)} entr(ies) would change, {reopened} would reopen; "
             "nothing written (use --apply)\n"
         )
+    return 0
+
+
+def _delete_reporter(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        actor = find_reporter(conn, args.by)
+        if actor is None:
+            msg = f"No reporter {args.by!r}."
+            raise NotFoundError(msg)
+        with acting_as(actor):
+            count = deletions.delete_reporter(conn, args.pseudonym)
+    sys.stdout.write(f"deleted {count} entr(ies) of {args.pseudonym}\n")
+    return 0
+
+
+def _replay_deletions(args: argparse.Namespace) -> int:
+    with connect(args.source) as source, connect() as target:
+        count = deletions.replay(target, source)
+    sys.stdout.write(f"re-applied deletions: {count} entr(ies) erased here\n")
     return 0
 
 
@@ -567,6 +622,25 @@ def _mine(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _delete_mine_arguments(parser: argparse.ArgumentParser) -> None:
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--entry", type=UUID, help="The entry to delete (see `commons mine`).")
+    which.add_argument("--all", action="store_true", help="Delete every entry you proposed.")
+
+
+def _delete_mine(args: argparse.Namespace) -> int:
+    entry_id: UUID | None = args.entry
+    server = hosted_server_or_none()
+    if server is not None:
+        with remote_client(*server) as client:
+            count = RemoteBackend(client).delete_mine(entry_id)
+    else:
+        with connect() as conn:
+            count = deletions.delete_mine(conn, entry_id)
+    sys.stdout.write(f"deleted {count} entr(ies): their text is gone for good\n")
+    return 0
+
+
 def _prompts(_args: argparse.Namespace) -> int:
     with connect() as conn:
         versions = insights.prompt_versions(conn)
@@ -626,6 +700,18 @@ def _hook(args: argparse.Namespace) -> int:
     return run_hook(event, sys.stdin, sys.stdout)
 
 
+def _survival_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("action", choices=["check"], help="Judge records old enough now.")
+
+
+def _survival(_args: argparse.Namespace) -> int:
+    sent = survival.check(send_survival)
+    landed = sum(verdict.landed for verdict in sent)
+    reverted = sum(verdict.reverted for verdict in sent)
+    sys.stdout.write(f"sent {len(sent)} survival verdicts: {landed} landed, {reverted} reverted\n")
+    return 0
+
+
 def _install_hooks_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--settings", type=Path, default=None, help="Claude Code settings.json to update."
@@ -641,6 +727,27 @@ def _install_hooks(args: argparse.Namespace) -> int:
     sys.stdout.write(f"hooks installed in {path}\n")
     if result.backup_path:
         sys.stdout.write(f"previous settings saved to {result.backup_path}\n")
+    return 0
+
+
+def _judge_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="judge_action", required=True)
+    prompt = actions.add_parser("prompt", help="Print the judge's prompt for a retrieval.")
+    prompt.add_argument("retrieval_id", type=UUID)
+    record = actions.add_parser("record", help="Store the judge's answers, read from stdin.")
+    record.add_argument("retrieval_id", type=UUID)
+    record.add_argument("--judge-model", required=True, help="The judge's exact model id.")
+
+
+def _judge(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        if args.judge_action == "prompt":
+            sys.stdout.write(judge.judge_prompt(conn, args.retrieval_id))
+            return 0
+        found = judge.record_judgement(conn, args.retrieval_id, args.judge_model, sys.stdin.read())
+    sys.stdout.write(f"llm_judge verdict: {found.result} (never credited)\n")
+    if found.same_family:
+        sys.stdout.write("warning: the judge is from the entry author's model family.\n")
     return 0
 
 
@@ -663,6 +770,7 @@ COMMANDS: dict[str, Command] = {
     "pending": Command("List entries awaiting human review.", _pending),
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
+    "report": Command("List entries flagged as stale, absorbed or dormant.", _report),
     "join": Command(
         "Join a hosted server: check the key, save it, install hooks.",
         onboarding.join,
@@ -682,13 +790,26 @@ COMMANDS: dict[str, Command] = {
     ),
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
+    "delete-mine": Command(
+        "Delete your entries: --entry <id>, or --all.", _delete_mine, _delete_mine_arguments
+    ),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
+    "judge": Command(
+        "LLM judge (attribution model G, never credited): print a prompt, record answers.",
+        _judge,
+        _judge_arguments,
+    ),
     "rank": Command("Write ranking snapshots (runs daily on its own).", _rank),
     "queue-check": Command(
         "Exit 1 if the review queue's oldest item is too old.", _queue_check, _queue_check_arguments
     ),
     "retain": Command("Apply data retention (runs nightly in production).", _retain),
     "hook": Command("Run a Claude Code hook (used by hooks.json).", _hook, _hook_arguments),
+    "survival": Command(
+        "Check whether used fixes landed and stayed (SessionStart runs it daily).",
+        _survival,
+        _survival_arguments,
+    ),
     "install-hooks": Command(
         "Add Agent Commons hooks to Claude Code settings.", _install_hooks, _install_hooks_arguments
     ),
