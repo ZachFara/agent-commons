@@ -80,7 +80,8 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
   "session_token_budget": 1500,
   "max_entries_per_injection": 2,
   "once_per_entry_per_session": true,
-  "risky": "skip"
+  "risky": "skip",
+  "session_index_size": 3
 }
 ```
 
@@ -89,7 +90,9 @@ and `compaction`; all are on at `min_score` 0.3 except `prompt`. Once a session 
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
-logging anything.
+logging anything. `session_index_size` is how many entry titles the SessionStart index shows for the
+repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
+when it is on; every prompt sends its SHA-256, never its text.
 
 ## 5. Agent instructions
 

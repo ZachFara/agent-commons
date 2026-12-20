@@ -116,6 +116,7 @@ TABLES = {
         "template_version_id",
         "tokens_injected",
         "search_id",
+        "check_event_id",
     },
     "searches": {
         "task_id",

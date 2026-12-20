@@ -84,6 +84,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
         "inject": _inject,
+        "prompt": _prompt,
         "mine": _mine,
         "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
@@ -438,17 +439,36 @@ def _retrievals(conn: Connection, body: Body) -> Body:
 
 
 def _inject(conn: Connection, body: Body) -> Body:
-    """Render a push path's injection on the server, which owns the templates (MIT-950)."""
-    query, environment = body["query"], body.get("environment")
-    if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
-        msg = "query must be a string and environment an object."
+    """Render a push path's injection on the server, which owns the templates (MIT-950).
+
+    `check` (since MIT-953) is the command key of the failing check that cued it, cut and
+    redacted as a command run's key is, so the two match.
+    """
+    query, environment, check = body["query"], body.get("environment"), body.get("check")
+    if not (
+        isinstance(query, str)
+        and (environment is None or isinstance(environment, dict))
+        and (check is None or isinstance(check, str))
+    ):
+        msg = "query must be a string, environment an object and check a string."
         raise InvalidInputError(msg)
-    cue = Cue(push_path(body["path"]), query, environment)
+    check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
+    cue = Cue(push_path(body["path"]), query, environment, check)
     config = injection_config(body.get("injection"))
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}
     return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
+
+
+def _prompt(conn: Connection, body: Body) -> Body:
+    """Record a submitted prompt as a task-segment boundary: its hash and time, never its text."""
+    if not _is_sha256(body.get("prompt_sha256")):
+        msg = "prompt_sha256 must be a SHA-256 hex digest."
+        raise InvalidInputError(msg)
+    at = _aware_time(body.get("at"), "at").isoformat()
+    hooks.record_prompt(conn, _session_id(body), {"prompt_sha256": body["prompt_sha256"], "at": at})
+    return {}
 
 
 def _mine(conn: Connection, _body: Body) -> Body:
