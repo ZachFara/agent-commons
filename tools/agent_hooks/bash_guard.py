@@ -18,13 +18,14 @@ Denied (exit code 2, reason on stderr):
   `XDG_CONFIG_HOME` assignment on the line. Those assignments are denied before `git commit`,
   `push` and `merge` too, whose hooks a config file may skip; `X+=`, `printf -v X`, `read X`
   and a `source`d file that sets one count as assignments.
-- a Linear issue ID agents don't own (any `MIT-<n>` or `P-MIT-<n>` outside
-  `.agents/owned-issues.txt`) in GitHub-visible text: `git commit` messages (`-m`, `-F`
-  files), `gh pr create|edit|merge` titles, bodies and body files, new branch names (`git
-  switch -c`, `git checkout -b`, `git branch`, `git worktree add -b`), pushed refspecs and the
-  head of `gh pr create` (`--head`, else the current branch). Linear's GitHub integration links
-  a PR to every issue its title, body or head branch names, and moves that issue as the PR
-  opens and merges. `--base` is allowed: Linear doesn't link the base branch.
+- a Cairn issue key agents haven't created or claimed (any `MIT-<n>`, or a `P-MIT-<n>` Linear
+  project reference, outside `.agents/owned-issues.txt` and `.agents/claimed-issues.txt`) in
+  GitHub-visible text: `git commit` messages (`-m`, `-F` files), `gh pr create|edit|merge`
+  titles, bodies and body files, new branch names (`git switch -c`, `git checkout -b`, `git
+  branch`, `git worktree add -b`), pushed refspecs and the head of `gh pr create` (`--head`,
+  else the current branch). Agents claim one of Zach's tickets by moving it to In Progress
+  (cairn_guard, record_issue); his other tickets stay out of the public repo's history.
+  `--base` is allowed.
 - text the guard can't read: shell substitution (`$(...)`, backticks, `$NAME`) in a title,
   body, message, `--head`, `git push` argument or `gh api graphql` argument; brace or glob
   expansion (`{a,b}`, `{a..b}`, `*`, `?`, `[`) in a pushed refspec or `--head`; an unquoted
@@ -151,8 +152,8 @@ MERGE_WITH_VALUE = frozenset(
     | {"--match-head-commit", "-R", "--repo"}
 )
 API_FIELDS = ("-f", "-F", "--field", "--raw-field", "--input")
-# A Linear issue ID, also inside a longer word (`feature/MIT-575-x`). `P-MIT-29` is a project
-# reference, denied like an ID: Linear may link the issue inside it.
+# An issue key, also inside a longer word (`feature/MIT-575-x`). `P-MIT-29` is an old Linear
+# project reference, denied like a key: it names the issue inside it.
 ISSUE_ID = re.compile(r"(?<![a-z])(?:p-)?mit-\d+", re.IGNORECASE)
 # Brace and glob expansion in a branch name or refspec. shlex drops quotes, so quoted text
 # matches too; branch names never hold these (`HEAD@{1}` has no `,` or `..`), and a `*`
@@ -470,26 +471,26 @@ def has_short_flag(
 
 
 def foreign_ids(texts: Iterable[str]) -> list[str]:
-    """Return the issue IDs in `texts` that are not on the owned list linear_guard uses."""
+    """Return the issue keys in `texts` that agents neither created nor claimed."""
     found = {match.upper() for text in texts for match in ISSUE_ID.findall(text)}
     if not found:
         return []
-    owned = state.owned_issues()
+    owned = state.owned_issues() | state.claimed_issues()
     return sorted(issue for issue in found if issue.lower() not in owned)
 
 
 def check_ids(texts: Iterable[str], where: str) -> str | None:
-    """Deny GitHub-visible text that names an issue agents don't own."""
+    """Deny GitHub-visible text that names an issue agents neither created nor claimed."""
     if not (foreign := foreign_ids(texts)):
         return None
-    advice = "write it without the ID (Linear links PR text to that ticket)"
+    advice = "write it without the ID, or claim the ticket first (set it In Progress in Cairn)"
     if any(issue.startswith("P-") for issue in foreign):
         advice += "; name the project by name"
-    return f"{where} names {', '.join(foreign)}, which agents don't own: {advice}"
+    return f"{where} names {', '.join(foreign)}, which agents haven't created or claimed: {advice}"
 
 
 def check_message(values: list[str], files: list[str], shell: Shell, where: str) -> str | None:
-    """Deny message text the guard can't read, then text that names an issue agents don't own.
+    """Deny message text the guard can't read, then keys agents neither created nor claimed.
 
     `values` are inline texts, `files` the files they are read from (`-` is stdin, which only
     a heredoc may feed). The command line's heredoc bodies are checked with them.

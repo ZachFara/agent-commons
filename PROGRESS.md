@@ -1,7 +1,8 @@
 # PROGRESS.md
 
-A short summary only. The task list is Linear: Zach's "Commons" project (agents read it) and
-"Commons Agent Project" (agents write there). The orchestrator's docs coder rewrites this at
+A short summary only. The task list is Cairn (since 2026-12-19, decision
+`2026-12-19-MIT-940-cairn-task-list`): one "Commons" project holds Zach's tickets and the
+agents' child tickets. The Linear history below is kept as it was. The orchestrator's docs coder rewrites this at
 the end of each feature branch.
 
 ## Last run: 2026-11-07 to 2026-11-08
