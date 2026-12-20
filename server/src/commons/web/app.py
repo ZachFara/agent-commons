@@ -35,6 +35,7 @@ from commons.service import (
     contributors,
     corrections,
     duplicates,
+    environments,
     events,
     keys,
     lifecycle,
@@ -111,7 +112,7 @@ class Dashboard:
     async def entry(self, request: Request) -> Response:
         """Render one entry: content, score history, reviews, retrievals."""
         entry_id: UUID = request.path_params["entry_id"]
-        data = await self._load(lambda conn: _entry_data(conn, entry_id))
+        data = await self._load(lambda conn: _entry_data(conn, entry_id, hosted=self._hosted))
         if data["e"] is None:
             return PlainTextResponse("No such entry.", status_code=404)
         return self._render(request, "entry.html", "entries", data)
@@ -468,9 +469,11 @@ def _people_data(conn: Connection) -> dict[str, Any]:
     }
 
 
-def _entry_data(conn: Connection, entry_id: UUID) -> dict[str, Any]:
+def _entry_data(conn: Connection, entry_id: UUID, *, hosted: bool) -> dict[str, Any]:
     history = insights.score_history(conn, entry_id)
     entry = insights.entry(conn, entry_id)
+    if entry and hosted:  # a shared store shows a rare environment coarser (MIT-970)
+        entry["environment"] = environments.shown(conn, [entry["environment"]])[0]
     return {
         "e": _with_costs(conn, [entry])[0] if entry else None,
         "revisions": insights.entry_revisions(conn, entry_id),

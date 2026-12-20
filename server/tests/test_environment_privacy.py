@@ -1,0 +1,299 @@
+"""Environment generalization and the minimum-contributors rule before sharing (MIT-970)."""
+
+import base64
+import json
+import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
+
+import psycopg
+import pytest
+from fastmcp import FastMCP
+from starlette.testclient import TestClient
+
+import factories
+from commons.cli.main import main
+from commons.mcp.server import build_server
+from commons.privacy.environment import (
+    coarsen,
+    fix_library,
+    generalize_environment,
+    shown_environment,
+)
+from commons.service import environments
+from commons.service.keys import create_key
+from commons.store.connection import Connection
+from commons.store.reporters import upsert_reporter
+from commons.web.app import build_app
+from mcp_client import call
+from test_hosted_mcp import call_http
+
+PUBLIC = {"requests", "numpy", "jinja2", "pytest", "typescript", "@types/node"}
+
+# What an engineer at a company might send: internal packages, a local version suffix, a
+# fork's pre-release, paths, the host and the org.
+INTERNAL = {
+    "language": "Python 3.11.7 (CPython)",
+    "os": "Ubuntu 22.04.3 LTS (acme-build-07)",
+    "tool": "pytest 8.3.2",
+    "libraries": {
+        "requests": "2.31.0+acme.3",
+        "NumPy": ">=1.26.4,<2",
+        "acme-billing-core": "4.2.0",
+        "acme_auth": "0.9.1",
+        "@acme/ledger": "^3.1.0",
+        "jinja2": "3.1.4rc1",
+    },
+    "python_path": "/home/jdoe/work/acme/.venv/bin/python",
+    "hostname": "jdoe-mbp.corp.acme.com",
+    "org": "Acme Payments",
+}
+
+
+def test_internal_packages_paths_and_hosts_are_dropped() -> None:
+    general = generalize_environment(INTERNAL, PUBLIC)
+    assert general == {
+        "language": "python 3.11",
+        "tool": "pytest 8.3",
+        "os": "linux",
+        "libraries": {"requests": "2.31", "NumPy": "1.26", "jinja2": "3.1"},
+    }
+    assert "acme" not in json.dumps(general).lower()
+
+
+def test_only_the_library_the_fix_is_about_keeps_its_exact_release() -> None:
+    general = generalize_environment(INTERNAL, PUBLIC, fix_library="requests")
+    libraries = general["libraries"]
+    assert isinstance(libraries, dict)
+    # Exact, but without the `+acme.3` local suffix, which names the company.
+    assert libraries["requests"] == "2.31.0"
+    assert libraries["jinja2"] == "3.1"
+
+
+def test_the_fix_library_is_kept_even_off_the_list_since_the_fix_names_it() -> None:
+    env = {"libraries": {"whenever": "0.11.0", "acme-tz": "1.2.3"}}
+    assert generalize_environment(env, set(), fix_library="whenever") == {
+        "libraries": {"whenever": "0.11.0"}
+    }
+
+
+def test_unusual_versions_bucket_or_drop() -> None:
+    env = {
+        "libraries": {
+            "numpy": "v2",
+            "requests": "git+https://git.acme.internal/forks/requests@main",
+            "typescript": "~5.4.0-beta",
+            "@types/node": "20.11.5",
+        },
+        "tool": "acmectl 1.2",
+        "os": "Plan 9",
+    }
+    assert generalize_environment(env, PUBLIC) == {
+        "libraries": {"numpy": "2", "typescript": "5.4", "@types/node": "20.11"}
+    }
+
+
+def test_fix_library_is_the_one_named_first_in_the_fix() -> None:
+    names = ["numpy", "jinja2", "markupsafe"]
+    assert fix_library("Pin MarkupSafe below 2.1; jinja2 3.0 needs it.", names) == "markupsafe"
+    assert fix_library("Upgrade everything.", names) is None
+    assert fix_library("Use numpy-financial instead.", ["numpy"]) is None
+
+
+def test_the_k_rule_shows_rare_combinations_coarser() -> None:
+    env = {"language": "python 3.12", "os": "linux", "libraries": {"numpy": "2.1"}}
+    assert shown_environment(env, 3) == env
+    assert shown_environment(env, 2) == {"language": "python", "os": "linux"}
+    assert shown_environment(env, 1, minimum=1) == env
+    assert coarsen(INTERNAL) == {"language": "python", "os": "linux"}
+
+
+def test_min_contributors_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert environments.min_contributors() == 3
+    monkeypatch.setenv("COMMONS_MIN_CONTRIBUTORS", "5")
+    assert environments.min_contributors() == 5
+    monkeypatch.setenv("COMMONS_MIN_CONTRIBUTORS", "0")
+    with pytest.raises(Exception, match="positive"):
+        environments.min_contributors()
+
+
+def unique_env(library: str = "") -> dict[str, object]:
+    """An environment no other test's entries share (the session database is shared)."""
+    return {
+        "language": "python 3.12",
+        "libraries": {library or f"lib{uuid.uuid4().hex[:8]}": "1.0"},
+    }
+
+
+def reporters(db: psycopg.Connection, count: int) -> list[uuid.UUID]:
+    return [upsert_reporter(db, f"k-{uuid.uuid4().hex[:8]}", "entry") for _ in range(count)]
+
+
+def test_reporters_are_counted_per_environment(db: psycopg.Connection) -> None:
+    shared, rare = unique_env(), unique_env()
+    first, second, third = reporters(db, 3)
+    for who in (first, second, third, third):
+        factories.entry(db, who, environment=shared)
+    factories.entry(db, first, environment=rare)
+    factories.entry(db, second, environment=rare)
+    assert environments.shown(db, [shared, rare, unique_env()]) == [
+        shared,
+        {"language": "python"},
+        {"language": "python"},
+    ]
+
+
+@pytest.fixture
+def hosted(db: psycopg.Connection) -> FastMCP:
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
+    return build_server(test_connection, hosted=True)
+
+
+def proposal(env: Mapping[str, object]) -> dict[str, Any]:
+    return {
+        "symptom": f"generalizecheck {uuid.uuid4().hex[:6]} fails",
+        "environment": env,
+        "cause": "requests 2.31 changed the default timeout.",
+        "fix": "Pass timeout= to requests.get explicitly.",
+        "domains": ["test"],
+        "task_id": str(uuid.uuid4()),
+    }
+
+
+def stored_env(db: psycopg.Connection, entry_id: str) -> object:
+    row = db.execute("SELECT environment FROM entries WHERE id = %s", (entry_id,)).fetchone()
+    assert row
+    return row[0]
+
+
+def test_a_hosted_propose_stores_the_generalized_environment(
+    hosted: FastMCP, db: psycopg.Connection
+) -> None:
+    db.execute(
+        "INSERT INTO public_packages (name, source) VALUES ('numpy', 'pypi') ON CONFLICT DO NOTHING"
+    )
+    key = create_key(db, "gen-hosted", admin=False)
+    env = {
+        "language": "python 3.12.1",
+        "libraries": {"requests": "2.31.0", "numpy": "1.26.4", "acme-billing-core": "4.2.0"},
+        "cwd": "/Users/jdoe/acme/billing",
+    }
+    result = call_http(hosted, key, "propose", proposal(env))
+    assert stored_env(db, result["entry_id"]) == {
+        "language": "python 3.12",
+        # requests is what the fix is about: exact, though off the (test) list.
+        "libraries": {"requests": "2.31.0", "numpy": "1.26"},
+    }
+
+
+def test_a_local_propose_keeps_the_environment(
+    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    del reporter
+    env = {"language": "python 3.12.1", "libraries": {"acme-billing-core": "4.2.0"}}
+    result = call(server, "propose", proposal(env))
+    assert stored_env(db, result["entry_id"]) == env
+
+
+def test_hosted_search_applies_the_k_rule(hosted: FastMCP, db: psycopg.Connection) -> None:
+    word = f"krule{uuid.uuid4().hex[:6]}"
+    shared, rare = unique_env(), unique_env()
+    for who in reporters(db, 3):
+        factories.entry(db, who, symptom=f"{word} shared error", environment=shared)
+    factories.entry(db, reporters(db, 1)[0], symptom=f"{word} rare error", environment=rare)
+    key = create_key(db, "krule-searcher", admin=False)
+    found = call_http(hosted, key, "search", {"query": word, "task_id": str(uuid.uuid4())})
+    shown = {hit["symptom"]: hit["environment"] for hit in found["data"]}
+    assert shown[f"{word} shared error"] == shared
+    assert shown[f"{word} rare error"] == {"language": "python"}
+
+
+def test_local_search_shows_the_whole_environment(
+    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    word = f"krulelocal{uuid.uuid4().hex[:6]}"
+    rare = unique_env()
+    factories.entry(db, reporter, symptom=f"{word} error", environment=rare)
+    found = call(server, "search", {"query": word, "task_id": str(uuid.uuid4())})
+    assert [hit["environment"] for hit in found["data"]] == [rare]
+
+
+def test_the_hosted_dashboard_shows_a_rare_environment_coarser(db: psycopg.Connection) -> None:
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
+    library = f"lib{uuid.uuid4().hex[:8]}"
+    entry_id = factories.entry(db, reporters(db, 1)[0], environment=unique_env(library))
+    key = create_key(db, "krule-admin", admin=True)
+    token = base64.b64encode(f"admin:{key}".encode()).decode()
+    client = TestClient(
+        build_app(test_connection, hosted=True),
+        base_url="https://commons.example",
+        headers={"authorization": f"Basic {token}"},
+    )
+    page = client.get(f"/entries/{entry_id}").text
+    assert "environment" in page
+    assert library not in page
+
+
+@pytest.fixture
+def cli_on_db(db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the CLI on the test's rolled-back connection."""
+
+    @contextmanager
+    def test_connection() -> Iterator[psycopg.Connection]:
+        yield db
+
+    monkeypatch.setattr("commons.cli.main.connect", test_connection)
+
+
+@pytest.mark.usefixtures("cli_on_db")
+def test_export_applies_the_k_rule(
+    db: psycopg.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared, rare = unique_env(), unique_env()
+    ids = [factories.entry(db, who, environment=shared) for who in reporters(db, 3)]
+    ids.append(factories.entry(db, reporters(db, 1)[0], environment=rare))
+    pending = factories.entry(db, reporters(db, 1)[0], status="pending")
+    assert main(["export"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    exported = {line["id"]: line for line in lines}
+    assert [exported[str(i)]["environment"] for i in ids] == [
+        shared,
+        shared,
+        shared,
+        {"language": "python"},
+    ]
+    assert str(pending) not in exported
+    assert set(exported[str(ids[0])]) == {
+        "id", "created_at", "symptom", "environment", "cause", "fix", "repro", "domains"
+    }  # fmt: skip
+
+
+@pytest.mark.usefixtures("cli_on_db")
+def test_refresh_packages_stores_both_lists_at_most_daily(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lists = {
+        environments.PYPI_TOP: json.dumps(
+            {"rows": [{"project": "Typing_Extensions"}, {"project": "requests"}]}
+        ),
+        environments.NPM_TOP: "export const top = [\n  'semver',\n  '@types/node',\n]\n",
+    }
+    monkeypatch.setattr(environments, "fetch_text", lists.__getitem__)
+    assert main(["admin", "refresh-packages", "--force"]) == 0
+    assert "stored 4" in capsys.readouterr().out
+    rows = sorted(db.execute("SELECT name, source FROM public_packages").fetchall())
+    assert rows == [
+        ("@types/node", "npm"),
+        ("requests", "pypi"),
+        ("semver", "npm"),
+        ("typing-extensions", "pypi"),
+    ]
+    assert main(["admin", "refresh-packages"]) == 0
+    assert "nothing fetched" in capsys.readouterr().out

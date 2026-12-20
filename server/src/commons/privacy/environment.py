@@ -1,0 +1,137 @@
+"""Generalize an entry's environment before it is shared, and hide rare ones (MIT-970).
+
+A combination of environment details (internal package names, unusual version mixes, paths)
+can identify a company even with names stripped. Pure functions; the package list comes from
+the caller. Decision: docs/decisions/2026-12-19-MIT-970-environment-generalization.md.
+"""
+
+import re
+from collections.abc import Collection, Mapping
+
+DEFAULT_MIN_CONTRIBUTORS = 3
+
+# Tools that aren't packages on PyPI or npm but are common enough to name no one.
+COMMON_TOOLS = frozenset({
+    "bash", "bazel", "bun", "cargo", "clang", "cmake", "deno", "docker", "gcc", "git", "go",
+    "gradle", "helm", "java", "kubectl", "make", "maven", "node", "npm", "pnpm", "rustc",
+    "terraform", "yarn", "zsh",
+})  # fmt: skip
+
+_OS_FAMILIES = (
+    ("macos", ("mac", "darwin", "osx")),
+    ("windows", ("windows", "win32", "win64")),
+    ("linux", ("linux", "ubuntu", "debian", "fedora", "alpine", "centos", "rhel")),
+)
+_SEPARATORS = re.compile(r"[-_.]+")
+_NAME = re.compile(r"[a-z][a-z0-9+#]*")
+_MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
+# A leading release, without a local suffix such as `+acme.internal`, which can name a company.
+_EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?)")
+
+
+def package_name(name: str) -> str:
+    """Return the name registries compare: lowercase, runs of `-_.` as one `-` (PEP 503)."""
+    return _SEPARATORS.sub("-", name.strip().lower())
+
+
+def fix_library(text: str, libraries: Collection[str]) -> str | None:
+    """Return the library the fix is about: the one named earliest in `text`, or None."""
+    named = []
+    for library in libraries:
+        found = re.search(rf"(?<![\w-]){re.escape(library)}(?![\w-])", text, re.IGNORECASE)
+        if found:
+            named.append((found.start(), library))
+    return min(named)[1] if named else None
+
+
+def generalize_environment(
+    env: Mapping[str, object],
+    known_public_packages: Collection[str],
+    fix_library: str | None = None,
+) -> dict[str, object]:
+    """Return the environment with only what many people share.
+
+    Keeps the language and tool family at major.minor and the OS family. Libraries keep
+    major.minor; only `fix_library` keeps its exact release. Libraries not in
+    `known_public_packages` (normalized names) are dropped, as are tools neither public nor
+    common, and every other key (paths, hostnames, org names, harness details).
+    """
+    general: dict[str, object] = {}
+    if (language := _family_version(env.get("language"))) is not None:
+        general["language"] = language
+    tool = _family_version(env.get("tool"))
+    if tool is not None and _common_tool(tool.split()[0], known_public_packages):
+        general["tool"] = tool
+    if (os_family := _os_family(env.get("os"))) is not None:
+        general["os"] = os_family
+    libraries = env.get("libraries")
+    if isinstance(libraries, Mapping):
+        kept = _libraries(libraries, known_public_packages, fix_library)
+        if kept:
+            general["libraries"] = kept
+    return general
+
+
+def coarsen(env: Mapping[str, object]) -> dict[str, object]:
+    """Return the coarser environment shown for a rare combination: language and OS families."""
+    coarse: dict[str, object] = {}
+    if (language := _family_version(env.get("language"))) is not None:
+        coarse["language"] = language.split()[0]
+    if (os_family := _os_family(env.get("os"))) is not None:
+        coarse["os"] = os_family
+    return coarse
+
+
+def shown_environment(
+    env: Mapping[str, object], reporters: int, minimum: int = DEFAULT_MIN_CONTRIBUTORS
+) -> dict[str, object]:
+    """Return `env` once `reporters` distinct reporters have it, else its coarser version."""
+    return dict(env) if reporters >= minimum else coarsen(env)
+
+
+def _libraries(
+    libraries: Mapping[object, object], known: Collection[str], fix_library: str | None
+) -> dict[str, str]:
+    kept = {}
+    for name, version in libraries.items():
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        if fix_library is not None and package_name(name) == package_name(fix_library):
+            # Its name is already in the shared fix text, so keeping it reveals nothing new.
+            exact = _EXACT.match(version)
+            if exact:
+                kept[name] = exact[1]
+        elif package_name(name) in known and (bucket := _major_minor(version)) is not None:
+            kept[name] = bucket
+    return kept
+
+
+def _family_version(value: object) -> str | None:
+    """'Python 3.12.4 (CPython)' -> 'python 3.12'; None without a plain name and a version."""
+    if not isinstance(value, str) or not value.split():
+        return None
+    name, _, rest = value.strip().partition(" ")
+    family = _NAME.fullmatch(name.lower())
+    version = _major_minor(rest)
+    return f"{family[0]} {version}" if family and version else None
+
+
+def _major_minor(version: str) -> str | None:
+    found = _MAJOR_MINOR.search(version)
+    if found is None:
+        return None
+    return found[1] if found[2] is None else f"{found[1]}.{found[2]}"
+
+
+def _common_tool(name: str, known: Collection[str]) -> bool:
+    return name in COMMON_TOOLS or package_name(name) in known
+
+
+def _os_family(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    lowered = value.lower()
+    for family, markers in _OS_FAMILIES:
+        if any(marker in lowered for marker in markers):
+            return family
+    return None

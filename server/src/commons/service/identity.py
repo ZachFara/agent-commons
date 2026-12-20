@@ -41,6 +41,11 @@ def serving_hosted() -> Iterator[None]:
         _HOSTED.reset(token)
 
 
+def is_hosted() -> bool:
+    """Whether this process serves a hosted (shared) store rather than a local one."""
+    return _HOSTED.get()
+
+
 @contextmanager
 def acting_as(
     reporter_id: UUID, *, test: bool = False, key_id: UUID | None = None

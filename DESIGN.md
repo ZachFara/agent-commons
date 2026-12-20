@@ -198,6 +198,7 @@ Rules that apply in every mode:
 - Reporters are pseudonymous, never anonymous, and the README says so. Repo names, paths, and writing style identify people.
 - A reporter can consent for their own work only. The server's instructions tell the agent to downgrade full_trace to entry when the session touches code with another author in git blame.
 - Traces are evidence for analysis and are never returned by search or included in exports by default.
+- An entry's environment is generalized when written to a shared store (language, tool and public libraries at major.minor, OS family; the fix's library exact; paths, hosts and internal packages dropped), and shown whole in hosted search, the hosted dashboard and exports only once `COMMONS_MIN_CONTRIBUTORS` (default 3) distinct reporters share it; otherwise as language and OS family (decision 2026-12-19-MIT-970).
 - A search is logged under its task's privacy mode, falling back to the reporter's default (decision 0024). Server logs record which tool ran, for whom, and how it went, never queries or entry text.
 - A doc lookup follows the same rules as a search: logged under the same privacy mode, excluded for test keys and by corrections, folded after 180 days. Unlike a search, its redacted query is kept only in full_trace; entry mode keeps the library and version alone.
 
