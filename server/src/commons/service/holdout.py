@@ -6,7 +6,7 @@ from uuid import UUID
 from commons.domain.errors import InvalidInputError
 from commons.domain.holdout import Arm, Comparison, compare
 from commons.store.connection import Connection
-from commons.store.holdout import holdout_arms
+from commons.store.holdout import entry_arms, holdout_arms
 
 MIN_N_SETTING = "COMMONS_HOLDOUT_MIN_N"
 DEFAULT_MIN_N = 20
@@ -33,6 +33,13 @@ def path_comparisons(conn: Connection) -> dict[str, Comparison]:
     least = min_n()
     arms = _arms(holdout_arms(conn, None), by_path=True)
     return {path: compare(both[True], both[False], least) for path, both in sorted(arms.items())}
+
+
+def entry_comparisons(conn: Connection) -> dict[str, Comparison]:
+    """Compare pushes shown and withheld for every entry that has any, keyed by entry id."""
+    least = min_n()
+    arms = _arms(entry_arms(conn), by_path=True)
+    return {entry: compare(both[True], both[False], least) for entry, both in arms.items()}
 
 
 def _arms(rows: list[tuple[str, bool, int, int]], *, by_path: bool) -> dict[str, dict[bool, Arm]]:

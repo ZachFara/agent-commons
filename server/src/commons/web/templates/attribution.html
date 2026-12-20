@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Attribution{% endblock %}
+{% macro kappa(a) %}{% set k = a.kappa() %}{{ "–" if k is none else "%.2f" | format(k) }}{% endmacro %}
+{% macro matrix(a, reference, labels) %}{% if a.n %}<table>
+  <thead><tr><th>Model / {{ reference }}</th>{% for t in labels %}<th class="num">{{ t }}</th>{% endfor %}</tr></thead><tbody>
+  {% for m in labels %}<tr><td>{{ m }}</td>{% for t in labels %}<td class="num">{{ a.pairs.get((m, t), 0) }}</td>{% endfor %}</tr>{% endfor %}
+  </tbody></table>{% else %}<div class="empty">No cases yet.</div>{% endif %}{% endmacro %}
+{% block content %}
+<header class="page"><div><h1>Attribution models</h1><div class="sub">How often each attribution model agrees with the two causal ones: counterfactual replay on the same retrieval, and the holdout's effect direction per entry (the model's majority verdict on the entry's shown retrievals against the sign of shown minus held out, where its 95% interval leaves out zero). Self-reports and LLM judges also get a row per model family, split by whether it is the entry author's family, to expose self-preference. The recommendation follows the rule in the layered-attribution decision record; it is advice, and nothing here changes which models are credited. All time; excluded rows don't count.</div></div></header>
+<section class="card"><h2>Agreement</h2>
+  <div class="table-wrap"><table>
+  <thead><tr><th>Model</th><th class="num">Replay n</th><th class="num">Replay kappa</th><th class="num">Holdout n</th><th class="num">Holdout kappa</th><th>Recommendation</th></tr></thead><tbody>
+  {% for r in rows %}<tr data-model="{{ r.model }}{% if r.family %}/{{ r.family }}{% endif %}">
+    <td>{% if r.family %}<span class="muted">{{ r.model }},</span> {{ r.family }}{% else %}<span class="mono">{{ r.model }}</span>{% endif %}</td>
+    <td class="num">{{ r.replay.n }}</td><td class="num">{{ kappa(r.replay) }}</td>
+    <td class="num">{{ r.holdout.n }}</td><td class="num">{{ kappa(r.holdout) }}</td>
+    <td>{{ r.recommendation }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  <div class="muted" style="margin-top: 8px">Credit: kappa of at least 0.6 against replay on 50 or more retrievals, and against the holdout on 20 or more entries. Tiebreaker: at least 0.4 against replay on 50 or more retrievals, unless the holdout, on 20 or more entries, is below 0.4. Otherwise keep off. A self-report or judge gets no more than its least trusted family with 50 or more replays. The same figures: <span class="mono">commons report attribution</span>.</div>
+</section>
+{% for r in rows %}<section class="card" style="margin-top: 16px"><details><summary><span class="mono">{{ r.model }}</span>{% if r.family %} {{ r.family }}{% endif %} <span class="muted">confusion matrices</span></summary>
+  <div class="two" style="margin-top: 12px"><div><h3>Against replay <span class="hint">retrievals</span></h3>{{ matrix(r.replay, "replay", ["helpful", "harmful", "ignored"]) }}</div>
+  <div><h3>Against the holdout <span class="hint">entries</span></h3>{{ matrix(r.holdout, "holdout", ["helpful", "harmful"]) }}</div></div>
+</details></section>{% endfor %}
+{% endblock %}

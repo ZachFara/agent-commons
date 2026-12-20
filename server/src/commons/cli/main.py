@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from commons.cli import onboarding
 from commons.cli.hooks import HANDLERS, run_hook, send_survival
+from commons.domain.agreement import LABELS
 from commons.domain.corrections import (
     CORRECTION_FIELDS,
     CORRECTION_TABLES,
@@ -31,11 +32,13 @@ from commons.domain.errors import (
 from commons.domain.holdout import Comparison
 from commons.domain.injection import PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
+from commons.domain.outcomes import DECISIVE_RESULTS
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
 from commons.service import (
+    agreement,
     anchors,
     capture,
     contributors,
@@ -199,6 +202,12 @@ def _share(share: float | None) -> str:
 
 def _report_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "section",
+        nargs="?",
+        choices=["attribution"],
+        help="attribution: how far each attribution model agrees with the holdout and replay.",
+    )
+    parser.add_argument(
         "--json", action="store_true", help="Print only the per-path figures, as JSON."
     )
 
@@ -215,6 +224,8 @@ _PATH_COLUMNS = (
 
 
 def _report(args: argparse.Namespace) -> int:
+    if args.section == "attribution":
+        return _attribution_report(json_output=args.json)
     with connect() as conn:
         paths = insights.path_report(conn)
         flags = decay.decay_flags(conn)
@@ -246,6 +257,38 @@ def _report(args: argparse.Namespace) -> int:
             f"{f'  ({flag.model})' if flag.model else ''}\n"
             f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
         )
+    return 0
+
+
+def _attribution_report(*, json_output: bool) -> int:
+    """Print each attribution model's agreement with replay and the holdout (MIT-963)."""
+    if json_output:
+        msg = "--json prints the per-path figures; leave it off with `attribution`."
+        raise InvalidInputError(msg)
+    with connect() as conn:
+        rows = agreement.attribution_report(conn)
+    sys.stdout.write(
+        "attribution models against replay (per retrieval) and the holdout (per entry).\n"
+        "Recommendations are advice under the rule in the layered-attribution record;\n"
+        "nothing here changes used_for_credit.\n"
+    )
+    for row in rows:
+        name = row.model if row.family is None else f"  {row.model}, {row.family}"
+        sys.stdout.write(f"\n{name}: {row.recommendation}\n")
+        for reference, found, unit, labels in (
+            ("replay", row.replay, "retrievals", LABELS),
+            ("holdout", row.holdout, "entries", DECISIVE_RESULTS),
+        ):
+            kappa = found.kappa()
+            shown = "n/a" if kappa is None else f"{kappa:.2f}"
+            sys.stdout.write(f"  against {reference}: {found.n} {unit}, kappa {shown}\n")
+            if found.n:
+                sys.stdout.write(
+                    f"    {'model / ' + reference:<18}{''.join(f'{t:>9}' for t in labels)}\n"
+                )
+                for mine in labels:
+                    cells = "".join(f"{found.pairs.get((mine, t), 0):>9}" for t in labels)
+                    sys.stdout.write(f"    {mine:<18}{cells}\n")
     return 0
 
 
@@ -1013,7 +1056,8 @@ COMMANDS: dict[str, Command] = {
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
     "report": Command(
-        "Per-path figures (--json for cost-lens), then entries flagged as decaying.",
+        "Per-path figures (--json for cost-lens), then entries flagged as decaying; "
+        "`report attribution` compares the attribution models.",
         _report,
         _report_arguments,
     ),

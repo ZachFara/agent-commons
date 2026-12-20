@@ -32,6 +32,7 @@ from commons.domain.lifecycle import FixedIn
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewRequest
 from commons.domain.trust import REOPEN_WINDOW_DAYS, failures_to_reopen
 from commons.service import (
+    agreement,
     contributors,
     corrections,
     decay,
@@ -160,6 +161,11 @@ class Dashboard:
         """Render per querying path what it fired, cost and earned over 30 days (MIT-955)."""
         data = await self._load(lambda conn: {"paths": insights.path_report(conn)})
         return self._render(request, "paths.html", "paths", data)
+
+    async def attribution(self, request: Request) -> Response:
+        """Render each attribution model's agreement with replay and the holdout (MIT-963)."""
+        data = await self._load(lambda conn: {"rows": agreement.attribution_report(conn)})
+        return self._render(request, "attribution.html", "attribution", data)
 
     async def mine(self, request: Request) -> Response:
         """Render the caller's own entries and what happened to them (decision 0035)."""
@@ -605,6 +611,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
         ("/searches", pages.searches, "GET", "admin"),
         ("/prompts", pages.prompts, "GET", "admin"),
         ("/paths", pages.paths, "GET", "admin"),
+        ("/attribution", pages.attribution, "GET", "admin"),
         ("/people", pages.people, "GET", "admin"),
         ("/entries/{entry_id:uuid}/review", pages.review, "POST", "review"),
         ("/keys", pages.create_key, "POST", "admin"),
