@@ -142,6 +142,11 @@ class TaskCost:
     wall_clock_seconds: float
 
 
+def is_install_command(command: str) -> bool:
+    """Return whether a shell command installs packages (pip, uv add, npm install...)."""
+    return _INSTALL.search(command) is not None
+
+
 def is_test_command(command: str, extra_patterns: Sequence[str] = ()) -> bool:
     """Return whether any segment of a shell command runs tests."""
     return any(_runs_tests(segment, extra_patterns) for segment in _SEGMENTS.split(command))
