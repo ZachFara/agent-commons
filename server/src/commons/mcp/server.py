@@ -16,6 +16,7 @@ from fastmcp.utilities.json_schema import dereference_refs
 from pydantic import BaseModel, Field
 
 from commons.domain.entries import Proposal
+from commons.domain.models import model_name
 from commons.domain.outcomes import Applied, OutcomeKind, Report
 from commons.domain.prompts import PromptVersion, prompt_version
 from commons.domain.reviews import PendingEntry, ReviewRequest
@@ -349,8 +350,13 @@ def _status_json(result: StoreStatus) -> dict[str, Any]:
         ],
         "decaying": result.decay_counts(),
         # Stale first; the counts above cover the rest, `commons report` lists every one.
+        # Model names are reporter text outside `data`: re-checked for rows stored before MIT-987.
         "decaying_entries": [
-            {"entry_id": str(flag.entry_id), "kind": flag.kind, "model": flag.model}
+            {
+                "entry_id": str(flag.entry_id),
+                "kind": flag.kind,
+                "model": flag.model and model_name(flag.model),
+            }
             for flag in result.decaying[:DECAYING_LISTED]
         ],
     }
