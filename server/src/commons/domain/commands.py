@@ -203,7 +203,8 @@ def planned_install(command: str, project_dir: str | None = None) -> PlannedInst
     """
     root = project_dir.rstrip("/") if project_dir else None
     for raw in reversed(simple_commands(command_tail(command))):
-        words = _normalized(list(past_launchers(raw)), root)
+        # Unkeyed digests, like the entry anchors this key is matched against.
+        words = _normalized(list(past_launchers(raw)), root, b"")
         key = " ".join(words)[:MAX_KEY_LENGTH]
         if not words or is_test_command(key):
             continue
