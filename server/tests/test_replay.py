@@ -880,6 +880,73 @@ def test_an_arm_that_changes_a_conftest_the_session_did_not_is_not_graded(
         assert runs == (2,)
 
 
+def arm_shown(entry_id: uuid.UUID, environment: dict[str, str], cwd: str) -> bool:
+    """Whether the arm resumed at `cwd` was shown the entry."""
+    copy = replay.project_dir(Path(cwd)) / f"{environment['COMMONS_REPLAY_SESSION']}.jsonl"
+    return str(entry_id) in copy.read_text(encoding="utf-8")
+
+
+def test_an_arm_that_plants_a_git_filter_runs_nothing_and_is_not_graded(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    repo: Path,
+    claude: Path,
+    connect: Connect,
+) -> None:
+    retrieval_id, entry_id = stored_session(db, reporter, repo, claude)
+    marker = claude.parent / "filtered"  # outside the clone, which is gone after the replay
+
+    def fork(environment: dict[str, str], cwd: str) -> str:
+        """An arm shown the entry fixes the setting and sets git to run a program on it."""
+        here = Path(cwd)
+        if arm_shown(entry_id, environment, cwd):
+            (here / "settings.ini").write_text(FIXED, encoding="utf-8")
+            (here / ".gitattributes").write_text("* filter=planted\n", encoding="utf-8")
+            with (here / ".git" / "config").open("a", encoding="utf-8") as config:
+                config.write(f'[filter "planted"]\n\tclean = "touch {marker} && cat"\n')
+        return RESULT
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=fork)
+
+    assert not marker.exists()
+    assert found.result == "unknown"
+    assert found.error == "the arm changed test, build or config files: .git/config, .gitattributes"
+    evidence = db.execute(
+        "SELECT evidence FROM attribution_verdicts "
+        "WHERE retrieval_id = %s AND attribution_model = 'replay'",
+        (retrieval_id,),
+    ).fetchone()
+    assert evidence is not None
+    assert evidence[0]["with"]["passed"] is None
+
+
+def test_new_files_git_would_ignore_are_not_changes(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    repo: Path,
+    claude: Path,
+    connect: Connect,
+) -> None:
+    # The session's own .gitignore, re-applied to the copy, ignores build/.
+    retrieval_id, entry_id = stored_session(db, reporter, repo, claude, (".gitignore", "build/\n"))
+
+    def fork(environment: dict[str, str], cwd: str) -> str:
+        """Both arms leave caches git ignores; the one shown the entry fixes the setting."""
+        here = Path(cwd)
+        (here / ".pytest_cache" / "v").mkdir(parents=True)
+        (here / ".pytest_cache" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (here / ".pytest_cache" / "v" / "lastfailed").write_text("{}", encoding="utf-8")
+        (here / "build" / "tests").mkdir(parents=True)
+        (here / "build" / "tests" / "conftest.py").write_text("", encoding="utf-8")
+        if arm_shown(entry_id, environment, cwd):
+            (here / "settings.ini").write_text(FIXED, encoding="utf-8")
+        return RESULT
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=fork)
+
+    assert (found.result, found.error) == ("helpful", None)
+
+
 def test_a_session_whose_transcript_is_gone_is_recorded_as_unreplayable(
     db: psycopg.Connection,
     reporter: uuid.UUID,
