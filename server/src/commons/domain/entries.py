@@ -9,6 +9,19 @@ from commons.domain.errors import InvalidInputError
 EntryStatus = Literal["pending", "approved", "rejected", "retired"]
 # Mirrors the Postgres enum entry_source: captured, or the fallback source it came from.
 EntrySource = Literal["captured", "docs", "github_issue", "changelog", "seed", "import"]
+# Mirrors the Postgres enum entry_trigger (MIT-947): what started the write.
+TriggerType = Literal[
+    "agent", "fork", "stop_hook", "extractor", "fallback", "manual", "seed", "import"
+]
+# Set on insert from the source; a capture fork's entries become `fork` once it finishes.
+TRIGGER_OF_SOURCE: dict[EntrySource, TriggerType] = {
+    "captured": "agent",
+    "docs": "fallback",
+    "github_issue": "fallback",
+    "changelog": "fallback",
+    "seed": "seed",
+    "import": "import",
+}
 
 MAX_DOMAINS = 16  # cq's limit (decision 0008)
 MAX_DOMAIN_LENGTH = 64

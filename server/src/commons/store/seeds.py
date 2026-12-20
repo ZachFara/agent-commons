@@ -12,8 +12,8 @@ def insert_seed_entry(
     """Insert a seed entry as approved and human-reviewed; return False if it already exists."""
     cursor = conn.execute(
         "WITH e AS (INSERT INTO entries (id, symptom, environment, cause, fix, repro, domains, "
-        "status, human_reviewed, created_by, created_by_model, source) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, 'approved', true, %s, %s, %s) "
+        "status, human_reviewed, created_by, created_by_model, source, trigger_type) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, 'approved', true, %s, %s, %s, 'seed') "
         "ON CONFLICT (id) DO NOTHING RETURNING id) "
         "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source) "
         "SELECT id, %s, 'approve', 'Seed entry, reviewed in the agent-commons repository.', "
