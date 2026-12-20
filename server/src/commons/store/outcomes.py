@@ -95,3 +95,12 @@ def save_survival(conn: Connection, retrieval_id: UUID, verdict: SurvivalVerdict
             Jsonb({"landed": verdict.landed, "reverted": verdict.reverted}),
         ),
     )
+
+
+def set_quote_match(conn: Connection, retrieval_id: UUID, share: float) -> None:
+    """Record how much of the agent's quoted change the hooks saw it make (model E)."""
+    conn.execute(
+        "UPDATE outcomes SET evidence = jsonb_set(evidence, '{applied,matched}', to_jsonb(%s)) "
+        "WHERE retrieval_id = %s AND evidence->'applied' IS NOT NULL",
+        (share, retrieval_id),
+    )

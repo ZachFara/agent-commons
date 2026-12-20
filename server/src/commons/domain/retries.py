@@ -45,6 +45,13 @@ PLUMBING = frozenset(
     | {"tee", "cut", "tr", "mkdir", "rm", "cp", "mv", "touch"}
 )
 _WRAPPERS = frozenset({"sudo", "env", "time", "timeout", "nice", "nohup"})
+# Wrapper options whose value is the next word: `sudo -u root`, `timeout -s KILL`, `nice -n 5`.
+_VALUE_OPTIONS = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-U"}),
+    "timeout": frozenset({"-s", "-k"}),
+    "nice": frozenset({"-n"}),
+    "env": frozenset({"-u", "-C"}),
+}
 _RUNNERS = frozenset(
     {("uv", "run"), ("poetry", "run"), ("pnpm", "exec"), ("bundle", "exec"), ("python", "-m")}
 )
@@ -143,8 +150,13 @@ def simple_commands(command: str) -> list[list[str]]:
 
     Comments, heredoc bodies, and redirections with their targets are left out.
     """
+    return [words for _, words in command_segments(command) if words]
+
+
+def command_segments(command: str) -> list[tuple[str, list[str]]]:
+    """Like `simple_commands`, each with the separator before it ("" first), empty ones kept."""
     text = _HEREDOC.sub(r"\3", command)
-    commands: list[list[str]] = [[]]
+    commands: list[tuple[str, list[str]]] = [("", [])]
     target = False  # the next word is a redirection's file
     position = 0
     while position < len(text):
@@ -154,14 +166,14 @@ def simple_commands(command: str) -> list[list[str]]:
         position = token.end()
         kind = token.lastgroup
         if kind == "separator":
-            commands.append([])
+            commands.append((token.group(), []))
         elif kind == "redirect":
             target = not token.group()[-1].isdigit() and not token.group().endswith("-")
         elif kind == "word" and not target:
-            commands[-1].append(_QUOTED.sub(_unquoted, token.group()))
+            commands[-1][1].append(_QUOTED.sub(_unquoted, token.group()))
         elif kind == "word":
             target = False
-    return [words for words in commands if words]
+    return commands
 
 
 def _unquoted(part: re.Match[str]) -> str:
@@ -170,17 +182,17 @@ def _unquoted(part: re.Match[str]) -> str:
 
 def program_of(words: Sequence[str]) -> Program | None:
     """Return the program and subcommand a simple command runs, past wrappers and runners."""
-    words = _past_launchers(words)
+    words = past_launchers(words)
     if not words:
         return None
-    name = _name(words[0])
+    name = program_name(words[0])
     if name == "gh":
         return _gh(words[1:])
     after = words[1] if len(words) > 1 else ""
     return Program(name, after if _NAME.fullmatch(after) else "")
 
 
-def _name(word: str) -> str:
+def program_name(word: str) -> str:
     """Name the program without its directory, and `python3.12` as `python`."""
     name = PurePosixPath(word).name
     return _VERSIONED.sub(r"\1", name) if _VERSIONED.fullmatch(name) else name
@@ -195,24 +207,24 @@ def _gh(arguments: Sequence[str]) -> Program:
     return Program("gh", subcommand)
 
 
-def _past_launchers(words: Sequence[str]) -> Sequence[str]:
+def past_launchers(words: Sequence[str]) -> Sequence[str]:
     """Skip `VAR=value` words, wrappers and runners, each with its options."""
     while words:
-        name = _name(words[0])
+        name = program_name(words[0])
         if _ASSIGNMENT.match(words[0]) or name in _WRAPPERS or name in _BARE_RUNNERS:
-            words = _past_options(words[1:])
+            words = _past_options(words[1:], _VALUE_OPTIONS.get(name, frozenset()))
         elif len(words) > 1 and (name, words[1]) in _RUNNERS:
-            words = _past_options(words[2:])
+            words = _past_options(words[2:], frozenset())
         else:
             break
     return words
 
 
-def _past_options(words: Sequence[str]) -> Sequence[str]:
-    """Skip options, and the duration `timeout` takes."""
+def _past_options(words: Sequence[str], valued: frozenset[str]) -> Sequence[str]:
+    """Skip options (with the values of those in `valued`), and the duration `timeout` takes."""
     index = 0
     while index < len(words) and (
         words[index].startswith("-") or _DURATION.fullmatch(words[index])
     ):
-        index += 1
+        index += 2 if words[index] in valued else 1
     return words[index:]

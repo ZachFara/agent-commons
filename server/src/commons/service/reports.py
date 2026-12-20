@@ -25,6 +25,9 @@ def report(conn: Connection, request: Report) -> ReportResult:
         request,
         agent_assessment=scrub(request.agent_assessment),
         evidence=None if request.evidence is None else scrub_json(request.evidence),
+        applied=None
+        if request.applied is None
+        else replace(request.applied, quoted_change=scrub(request.applied.quoted_change)),
     )
     with conn.transaction():
         limit(conn, "report")

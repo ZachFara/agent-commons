@@ -60,6 +60,7 @@ class TaskRetrieval:
     fix: str
     retrieved_at: datetime
     reported: bool
+    quoted_change: str | None = None  # the agent's claim to check (model E)
 
 
 def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
@@ -67,7 +68,8 @@ def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
     with conn.cursor(row_factory=class_row(TaskRetrieval)) as cursor:
         cursor.execute(
             "SELECT DISTINCT ON (r.entry_id) r.id AS retrieval_id, r.entry_id, e.fix, "
-            "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported "
+            "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported, "
+            "o.evidence->'applied'->>'quoted_change' AS quoted_change "
             "FROM retrievals r JOIN tasks t ON t.id = r.task_id AND t.reporter_id = r.reporter_id "
             "JOIN entries e ON e.id = r.entry_id "
             "LEFT JOIN outcomes o ON o.retrieval_id = r.id "

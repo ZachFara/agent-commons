@@ -1,8 +1,12 @@
-"""Local state the agent hooks share: the list of Linear issues agents may write to.
+"""Local state the agent hooks share: the Cairn issues agents may write to.
 
-The list lives in `.agents/owned-issues.txt` in the main checkout (found through git's common
-directory, so every worktree shares one list). It is never committed. `AGENTS_STATE_DIR`
-overrides the directory, which the tests use.
+Two lists live in `.agents/` in the main checkout (found through git's common directory, so
+every worktree shares them), never committed. `cairn-owned-issues.txt` holds the Cairn issues
+agents created, which they may change freely; it starts empty. The Linear-era
+`owned-issues.txt` is never read: Cairn numbers keys separately, so its keys name unrelated
+tickets. `claimed-issues.txt` holds the issues agents moved to In Progress (Zach's tickets
+they work on), which they may only comment on. `AGENTS_STATE_DIR` overrides the directory,
+which the tests use.
 """
 
 import json
@@ -13,23 +17,14 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-# The agent project: the only Linear project agents may write in. Linear accepts any of these.
-AGENT_PROJECT_REFS = frozenset(
-    {
-        "commons agent project",
-        "p-mit-29",
-        "39696471-8f13-4569-b75e-3332b77a50f2",
-        "commons-agent-project-7c61a672a6ad",
-    }
-)
-SEED_ISSUES = ("MIT-580",)
+# Cairn takes a status by name (any case) or id; these are In Progress's.
+IN_PROGRESS = frozenset({"in progress", "3"})
 # Variables that point git at another repository. git sets them for its own hooks, so a
 # guard run inside a pre-commit check would otherwise read the wrong repository.
 GIT_REPO_VARIABLES = frozenset(
     {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
 )
 IDENTIFIER = re.compile(r"^[A-Za-z]+-\d+$")
-UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 def git_environment() -> dict[str, str]:
@@ -51,32 +46,51 @@ def state_dir() -> Path:
     return Path(common).parent / ".agents"
 
 
-def owned_path() -> Path:
-    """Return the owned-issues file, creating it with the seed issues if missing."""
-    path = state_dir() / "owned-issues.txt"
+def issue_list(name: str) -> Path:
+    """Return the list file `name` in the state directory, creating it empty if missing."""
+    path = state_dir() / name
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(f"{issue}\n" for issue in SEED_ISSUES), encoding="utf-8")
+        path.touch()
     return path
 
 
-def owned_issues() -> frozenset[str]:
-    """Return every owned issue reference (identifier or UUID), lowercased."""
-    lines = owned_path().read_text(encoding="utf-8").splitlines()
+def owned_path() -> Path:
+    """Return the owned-issues file (Cairn issues agents created)."""
+    return issue_list("cairn-owned-issues.txt")
+
+
+def claimed_path() -> Path:
+    """Return the claimed-issues file (issues agents moved to In Progress)."""
+    return issue_list("claimed-issues.txt")
+
+
+def references(path: Path) -> frozenset[str]:
+    """Return every issue reference in a list file, lowercased."""
+    lines = path.read_text(encoding="utf-8").splitlines()
     return frozenset(line.strip().lower() for line in lines if line.strip())
 
 
-def record(references: list[str]) -> None:
-    """Append issue references to the owned list, skipping ones already there."""
-    known = owned_issues()
-    new = [ref for ref in references if ref.lower() not in known]
-    with owned_path().open("a", encoding="utf-8") as file:
-        file.writelines(f"{ref}\n" for ref in new)
+def owned_issues() -> frozenset[str]:
+    """Return every Cairn issue agents created."""
+    return references(owned_path())
 
 
-def is_agent_project(reference: object) -> bool:
-    """Return whether a project reference names the agent project."""
-    return isinstance(reference, str) and reference.strip().lower() in AGENT_PROJECT_REFS
+def claimed_issues() -> frozenset[str]:
+    """Return every issue agents moved to In Progress."""
+    return references(claimed_path())
+
+
+def record(path: Path, new: list[str]) -> None:
+    """Append issue references to a list file, skipping ones already there."""
+    known = references(path)
+    with path.open("a", encoding="utf-8") as file:
+        file.writelines(f"{ref}\n" for ref in new if ref.lower() not in known)
+
+
+def normalized(value: object) -> str:
+    """Return a Cairn reference (name, key or id, maybe sent as a number) compared as text."""
+    return str(value).strip().lower()
 
 
 def read_event() -> dict[str, object]:

@@ -27,6 +27,7 @@ from commons.store.outcomes import (
     save_outcome,
     save_survival,
     set_cost,
+    set_quote_match,
     set_used,
 )
 from commons.store.prompt_versions import prompt_version_id
@@ -73,8 +74,12 @@ def record_tool_use(
     test_run: dict[str, object] | None,
     file_change: dict[str, object] | None,
     doc_lookup: DocLookup | None = None,
+    command_run: dict[str, object] | None = None,
 ) -> None:
-    """Store derived observations of one tool call; ignore sessions we have no task for."""
+    """Store derived observations of one tool call; ignore sessions we have no task for.
+
+    A command run's description is the agent's own words: kept only in full_trace.
+    """
     with conn.transaction():
         reporter = current_reporter(conn)
         task_id = task_for_session(conn, session_id, reporter)
@@ -90,6 +95,13 @@ def record_tool_use(
             record = doc_lookup_record(doc_lookup, task_id, mode)
             # A test key's lookups never count (decision 0030).
             record_doc_lookup(conn, record, reporter, excluded=test_traffic())
+        if command_run is not None:
+            if (
+                "description" in command_run
+                and privacy_mode(conn, reporter, task_id) != "full_trace"
+            ):
+                command_run = {k: v for k, v in command_run.items() if k != "description"}
+            add_task_event(conn, task_id, "command_run", command_run)
 
 
 def retrievals_to_judge(conn: Connection, session_id: str) -> list[TaskRetrieval]:
@@ -242,6 +254,8 @@ def _record_observation(
     record = merge_observation(locked_outcome(conn, item.retrieval_id), last)
     save_outcome(conn, item.retrieval_id, record)
     set_used(conn, item.retrieval_id, seen.used)
+    if seen.quote_match is not None:
+        set_quote_match(conn, item.retrieval_id, seen.quote_match)
 
 
 def _follows_matched_work(run: ObservedRun, seen: UseObservation) -> bool:

@@ -68,6 +68,7 @@ How the note's fields map onto what exists:
 - Author agent: `created_by_model`; template versions: the `prompt_versions` machinery.
 - Counterfactual replay (attribution model D): `counterfactual_runs` exists.
 - Diff check (model B) and plain self-report (model F): `attribution_verdicts` rows `diff_check` and `self_report`, copied from each outcome's `used` and `agent_assessment` by a trigger (migration 0036).
+- Verifiable self-report (model E) and LLM judge (model G), never credited: `verifiable_self_report` from `report`'s `applied` claim and the Stop hook's check of the quote (migration 0041), and `llm_judge` from `commons judge prompt` and `commons judge record`, run by hand (decision 2026-12-20-MIT-962-self-report-and-judge).
 
 ## 4. MCP tools
 
@@ -75,7 +76,7 @@ All tools return JSON with structured errors. The calling model comes from the S
 
 - `search(query, task_id, environment?, limit=5, model?)`: entries ranked by relevance × outcome score × version factor (decision 0025), each with a provenance line; results wrapped in `data` with an untrusted note, plus a `store` field. Logs the search and its retrievals.
 - `propose(symptom, environment, cause, fix, domains, repro?, task_id, model?)`: a pending entry after secret scanning and redaction; returns the redaction report.
-- `report(task_id, entry_id, agent_assessment, outcome?, evidence?)`: the self-report; observed fields win.
+- `report(task_id, entry_id, agent_assessment, outcome?, evidence?, applied?)`: the self-report; observed fields win. `applied: {entry_id, quoted_change}` is checked against the session's edits by the Stop hook (attribution model E, decision 2026-12-20-MIT-962-self-report-and-judge).
 - `approve`, `reject`: agent reviews, always provisional (decision 0018). Human reviews come from `commons review` and the dashboard.
 - `pending()`, `status()`: the review queue and store statistics.
 - **Planned** (M2): `commons_get(id)` expands a pushed pointer into the full entry.
@@ -88,7 +89,7 @@ Querying (**planned**, M2; decision `2026-12-19-MIT-941-push-querying-paths`). P
 
 Pull and self-report (built). The server's instructions tell the agent to `search` on an unfamiliar error, to `propose` before finishing when the cause was a library or runtime behavior its docs don't state (wording chosen by the behavioral eval, decision 0023), and to `report` on every entry it retrieved. These stay as the pull and self-report path; the self-report is stored beside the observed outcome so its error is measured.
 
-Observed outcomes come from hooks (decision 0016): PostToolUse on Bash records test runs; on Edit and Write, touched-file hashes; on Context7 `query-docs`, a pointer in doc_lookups. Stop computes `used`, writes the outcome and its cost, and reminds the agent to report. SessionStart mints the task, sets its privacy mode and records the hook text version. Other clients (Codex, Cursor) get the MCP tools and the self-report path only until they have hook adapters.
+Observed outcomes come from hooks (decision 0016): PostToolUse on Bash records test runs; on Edit and Write, touched-file hashes; on Context7 `query-docs`, a pointer in doc_lookups. Every Bash call, failed or not, records a `command_run` event with the command's normalized key (`domain/commands.py`: the main command past `cd`, env assignments, wrappers, runners, output flags and filtering pipes, with paths, ports, hashes, UUIDs, timestamps and quoted text as placeholders), the key's version, the exit code, whether it ran tests, the client's time and a SHA-256 of the agent's `description`; the raw command and description stay in the local spool, and the redacted description is stored only in full_trace (MIT-942). Stop computes `used`, writes the outcome and its cost, and reminds the agent to report. SessionStart mints the task, sets its privacy mode and records the hook text version. Other clients (Codex, Cursor) get the MCP tools and the self-report path only until they have hook adapters.
 
 ## 6. Privacy
 

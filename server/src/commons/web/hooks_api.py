@@ -20,10 +20,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from commons.domain.commands import MAX_KEY_LENGTH
 from commons.domain.entries import Proposal
 from commons.domain.errors import InvalidInputError, NotPermittedError, RateLimitedError
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
+    MAX_COMMAND_LENGTH,
     MAX_TOKENS,
     DocLookup,
     TaskCost,
@@ -208,6 +210,7 @@ def _tool_use(conn: Connection, body: Body) -> Body:
         _test_run(body.get("test_run"), body.get("test_run_at"), body.get("test_results")),
         _file_change(body.get("file_change")),
         _doc_lookup(body.get("doc_lookup")),
+        _command_run(body.get("command_run")),  # absent from hooks before MIT-942
     )
     return {}
 
@@ -311,6 +314,47 @@ def _doc_lookup(value: object) -> DocLookup | None:
     return DocLookup(value["library_id"], value["version"], value["query"])
 
 
+_COMMAND_RUN = frozenset({"key", "key_version", "exit_code", "is_test", "at"})
+_COMMAND_RUN_OPTIONAL = frozenset({"description_sha256", "description"})
+
+
+def _command_run(value: object) -> dict[str, object] | None:
+    """Return the command run to store: its key and description redacted again, its time in UTC.
+
+    The description is dropped below unless the task is full_trace.
+    """
+    if value is None:
+        return None
+    if not (
+        isinstance(value, dict)
+        and _COMMAND_RUN <= set(value) <= _COMMAND_RUN | _COMMAND_RUN_OPTIONAL
+        and isinstance(value["key"], str)
+        and _is_int(value["key_version"])
+        and (value["exit_code"] is None or _is_int(value["exit_code"]))
+        and isinstance(value["is_test"], bool)
+        and _is_sha256(value.get("description_sha256", "0" * 64))
+        and isinstance(value.get("description", ""), str)
+    ):
+        msg = (
+            "command_run must be {key: str, key_version: int, exit_code: int or null, "
+            "is_test: bool, at: time, description_sha256?: SHA-256 hex, description?: str}."
+        )
+        raise InvalidInputError(msg)
+    run = {**value, "key": scrub(value["key"][:MAX_KEY_LENGTH])}
+    run["at"] = _aware_time(value["at"], "command_run.at").isoformat()
+    if "description" in run:
+        run["description"] = scrub(value["description"][:MAX_COMMAND_LENGTH])
+    return run
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _is_library(library_id: object, version: object) -> bool:
     """Whether library_id and version are what the client splits a Context7 id into."""
     if not isinstance(library_id, str) or not isinstance(version, str):
@@ -329,6 +373,7 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "fix": item.fix,
                 "retrieved_at": item.retrieved_at.isoformat(),
                 "reported": item.reported,
+                "quoted_change": item.quoted_change,
             }
             for item in items
         ]
@@ -384,6 +429,19 @@ def _artifact_frequencies(conn: Connection, _body: Body) -> Body:
     return {"entries": frequencies.entries, "counts": dict(frequencies.counts)}
 
 
+def _quote_matches(value: object) -> dict[str, float]:
+    """Parse `quote_match`: retrieval ids to the share of a quoted change found (model E)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1
+        for v in value.values()
+    ):
+        msg = "quote_match must map retrieval ids to shares between 0 and 1."
+        raise InvalidInputError(msg)
+    return {str(k): float(v) for k, v in value.items()}
+
+
 def _stop(conn: Connection, body: Body) -> Body:
     used_in = body.get("used", {})
     if not isinstance(used_in, dict) or not all(v in _USAGES for v in used_in.values()):
@@ -394,8 +452,11 @@ def _stop(conn: Connection, body: Body) -> Body:
         msg = "matched_at must map retrieval ids to ISO times or null."
         raise InvalidInputError(msg)
     matched = matched_in or {}
+    quoted = _quote_matches(body.get("quote_match"))  # absent from hooks before MIT-962
     used = {
-        UUID(k): UseObservation(v, datetime.fromisoformat(matched[k]) if matched.get(k) else None)
+        UUID(k): UseObservation(
+            v, datetime.fromisoformat(matched[k]) if matched.get(k) else None, quoted.get(k)
+        )
         for k, v in used_in.items()
     }
     result = hooks.finish_turn(

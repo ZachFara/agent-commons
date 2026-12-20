@@ -16,8 +16,10 @@ from uuid import UUID
 
 import httpx2
 
+from commons.domain.commands import KEY_VERSION, command_key
 from commons.domain.errors import NotInitializedError, NotPermittedError, RateLimitedError
 from commons.domain.observations import (
+    MAX_COMMAND_LENGTH,
     MAX_TOKENS,
     DocLookup,
     TaskCost,
@@ -36,6 +38,7 @@ from commons.domain.usage import (
     UseObservation,
     is_prose,
     observe_use,
+    quote_match,
 )
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
@@ -70,6 +73,7 @@ class HookBackend(Protocol):
         test_run: dict[str, object] | None,
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
+        command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         ...
@@ -121,10 +125,11 @@ class LocalBackend:
         test_run: dict[str, object] | None,
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
+        command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         with self._connection() as conn:
-            hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup)
+            hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup, command_run)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
         """Entries retrieved in the session's task."""
@@ -206,6 +211,7 @@ class RemoteBackend:
         test_run: dict[str, object] | None,
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
+        command_run: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         body: dict[str, Any] = {
@@ -228,6 +234,10 @@ class RemoteBackend:
             if bound_privacy_mode(session_id) != "full_trace":  # the query stays here (0016)
                 doc_lookup = replace(doc_lookup, query=None)
             body["doc_lookup"] = asdict(doc_lookup)
+        if command_run is not None:  # servers from before MIT-942 never read the key
+            if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
+                command_run = {k: v for k, v in command_run.items() if k != "description"}
+            body["command_run"] = command_run
         self._post("tool-use", body)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
@@ -240,6 +250,7 @@ class RemoteBackend:
                 fix=item["fix"],
                 retrieved_at=datetime.fromisoformat(item["retrieved_at"]),
                 reported=item["reported"],
+                quoted_change=item.get("quoted_change"),  # absent from servers before MIT-962
             )
             for item in items
         ]
@@ -266,6 +277,11 @@ class RemoteBackend:
             "matched_at": {
                 str(retrieval): seen.matched_at.isoformat() if seen.matched_at else None
                 for retrieval, seen in used.items()
+            },
+            "quote_match": {
+                str(retrieval): seen.quote_match
+                for retrieval, seen in used.items()
+                if seen.quote_match is not None
             },
             "cost": {
                 str(retrieval): {
@@ -356,15 +372,18 @@ def on_session_start(
 
 
 def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
-    """Spool scrubbed text locally; send only the test run, file hashes and doc lookup.
+    """Spool scrubbed text locally; send only derived runs, file hashes and doc lookups.
 
-    A doc lookup is not spooled: its library and redacted query go to the backend, which
-    keeps the query only in full_trace mode. A hosted backend sends the query only when the
-    session's task is full_trace. A test run's output is read for its summary and test ids,
-    which leave the machine hashed outside full_trace (MIT-944).
+    A Bash call sends its command's key (MIT-942), and the test run when it ran tests; the
+    command and the agent's description of it are spooled, and the description goes up only
+    toward full_trace, which the backend enforces. A test run's output is read for its summary
+    and test ids, which leave the machine hashed outside full_trace (MIT-944). A doc lookup is
+    not spooled: its library and redacted query go to the backend, which keeps the query only
+    in full_trace mode. A hosted backend sends the query only when the session's task is
+    full_trace.
     """
     if use.command is not None:
-        append_spool(use.session_id, _command_record(use.tool_name, use.command, use.exit_code))
+        append_spool(use.session_id, _command_record(use))
     where = {"path": use.file_path} if use.file_path else {}
     if use.new_text is not None:
         append_spool(use.session_id, {"tool": use.tool_name, "text": scrub(use.new_text), **where})
@@ -372,7 +391,7 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
         append_spool(
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
-    test_run = _test_run(use)
+    test_run, command_run = _runs(use) if use.command is not None else (None, None)
     file_change: dict[str, object] | None = None
     if use.file_path is not None and use.new_text is not None:
         file_change = {
@@ -380,37 +399,53 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
             "content_sha256": _sha256(use.new_text),
         }
     lookup = _scrubbed(use.doc_lookup)
-    if test_run is not None or file_change is not None or lookup is not None:
-        backend.tool_use(use.session_id, test_run, file_change, lookup)
+    if command_run is not None or file_change is not None or lookup is not None:
+        backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
 
 
-def _test_run(use: ToolUse) -> dict[str, object] | None:
-    """Return what a Bash call that ran tests observed: the run, and its test ids if named."""
-    if use.command is None or not _is_test(use.command):
-        return None
-    output = use.output or ""
-    code = observed_exit_code(use.command, use.exit_code, output, configured_test_runners())
-    if code is None:
-        return None
-    test_run: dict[str, object] = {
-        "command": scrub(command_tail(use.command)),
+def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
+    """Return a Bash call's test run (None unless tests ran with a known result) and command run.
+
+    A test command's exit code is the runner's, read past a masking pipe; any other's is the
+    shell's. Both carry this machine's clock, the one `matched_at` uses.
+    """
+    command = use.command or ""
+    at = datetime.now(UTC).isoformat()
+    runners = configured_test_runners()
+    is_test = is_test_command(command, runners)
+    code = (
+        observed_exit_code(command, use.exit_code, use.output or "", runners)
+        if is_test
+        else use.exit_code
+    )
+    test_run: dict[str, object] | None = None
+    if is_test and code is not None:
+        test_run = {"command": scrub(command_tail(command)), "exit_code": code, "at": at}
+        tests = parse_test_results(use.output or "", cut=use.output_cut)
+        if tests is not None:
+            test_run["failed_tests"] = tests.ids("failed", "error")
+            test_run["passed_tests"] = tests.ids("passed")
+            test_run["tests_truncated"] = tests.truncated
+    command_run: dict[str, object] = {
+        "key": scrub(command_key(command, use.project_dir, runners)),
+        "key_version": KEY_VERSION,
         "exit_code": code,
-        # This machine's clock, the one `matched_at` uses: the store's may differ.
-        "at": datetime.now(UTC).isoformat(),
+        "is_test": is_test,
+        "at": at,
     }
-    tests = parse_test_results(output, cut=use.output_cut)
-    if tests is not None:
-        test_run["failed_tests"] = tests.ids("failed", "error")
-        test_run["passed_tests"] = tests.ids("passed")
-        test_run["tests_truncated"] = tests.truncated
-    return test_run
+    if use.description:
+        command_run["description_sha256"] = _sha256(use.description)
+        command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
+    return test_run, command_run
 
 
-def _command_record(tool: str, command: str, exit_code: int | None) -> dict[str, object]:
-    """Spool a Bash call's scrubbed text; its exit code only for the `commands` nudge (MIT-652)."""
-    record: dict[str, object] = {"tool": tool, "command": scrub(command)}
+def _command_record(use: ToolUse) -> dict[str, object]:
+    """Spool a Bash call's scrubbed text and description; its exit code for the nudge (MIT-652)."""
+    record: dict[str, object] = {"tool": use.tool_name, "command": scrub(use.command or "")}
+    if use.description:
+        record["description"] = scrub(use.description)
     if _observing_commands():
-        record["exit_code"] = exit_code
+        record["exit_code"] = use.exit_code
     return record
 
 
@@ -440,10 +475,7 @@ def on_stop(
         append_spool(session_id, {TURN_END: True})
     retrieved = backend.retrievals(session_id)
     frequencies = backend.artifact_frequencies() if retrieved else ArtifactFrequencies()
-    used = {
-        item.retrieval_id: observe_use(item.fix, _evidence(records, item.retrieved_at), frequencies)
-        for item in retrieved
-    }
+    used = {item.retrieval_id: _observe(item, records, frequencies) for item in retrieved}
     messages = _assistant_usage(lines)
     cost = {
         item.retrieval_id: spent
@@ -468,6 +500,17 @@ def on_stop(
 TURN_END = "turn_end"
 
 
+def _observe(
+    item: TaskRetrieval, records: list[dict[str, object]], frequencies: ArtifactFrequencies
+) -> UseObservation:
+    """Whether the entry's fix was used and, if the agent quoted a change, whether it was made."""
+    evidence = _evidence(records, item.retrieved_at)
+    seen = observe_use(item.fix, evidence, frequencies)
+    if item.quoted_change is None:
+        return seen
+    return replace(seen, quote_match=quote_match(item.quoted_change, evidence))
+
+
 def _observing_commands() -> bool:
     """Whether this hook records exit codes and turn ends: the `commands` turn nudge only."""
     return agent_text.turn_nudge_setting() == "commands"
@@ -489,10 +532,6 @@ def _turn_commands(records: list[dict[str, object]]) -> list[CommandRun]:
 
 def _exit_code(value: object) -> int | None:
     return value if isinstance(value, int) else None
-
-
-def _is_test(command: str) -> bool:
-    return is_test_command(command, configured_test_runners())
 
 
 def _evidence(records: list[dict[str, object]], retrieved_at: datetime) -> list[Evidence]:
