@@ -774,7 +774,13 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
     run = {"key": "npm run build", "key_version": 1, "is_test": False, "description_sha256": digest}
     if mode == "full_trace":
         run["description"] = INTENT
-    assert command_runs(db, task_id) == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
+    runs = command_runs(db, task_id)
+    words = [found.pop("description_words") for found in runs]  # keyed hashes (MIT-946)
+    assert words[0] == words[1]
+    runs_sent = [body["command_run"] for body in sent if body.get("command_run")]
+    assert runs_sent  # sent beside command_run, whose keys older servers check exactly
+    assert all("description_words" not in run for run in runs_sent)
+    assert runs == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
     rows = json.dumps(
         db.execute(
             "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'", (task_id,)

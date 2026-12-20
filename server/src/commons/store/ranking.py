@@ -12,6 +12,7 @@ from commons.store.connection import Connection
 
 # Credited verdicts that say whether the entry worked (decision
 # 2026-12-19-MIT-957-layered-attribution): the entry was used and the check was decisive.
+# Only the diff check's: the score moves to the event rule in its own change (MIT-959).
 _SAMPLES = """
 SELECT r.entry_id, v.result = 'helpful', v.diff_match,
        v.evidence->>'outcome_source' = 'hook', rp.reliability,
@@ -21,7 +22,7 @@ JOIN counted_retrievals r ON r.id = v.retrieval_id
 JOIN reporters rp ON rp.id = r.reporter_id
 JOIN entries e ON e.id = r.entry_id
 WHERE e.status = 'approved' AND e.deleted_at IS NULL AND v.used_for_credit
-  AND v.result = ANY(%(decisive)s::verdict_result[])
+  AND v.attribution_model = %(use)s AND v.result = ANY(%(decisive)s::verdict_result[])
 """
 
 # The used rate is the share of known diff checks that found the fix in the work.
@@ -41,7 +42,7 @@ USE_MODEL: AttributionModel = "diff_check"
 def outcome_samples(conn: Connection) -> dict[UUID, list[OutcomeSample]]:
     """Scoring evidence per approved entry."""
     samples: dict[UUID, list[OutcomeSample]] = defaultdict(list)
-    rows = conn.execute(_SAMPLES, {"decisive": list(DECISIVE_RESULTS)}).fetchall()
+    rows = conn.execute(_SAMPLES, {"decisive": list(DECISIVE_RESULTS), "use": USE_MODEL}).fetchall()
     for entry_id, success, use, observed, reliability, age_days in rows:
         samples[entry_id].append(
             OutcomeSample(
