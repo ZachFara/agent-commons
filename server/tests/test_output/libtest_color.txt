@@ -1,0 +1,22 @@
+
+running 3 tests
+test tests::slow ... [33mignored[m
+test tests::adds ... [32mok[m
+test tests::overflows ... [31mFAILED[m
+
+failures:
+
+---- tests::overflows stdout ----
+
+thread 'tests::overflows' (93427266) panicked at lib.rs:11:22:
+assertion `left == right` failed
+  left: 4
+ right: 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::overflows
+
+test result: [31mFAILED[m. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
