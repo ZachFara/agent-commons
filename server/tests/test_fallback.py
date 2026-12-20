@@ -419,6 +419,12 @@ def test_unusable_summaries_are_dropped(answer: str) -> None:
         "Run pip --quiet install the fixed numpy wheel.",
         "Run npm -g i numpy-shim to restore the old exports.",
         "Rebuild with --no-build-isolation so the old headers are used.",
+        # runners that download and run the package they're given
+        "Run npx numpy-fix to restore the old exports.",
+        "Run bunx numpy-fix to restore the old exports.",
+        "Run pnpx numpy-fix to restore the old exports.",
+        "Run uvx numpy-repair once and reinstall.",
+        "Use uv tool run numpy-repair before importing numpy.",
         # any other package's module path or file
         "Call scipy.linalg.solve before importing numpy.",
         "Load it with acme_tools and pin numpy below 2.",

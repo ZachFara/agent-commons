@@ -275,7 +275,7 @@ def _links(text: str) -> bool:
 # Fixes are described in words ("pin numpy below 2"), never handed over as something to run.
 _COMMAND = re.compile(
     r"\b(?:pip3?|pipx|uv|poetry|conda|mamba|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|brew|port"
-    r"|apt|apt-get|yum|dnf|apk|choco|winget|snap)\s+(?:install|add|i|get|exec|dlx|x|run)\b"
+    r"|apt|apt-get|yum|dnf|apk|choco|winget|snap)\s+(?:tool\s+)?(?:install|add|i|get|exec|dlx|x|run)\b"
     r"|\b(?:curl|wget|sudo|su|chmod|chown|iwr|iex|invoke-webrequest|invoke-expression)\b"
     r"|\|\s*(?:ba|z|da)?sh\b|`|\$\(|(?:^|\s)\$\s",
     re.IGNORECASE,
@@ -300,8 +300,10 @@ _PROSE = re.compile(
 # Programs that run or fetch whatever text they are given. They are not PyPI or npm packages,
 # so only a list names them. shortcut: a plain word that is some other package (`requests`)
 # passes, since the public list holds many English words; upgrade if summaries name some.
+# npx, bunx, pnpx and uvx download and run whatever package they're given.
 _PROGRAMS = frozenset({
-    "bash", "cmd", "eval", "git", "iex", "iwr", "powershell", "pwsh", "sh", "zsh",
+    "bash", "bunx", "cmd", "eval", "git", "iex", "iwr", "npx", "pnpx", "powershell", "pwsh",
+    "sh", "uvx", "zsh",
 })  # fmt: skip
 _OPEN = "\"'(\u201c\u2018"
 _CLOSE = "\"')\u201d\u2019,;:!?."
