@@ -49,6 +49,7 @@ from commons.service import (
     purges,
     ranking,
     relevance,
+    replay,
     rescan,
     retention,
     reviews,
@@ -70,6 +71,7 @@ from commons.service.identity import (
     active_store,
     configured_capture,
     configured_injection,
+    configured_replay,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -929,6 +931,31 @@ def _capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _replay_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="replay_action", required=True)
+    actions.add_parser(
+        "sample", help="Replay today's sample (replay.max_per_day, replay.budget_tokens_per_day)."
+    )
+    run = actions.add_parser("run", help="Replay one retrieval now, whatever the day's limits.")
+    run.add_argument("retrieval_id", type=UUID)
+
+
+def _replay(args: argparse.Namespace) -> int:
+    config = configured_replay()
+    if args.replay_action == "run":
+        done = [replay.run(connect, args.retrieval_id, config)]
+    elif config.max_per_day == 0:
+        sys.stdout.write("replay is off: set replay.max_per_day in the config to turn it on\n")
+        return 0
+    else:
+        done = replay.sample(connect, config)
+    for found in done:
+        why = f" ({found.error})" if found.error else ""
+        sys.stdout.write(f"{found.retrieval_id}: {found.result}, {found.tokens} tokens{why}\n")
+    sys.stdout.write(f"replayed {len(done)}\n")
+    return 0
+
+
 def _no_arguments(_parser: argparse.ArgumentParser) -> None:
     pass
 
@@ -994,6 +1021,11 @@ COMMANDS: dict[str, Command] = {
         "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
         _capture,
         _capture_arguments,
+    ),
+    "replay": Command(
+        "Counterfactual replay (attribution model D): `replay sample`, `replay run <id>`.",
+        _replay,
+        _replay_arguments,
     ),
     "rank": Command("Write ranking snapshots (runs daily on its own).", _rank),
     "queue-check": Command(

@@ -811,6 +811,12 @@ CAPTURE_LINE = "> {label}: {text}"
 MAX_CAPTURE_LINE = 300
 
 
+# Counterfactual replay (MIT-961): both arms of a replay resume a copy of the session with
+# this one line, so they differ only in whether the entry was shown. It names no entry and no
+# fix, and asks for nothing the session wasn't already doing.
+REPLAY_PROMPT = "Continue the task you were working on."
+
+
 def capture_version() -> PromptVersion:
     """Return the version of the capture fork's prompt; recoveries it was sent for point at it."""
     surfaces = {"prompt": CAPTURE_PROMPT, "recorded": CAPTURE_RECORDED, "line": CAPTURE_LINE}

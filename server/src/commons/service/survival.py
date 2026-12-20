@@ -78,7 +78,7 @@ def remember(
     if not fixes or cwd is None or not Path(cwd).is_dir():
         return
     repo = Path(cwd)
-    common, default = _common_dir(repo), _default_branch(repo)
+    common, default = common_dir(repo), _default_branch(repo)
     if common is None or default is None:
         return
     ref, tip = default
@@ -196,7 +196,7 @@ def _read(path: Path) -> _Record | None:
     return record if ok else None
 
 
-def _git(
+def run_git(
     repo: Path | str,
     run: Callable[[dict[str, str]], "subprocess.CompletedProcess[str]"],
     *,
@@ -231,8 +231,9 @@ def _owned(repo: Path | str) -> bool:
         return False
 
 
-def _common_dir(repo: Path) -> Path | None:
-    out = _git(
+def common_dir(repo: Path) -> Path | None:
+    """Return the repo's git common dir (shared by its worktrees); None if git can't say."""
+    out = run_git(
         repo,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "rev-parse", "--git-common-dir"],
@@ -249,7 +250,7 @@ def _common_dir(repo: Path) -> Path | None:
 
 def _default_branch(repo: Path) -> tuple[str, str] | None:
     """Return the default branch's ref and tip: origin's HEAD, else main, else master."""
-    out = _git(
+    out = run_git(
         repo,
         lambda env: subprocess.run(
             [
@@ -280,7 +281,7 @@ def _default_branch(repo: Path) -> tuple[str, str] | None:
 
 
 def _head_commits(repo: Path) -> list[tuple[str, datetime]]:
-    out = _git(
+    out = run_git(
         repo,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "log", "--format=%H %ct", "--max-count=200", "HEAD"],
@@ -298,7 +299,7 @@ def _head_commits(repo: Path) -> list[tuple[str, datetime]]:
 
 def _default_commits(repo: Path, tip: str) -> frozenset[str]:
     """Return the default branch's 200 most recent commits, as far back as HEAD's are read."""
-    out = _git(
+    out = run_git(
         repo,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "log", "--stdin", "--format=%H", "--max-count=200"],
@@ -321,7 +322,7 @@ def _default_log(record: _Record, timeout: float) -> str | None:
     """
     if not Path(record.repo).is_dir():
         return None
-    return _git(
+    return run_git(
         record.repo,
         lambda env: subprocess.run(
             [

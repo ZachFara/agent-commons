@@ -156,6 +156,24 @@ fewest failed attempts worth a fork, and `model` sets the fork's model (default:
 own, which keeps its prompt cache). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
 
+Counterfactual replay (attribution model D) checks, on a sample, whether an entry changed what
+happened: it resumes a copy of the session twice from the moment the entry was shown, once with
+the entry and once without, each in a throwaway clone of the repo, and runs the failing check
+after each. It never touches your working tree, but each replay costs two agent runs, so it is
+off by default. Turn it on with a `replay` object in the same config:
+
+```json
+"replay": {"max_per_day": 2, "budget_tokens_per_day": 2000000, "max_turns": 30}
+```
+
+`max_per_day` (0 to 100, 0 is off) caps replays in any 24 hours, `budget_tokens_per_day` stops
+new ones once they have spent that many tokens (cache reads included), `max_turns` (1 to 200)
+bounds each arm, and `model` sets the arms' model (default: the session's own). Run
+`commons replay sample` when you want it to run (from cron, for example); it takes disputed
+entries first, then possibly poisoned ones, then often-shown ones, then a small random share.
+`commons replay run <retrieval id>` replays one retrieval now. The arms run with your normal
+Claude Code permissions plus `acceptEdits` inside the clone, and with Commons' tools denied.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on
