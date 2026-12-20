@@ -1332,3 +1332,61 @@ def test_a_local_mode_session_sends_neither_libraries_nor_a_template(
     assert tool_use["test_run_error_signature"]["message_template"] == ""
     text = json.dumps(sent)
     assert not any(word in text for word in ("acme", "requests", "react"))
+
+
+# ----------------------------- every cue kind, denied by default outside full_trace (MIT-1007)
+
+LEAKY = "acme"  # in every cue's text below; only full_trace may send it
+FAILED_AT = "ConnectionError could not reach db.acme-corp.internal:5432"
+CUES = {
+    "failure": Cue(
+        "failure", FAILED_AT, signature="0123456789abcdef", error_type="ConnectionError"
+    ),
+    "test_output": Cue("test_output", FAILED_AT, error_type="ConnectionError"),
+    "untyped failure": Cue("failure", "acme-corp.internal refused the connection"),
+    "install": Cue("install", "pip install acme-billing --index-url https://pypi.acme.internal"),
+    "unparsed install": Cue("install", "/opt/acme/bin/setup.sh"),
+    "edit": Cue("edit", "acme/billing/settings.yaml"),
+    "prompt": Cue("prompt", "why does the acme billing export time out?"),
+    "stop": Cue("stop", ""),
+    "compaction": Cue("compaction", ""),
+}
+# What an entry-mode session sends as each cue's query; None: no request at all.
+ENTRY_QUERIES = {
+    "failure": "ConnectionError",
+    "test_output": "ConnectionError",
+    "untyped failure": None,
+    "install": "pip install",
+    "unparsed install": None,
+    "edit": None,
+    "prompt": None,
+    "stop": "",
+    "compaction": "",
+}
+
+
+@pytest.mark.usefixtures("state")
+@pytest.mark.parametrize("kind", list(CUES))
+@pytest.mark.parametrize("mode", ["entry", "local", "full_trace"])
+def test_a_cue_leaves_only_as_its_privacy_mode_allows(
+    app: Starlette, db: psycopg.Connection, kind: str, mode: str
+) -> None:
+    """Outside full_trace a cue sends only what its path allows; local sends nothing."""
+    pseudonym = f"cue-{mode}-{kind.replace(' ', '-')}"
+    recorder, sent = recording_all(app, key_in_mode(db, pseudonym, "entry"))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    local_state.bind_privacy_mode(session, mode)
+    cue = replace(CUES[kind], check="psql postgres://admin@db.acme.internal/billing")
+
+    backend.inject(session, cue)
+
+    sent_queries = [inject["query"] for inject in sent.get("inject", [])]
+    if mode == "full_trace":
+        assert sent_queries == [cue.query]
+        return
+    expected = ENTRY_QUERIES[kind] if mode == "entry" else None
+    assert sent_queries == ([] if expected is None else [expected])
+    assert LEAKY not in json.dumps(sent.get("inject", []))
+    assert all(inject["check"] is None for inject in sent.get("inject", []))
