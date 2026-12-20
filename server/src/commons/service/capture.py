@@ -114,18 +114,18 @@ def fork_result(result: object) -> ForkResult:
         return ForkResult("no result object", {})
     usage = result.get("usage")
     usage = usage if isinstance(usage, dict) else {}
-    cost: dict[str, object] = {key: _number(usage.get(key), int) for key in USAGE_KEYS}
-    cost["cost_usd"] = _number(result.get("total_cost_usd"), float)
-    cost["duration_ms"] = _number(result.get("duration_ms"), int)
-    cost["num_turns"] = _number(result.get("num_turns"), int)
+    # `usage` is this run's; `total_cost_usd` and `modelUsage` add up the parent's too.
+    cost: dict[str, object] = {key: _count(usage.get(key)) for key in USAGE_KEYS}
+    cost["duration_ms"] = _count(result.get("duration_ms"))
+    cost["num_turns"] = _count(result.get("num_turns"))
     failed = result.get("is_error") is not False or result.get("subtype") != "success"
     return ForkResult(
         str(result.get("result") or result.get("subtype"))[:200] if failed else None, cost
     )
 
 
-def _number(value: object, kind: type[int] | type[float]) -> int | float:
-    return kind(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0
+def _count(value: object) -> int:
+    return int(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0
 
 
 def parse_output(stdout: str) -> ForkResult:

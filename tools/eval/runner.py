@@ -453,14 +453,25 @@ def write_files(root: Path, files: dict[str, str]) -> None:
 
 
 def session_files(
-    workdir: Path, url: str, variant: str, *, hooks: bool, arm: str = "commons"
+    workdir: Path,
+    url: str,
+    variant: str,
+    *,
+    hooks: bool,
+    arm: str = "commons",
+    capture: bool = False,
 ) -> tuple[dict[str, str], Path, Path]:
     """Write the eval identity, hooks, and the arm's MCP config; return (env, settings, mcp).
 
-    The commons hooks are installed only in an arm that has the commons.
+    The commons hooks are installed only in an arm that has the commons. A capture session
+    counts one failure fixed by an edit as a recovery: current models solve the written
+    scenarios at their first fix, so the default of two would leave nothing to fork.
     """
     config = workdir / "commons-config.json"
-    config.write_text(json.dumps({"pseudonym": "eval-agent"}), encoding="utf-8")
+    identity: dict[str, object] = {"pseudonym": "eval-agent"}
+    if capture:
+        identity["capture"] = {"min_failures": 1}
+    config.write_text(json.dumps(identity), encoding="utf-8")
     env = {
         **os.environ,
         "COMMONS_DATABASE_URL": url,
@@ -525,7 +536,7 @@ def session_command(
 ) -> tuple[list[str], dict[str, str]]:
     """Write the session's files; return the `claude` argv and its environment."""
     env, settings, mcp = session_files(
-        workdir, session.url, session.variant, hooks=hooks, arm=session.arm
+        workdir, session.url, session.variant, hooks=hooks, arm=session.arm, capture=session.capture
     )
     if session.scenario.repo is not None:
         env = repos.session_environment(env, workdir)
@@ -1025,6 +1036,7 @@ class Session:
     arm: str = "commons"
     pristine: Path | None = None  # the project as handed to the agent, for its patch
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
+    capture: bool = False  # forked at its recoveries afterwards (`Job.capture`)
 
 
 @dataclass(frozen=True)
@@ -1247,6 +1259,7 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 skill=job.skill,
                 arm=job.arm,
                 pristine=pristine,
+                capture=job.capture,
             )
             chosen = job.model or model
             with app_running(scenario, project, session.site):  # stopped before grading

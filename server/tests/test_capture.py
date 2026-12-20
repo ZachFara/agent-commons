@@ -107,7 +107,6 @@ def test_a_recorded_result_gives_the_cost_and_the_cache_reads() -> None:
         "output_tokens": 4,
         "cache_read_input_tokens": 18508,
         "cache_creation_input_tokens": 0,
-        "cost_usd": 0.001401525,
         "duration_ms": 622,
         "num_turns": 1,
     }
