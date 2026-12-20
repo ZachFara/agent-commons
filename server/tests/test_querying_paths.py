@@ -249,7 +249,7 @@ def test_commons_report_prints_the_figures_and_exports_them_as_json(
     assert "querying paths, last 30 days" in text
     assert "entries flagged as decaying" in text
     [line] = [line for line in text.splitlines() if line.split()[:1] == ["install"]]
-    assert line.split() == ["install", "1", "1", "0", "50", "1", "0", "0", "-"]
+    assert line.split() == ["install", "1", "1", "0", "50", "1", "0", "0", "-", "-"]
 
 
 def test_the_dashboard_shows_the_querying_paths(

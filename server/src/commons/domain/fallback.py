@@ -237,9 +237,10 @@ def parse_summary(answer: str, findings: list[Finding]) -> Summary | None:
     """Return the summarizer's answer if it is usable, else None.
 
     Usable: one JSON object naming a source by number, with a cause and a fix that are
-    short, carry no links (the only link shown is the source's, which we chose), and copy no
-    run of COPIED_WORDS words from any source. Sources can carry planted instructions; a
-    summary that repeats them verbatim is dropped here.
+    short, carry no links, commands or host names (the only link shown is the source's,
+    which we chose), and copy no run of COPIED_WORDS words from any source. Sources can
+    carry planted instructions; a summary that repeats them, or passes on something to run,
+    is dropped here.
     """
     parsed = _json_object(answer)
     number, cause, fix = parsed.get("source"), parsed.get("cause"), parsed.get("fix")
@@ -247,7 +248,10 @@ def parse_summary(answer: str, findings: list[Finding]) -> Summary | None:
         return None
     fields = [" ".join(text.split()) for text in (cause, fix) if isinstance(text, str)]
     usable = len(fields) == len((cause, fix)) and all(
-        0 < len(f) <= MAX_SUMMARY_FIELD and not _links(f) and not _copies(f, findings)
+        0 < len(f) <= MAX_SUMMARY_FIELD
+        and not _links(f)
+        and not _commands(f)
+        and not _copies(f, findings)
         for f in fields
     )
     return Summary(findings[number - 1], fields[0], fields[1]) if usable else None
@@ -264,6 +268,25 @@ def _json_object(answer: str) -> dict[str, object]:
 
 def _links(text: str) -> bool:
     return bool(re.search(r"https?:|www\.|\]\(", text, re.IGNORECASE))
+
+
+# A command to run, or a host to fetch from: a source steering the agent through our summary.
+# Fixes are described in words ("pin numpy below 2"), never handed over as something to run.
+_COMMAND = re.compile(
+    r"\b(?:pip3?|pipx|uv|poetry|conda|mamba|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|brew|port"
+    r"|apt|apt-get|yum|dnf|apk|choco|winget|snap)\s+(?:install|add|i|get|exec|dlx|x|run)\b"
+    r"|\b(?:curl|wget|sudo|su|chmod|chown|iwr|iex|invoke-webrequest|invoke-expression)\b"
+    r"|\brm\s+-|\|\s*(?:ba|z|da)?sh\b|`|\$\(|(?:^|\s)\$\s"
+    # a bare host name: labels ending in a common top-level domain (not `run`, `to` or `info`,
+    # which end Python calls such as `asyncio.run` and `tensor.to`); a TLD followed by another
+    # dotted part or a call is a module path such as `pandas.io.json` or `scipy.io.loadmat()`
+    r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|sh|co|ai|xyz|ru|cn|gg|ly|biz|cc|tk|top)\b(?!\.\w|\()",
+    re.IGNORECASE,
+)
+
+
+def _commands(text: str) -> bool:
+    return _COMMAND.search(text) is not None
 
 
 def _copies(text: str, findings: list[Finding]) -> bool:

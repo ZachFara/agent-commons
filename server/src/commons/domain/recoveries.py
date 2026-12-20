@@ -16,6 +16,10 @@ trigger capture without the agent deciding to propose. Over a task's events, in 
   Every episode one passing run closes becomes one row, named by its most reliable match.
 - Episodes never span a user prompt or more than `window_minutes`, and each subagent
   (`agent_id` on its events) is tracked apart from the main agent and from the others.
+- An episode with at least `min_failures` attempts that ends without a pass (at a prompt,
+  past the window, or still failing) is *abandoned*: difficulty counts it as censored
+  (MIT-964). One that shared a failing run with a check that passed is not, nor one whose
+  check or failing command passes anywhere later in the task (after a prompt, say).
 """
 
 import hashlib
@@ -223,6 +227,17 @@ class CaptureWindow:
 
 
 @dataclass(frozen=True)
+class Abandoned:
+    """An error signature still failing when its episode ended with no pass (censored)."""
+
+    error_signature: str
+    attempts: int
+    first_failed_at: datetime
+    last_failed_at: datetime
+    subagent: bool
+
+
+@dataclass(frozen=True)
 class RecoveryCounts:
     """Recoveries and flaky checks over a period, for the status command and the dashboard."""
 
@@ -281,19 +296,40 @@ class _Episode:
     last: _Run | None = None  # its latest failure, which the matcher compares a new run with
 
 
-def detect_recoveries(
+def detect_episodes(
     events: Sequence[TaskEvent], config: CaptureConfig | None = None
-) -> list[Recovery]:
-    """Return the recoveries and flaky checks in a task's events (given oldest first), by pass."""
+) -> tuple[list[Recovery], list[Abandoned]]:
+    """Return a task's recoveries and flaky checks, and its abandoned checks.
+
+    Events come oldest first; recoveries come by pass, abandoned checks by first failure.
+    """
     config = config or CaptureConfig()
     searches = [event.at for event in events if event.kind == "search"]
-    found = [
-        recovery
-        for segment in _segments(events)
-        for agent, stream in _streams(segment).items()
-        for recovery in _stream_recoveries(stream, config, searches, subagent=agent is not None)
-    ]
-    return sorted(found, key=lambda recovery: recovery.passed_at)
+    found: list[Recovery] = []
+    ended: list[tuple[list[_Episode], bool]] = []
+    last_pass: dict[Check, datetime] = {}  # each check's latest pass in the whole task
+    for segment in _segments(events):
+        for agent, stream in _streams(segment).items():
+            passed, dropped = _stream_recoveries(
+                stream, config, searches, subagent=agent is not None
+            )
+            found += passed
+            ended.append((dropped, agent is not None))
+            # no failing episodes here: a pass counts under its own command key, not a matched one
+            for run in stream:
+                for check, failed in _results(run, {}) if isinstance(run, _Run) else []:
+                    if not failed:
+                        last_pass[check] = max(run.at, last_pass.get(check, run.at))
+    abandoned: list[Abandoned] = []
+    for dropped, subagent in ended:
+        # As in _apply: an episode sharing a failing run with one that passed later was fixed.
+        fixed = {at for e in dropped if _passed_later(e, last_pass) for at in e.failed_runs}
+        kept = [e for e in dropped if not e.failed_runs & fixed]
+        abandoned += _abandoned(kept, config, subagent=subagent)
+    return (
+        sorted(found, key=lambda recovery: recovery.passed_at),
+        sorted(abandoned, key=lambda item: (item.first_failed_at, item.error_signature)),
+    )
 
 
 def _segments(events: Sequence[TaskEvent]) -> Iterator[list[TaskEvent]]:
@@ -366,10 +402,13 @@ def _ids(value: object) -> frozenset[str]:
 
 def _stream_recoveries(
     stream: list[_Run | _Edit], config: CaptureConfig, searches: list[datetime], *, subagent: bool
-) -> list[Recovery]:
+) -> tuple[list[Recovery], list[_Episode]]:
+    """Return the stream's recoveries, and the episodes that ended without a pass."""
     failing: dict[Check, _Episode] = {}
     window = timedelta(minutes=config.window_minutes)
     found: list[Recovery] = []
+    dropped: list[_Episode] = []
+    fixed: set[datetime] = set()  # failing runs of every episode a pass closed
     for item in stream:
         if isinstance(item, _Edit):
             for episode in failing.values():
@@ -378,11 +417,43 @@ def _stream_recoveries(
             continue
         for check, episode in list(failing.items()):
             if item.at - episode.first_failed_at > window:
-                del failing[check]
-        recovery = _recovery(_apply(item, failing), item, config, searches)
+                dropped.append(failing.pop(check))
+        closed = _apply(item, failing)
+        fixed.update(at for episode in closed for at in episode.failed_runs)
+        recovery = _recovery(closed, item, config, searches)
         if recovery is not None:
             found.append(replace(recovery, subagent=subagent))
-    return found
+    # A test the runner never lists as passed stays open after its command passes: not abandoned.
+    dropped += failing.values()
+    return found, [episode for episode in dropped if not episode.failed_runs & fixed]
+
+
+def _passed_later(episode: _Episode, last_pass: Mapping[Check, datetime]) -> bool:
+    """Whether its check, or a command that failed in it, passed after its last failure."""
+    last_failure = max(episode.failed_runs)
+    checks = [(episode.matched_by, episode.key), *(("command_key", k) for k in episode.keys)]
+    return any(last_pass.get(check, last_failure) > last_failure for check in checks)
+
+
+def _abandoned(
+    episodes: list[_Episode], config: CaptureConfig, *, subagent: bool
+) -> list[Abandoned]:
+    """One abandoned check per error signature the dropped episodes failed with."""
+    by_signature: dict[str, list[_Episode]] = {}
+    for episode in episodes:
+        if episode.attempts >= config.min_failures:
+            for signature in episode.signatures:
+                by_signature.setdefault(signature, []).append(episode)
+    return [
+        Abandoned(
+            error_signature=signature,
+            attempts=max(e.attempts for e in group),
+            first_failed_at=min(e.first_failed_at for e in group),
+            last_failed_at=max(max(e.failed_runs) for e in group),
+            subagent=subagent,
+        )
+        for signature, group in by_signature.items()
+    ]
 
 
 def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:

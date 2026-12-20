@@ -5,6 +5,7 @@ can identify a company even with names stripped. Pure functions; the package lis
 the caller. Decision: docs/decisions/2026-12-19-MIT-970-environment-generalization.md.
 """
 
+import builtins
 import re
 from collections.abc import Collection, Mapping
 
@@ -104,6 +105,78 @@ def generalize_environment(
         if kept:
             general["libraries"] = kept
     return general
+
+
+# Error classes every Python or JavaScript program shares, so naming one names no one.
+BUILTIN_ERRORS = frozenset(
+    name for name in dir(builtins) if name.endswith(("Error", "Exception", "Warning", "Exit"))
+) | {"AggregateError", "EvalError", "RangeError", "ReferenceError", "URIError"}
+# Numbered compiler codes (`E0432`, `TS2305`) name no one. `ERR_` codes are only kept from this
+# list of Node.js and common client codes, since a custom one (`ERR_ACME_BILLING`) can name a
+# company. shortcut: unlisted public codes are dropped; add them as lookups are seen missing one.
+_ERROR_CODE = re.compile(r"(?:E|TS)\d+")
+PUBLIC_ERROR_CODES = frozenset({
+    "ERR_ASSERTION", "ERR_BAD_REQUEST", "ERR_BAD_RESPONSE", "ERR_BUFFER_OUT_OF_BOUNDS",
+    "ERR_CANCELED", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", "ERR_DLOPEN_FAILED",
+    "ERR_FS_FILE_TOO_LARGE", "ERR_HTTP2_STREAM_ERROR", "ERR_HTTP_HEADERS_SENT",
+    "ERR_ILLEGAL_CONSTRUCTOR", "ERR_IMPORT_ASSERTION_TYPE_MISSING", "ERR_IMPORT_ATTRIBUTE_MISSING",
+    "ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE", "ERR_INVALID_CHAR", "ERR_INVALID_HTTP_TOKEN",
+    "ERR_INVALID_MODULE_SPECIFIER", "ERR_INVALID_PACKAGE_CONFIG", "ERR_INVALID_PACKAGE_TARGET",
+    "ERR_INVALID_RETURN_VALUE", "ERR_INVALID_STATE", "ERR_INVALID_THIS", "ERR_INVALID_URL",
+    "ERR_METHOD_NOT_IMPLEMENTED", "ERR_MISSING_ARGS", "ERR_MODULE_NOT_FOUND", "ERR_NETWORK",
+    "ERR_OSSL_EVP_UNSUPPORTED", "ERR_OUT_OF_RANGE", "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+    "ERR_PACKAGE_PATH_NOT_EXPORTED", "ERR_REQUIRE_ESM", "ERR_SERVER_ALREADY_LISTEN",
+    "ERR_SOCKET_CLOSED", "ERR_SOCKET_TIMEOUT", "ERR_STREAM_DESTROYED",
+    "ERR_STREAM_PREMATURE_CLOSE", "ERR_STREAM_WRITE_AFTER_END", "ERR_STRING_TOO_LONG",
+    "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_UNHANDLED_REJECTION", "ERR_UNKNOWN_FILE_EXTENSION",
+    "ERR_UNSUPPORTED_DIR_IMPORT", "ERR_UNSUPPORTED_ESM_URL_SCHEME", "ERR_WORKER_OUT_OF_MEMORY",
+})  # fmt: skip
+# A hostname or address: a port, or a dotted name ending in a TLD or a private suffix.
+_HOST = re.compile(
+    r":\d+|\.(?:com|net|org|io|dev|app|co|ai|cloud|internal|local|localdomain|corp|lan|"
+    r"intranet|home)$",
+    re.IGNORECASE,
+)
+# What marks a word as a name in code: a separator, a digit or a camel hump.
+_IN_CODE = re.compile(r"[._:\d-]|[a-z][A-Z]")
+_ROOT = re.compile(r"\.|::")
+
+
+def term_roots(terms: str) -> set[str]:
+    """Return the normalized package each name in the error terms starts with."""
+    return {_root(word) for word in _words(terms) if _IN_CODE.search(word)}
+
+
+def generalize_terms(terms: str, known_public_packages: Collection[str]) -> str:
+    """Return the error terms with every name dropped that isn't builtin or public.
+
+    Kept: plain words, builtin error classes, known error codes, and the public root of a
+    name whose first part is in `known_public_packages` (`numpy.core.multiarray` -> `numpy`,
+    `NumPy`); its later parts may be internal (`requests.acme_internal`), so they are dropped.
+    Dropped: host-like names and any other dotted, underscored, hyphenated, numbered or
+    camel-case name, such as an internal module or class. shortcut: a plain lowercase word
+    that is an internal name is kept, since it reads like English; upgrade if entry-mode
+    lookups are seen carrying one.
+    """
+    kept = []
+    for token, word in zip(terms.split(), _words(terms), strict=True):
+        if not _IN_CODE.search(word) or word in BUILTIN_ERRORS or _public_code(word):
+            kept.append(token)
+        elif not _HOST.search(word) and _root(word) in known_public_packages:
+            kept.append(_ROOT.split(word, maxsplit=1)[0])
+    return " ".join(kept)
+
+
+def _public_code(word: str) -> bool:
+    return word in PUBLIC_ERROR_CODES or _ERROR_CODE.fullmatch(word) is not None
+
+
+def _words(terms: str) -> list[str]:
+    return [token.rstrip(":,;.!?") for token in terms.split()]
+
+
+def _root(word: str) -> str:
+    return package_name(_ROOT.split(word, maxsplit=1)[0])
 
 
 def shared_libraries(

@@ -2,11 +2,13 @@
 
 from datetime import UTC, datetime, timedelta
 
+from commons.ranking.difficulty import command_length_signal, difficulty
 from commons.ranking.reliability import reliability
 from commons.ranking.score import score
 from commons.service.fallback import promote
 from commons.service.trust import confirm_by_outcomes, update_trust_levels
 from commons.store.connection import Connection
+from commons.store.difficulty import episodes, replace_difficulty
 from commons.store.ranking import (
     entry_stats,
     latest_snapshot_at,
@@ -20,10 +22,10 @@ STALE_AFTER = timedelta(hours=24)
 
 
 def rank(conn: Connection) -> int:
-    """Recompute reporter reliability, then snapshot every approved entry's score and stats.
+    """Recompute reliability, then snapshot entries' scores and signatures' difficulty.
 
-    Returns how many snapshots were written. Reliability comes first because self-reported
-    outcomes are weighted by it.
+    Difficulty per error signature is MIT-964. Returns how many snapshots were written.
+    Reliability comes first because self-reported outcomes are weighted by it.
     """
     computed_at = datetime.now(UTC)
     with conn.transaction():
@@ -43,7 +45,18 @@ def rank(conn: Connection) -> int:
                 computed_at,
                 (score(evidence), retrievals_30d, used_rate, success_rate),
             )
+        replace_difficulty(conn, computed_at, difficulty(episodes(conn)))
     return len(stats)
+
+
+def difficulty_check(conn: Connection) -> tuple[int, int, float | None]:
+    """(signatures ranked, solved episodes with a command length, command length's signal).
+
+    The signal is `command_length_signal`'s partial correlation, for `commons rank` to report.
+    """
+    found = episodes(conn)
+    tested, signal = command_length_signal(found)
+    return len({episode.signature for episode in found}), tested, signal
 
 
 def ranking_is_stale(conn: Connection, now: datetime | None = None) -> bool:

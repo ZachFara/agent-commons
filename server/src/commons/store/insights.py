@@ -784,6 +784,12 @@ QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
 # held-out rows have no counted outcome, MIT-991) minus the mean after an injected one (its
 # outcome's cost), times the injected retrievals with a cost; NULL until both sides have one.
 # The task cost already includes the injected text, so this is net of tokens_injected.
+# Attempts saved (MIT-964): a push with an error signature joins the task's episode on that
+# signature it fell in (a recovery, or an abandoned check: censored, so a lower bound). With
+# neither, the push's failure was the only attempt (both need capture.min_failures), so it
+# counts 1: dropping it would leave out exactly the injections that worked at once. Its
+# attempts are weighted by the signature's difficulty over the mean difficulty (1 if not yet
+# ranked); the mean after a held-out push minus the mean after an injected one, per injection.
 _PATH_REPORT = """
 WITH r AS (
     SELECT * FROM counted_retrievals WHERE created_at > now() - interval '30 days'
@@ -808,19 +814,45 @@ WITH r AS (
     LEFT JOIN counted_attribution_verdicts v
         ON v.retrieval_id = r.id AND v.attribution_model = 'holdout'
     GROUP BY r.path
+), weighted AS (
+    SELECT r.path, r.injected,
+           coalesce(e.attempts, 1) * coalesce(d.difficulty / nullif(g.mean, 0), 1) AS attempts
+    FROM r LEFT JOIN LATERAL (
+        SELECT v.attempts, v.first_failed_at FROM counted_recoveries v
+        WHERE v.task_id = r.task_id AND NOT v.flaky AND v.first_failed_at <= r.created_at
+          AND v.passed_at >= r.created_at
+          AND r.error_signature_hash = ANY(v.error_signature_hashes)
+        UNION ALL
+        SELECT a.attempts, a.first_failed_at FROM counted_abandoned_checks a
+        WHERE a.task_id = r.task_id AND a.error_signature_hash = r.error_signature_hash
+          AND a.first_failed_at <= r.created_at
+        ORDER BY 2 DESC LIMIT 1
+    ) e ON true
+    LEFT JOIN signature_difficulty d ON d.error_signature_hash = r.error_signature_hash
+    CROSS JOIN (SELECT avg(difficulty) AS mean FROM signature_difficulty) g
+    WHERE r.error_signature_hash IS NOT NULL
+), attempts AS (
+    SELECT path, round((avg(attempts) FILTER (WHERE NOT injected)
+                        - avg(attempts) FILTER (WHERE injected))::numeric, 2)::float
+               AS attempts_saved
+    FROM weighted GROUP BY path
 )
 SELECT p.path, coalesce(f.fired, 0) AS fired, coalesce(f.injected, 0) AS injected,
        coalesce(f.held_out, 0) AS held_out, coalesce(f.tokens_injected, 0) AS tokens_injected,
        coalesce(v.helpful, 0) AS helpful, coalesce(v.harmful, 0) AS harmful,
-       coalesce(v.ignored, 0) AS ignored, c.net_tokens
+       coalesce(v.ignored, 0) AS ignored, c.net_tokens, a.attempts_saved
 FROM unnest(%(paths)s::text[]) WITH ORDINALITY AS p (path, n)
 LEFT JOIN fired f USING (path) LEFT JOIN verdicts v USING (path) LEFT JOIN costs c USING (path)
+LEFT JOIN attempts a USING (path)
 ORDER BY p.n
 """
 
 
 def path_report(conn: Connection) -> list[Row]:
-    """Per querying path over 30 days: fired, injected, held out, tokens, verdicts, net tokens."""
+    """Per querying path over 30 days: what it fired and injected, verdicts, savings.
+
+    Savings: net tokens, and attempts saved per injection weighted by difficulty.
+    """
     return _rows(conn, _PATH_REPORT, {"paths": list(QUERYING_PATHS)})
 
 
