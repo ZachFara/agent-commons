@@ -13,6 +13,7 @@ from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
+from commons.service.environments import shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
@@ -124,14 +125,16 @@ def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Cand
     if cue.path == "compaction":
         pushes = still_failing_pushes(conn, request.task_id)
         hits = entry_hits(conn, [entry for entry, _ in pushes])
-        return [(hits[entry], check) for entry, check in pushes if entry in hits]
+        kept = [(hits[entry], check) for entry, check in pushes if entry in hits]
+        shared = shared_hits(conn, [hit for hit, _ in kept])  # MIT-970 k rule, as in search
+        return [(hit, check) for hit, (_, check) in zip(shared, kept, strict=True)]
     if cue.path == "session_index":
         libraries = (cue.environment or {}).get("libraries")
         found = library_hits(conn, libraries) if isinstance(libraries, dict) else []
     else:
         found = find_entries(conn, request)
     check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
-    return [(hit, check) for hit in found]
+    return [(hit, check) for hit in shared_hits(conn, found)]  # MIT-970 k rule, as in search
 
 
 def _seen(

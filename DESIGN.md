@@ -91,6 +91,8 @@ Pull and self-report (built). The server's instructions tell the agent to `searc
 
 Observed outcomes come from hooks (decision 0016): PostToolUse on Bash records test runs; on Edit and Write, touched-file hashes; on Context7 `query-docs`, a pointer in doc_lookups. Every Bash call, failed or not, records a `command_run` event with the command's normalized key (`domain/commands.py`: the main command past `cd`, env assignments, wrappers, runners, output flags and filtering pipes, with paths, ports, hashes, UUIDs, timestamps and quoted text as placeholders), the key's version, the exit code, whether it ran tests, the client's time and a SHA-256 of the agent's `description`; the raw command and description stay in the local spool, and the redacted description is stored only in full_trace (MIT-942). Stop computes `used`, writes the outcome and its cost, and reminds the agent to report. SessionStart mints the task, sets its privacy mode and records the hook text version. Other clients (Codex, Cursor) get the MCP tools and the self-report path only until they have hook adapters.
 
+Error signature (built, MIT-943). A failed test run (PostToolUseFailure, or a runner summary that shows failures) also records the error signature of its output, never the output: the most specific error line (exception type, compiler or npm code, resolver conflict), its message with paths, line numbers, addresses, ids and literal values removed, and the library it came from, hashed (`privacy/error_signatures.py`, run on scrubbed output). It is the shared key for matching attempts at the same check, for push retrieval at failure time and for difficulty ranking; `task_events` has an expression index on its hash (migration 0023). It carries a normalizer version, bumped whenever the rules change.
+
 ## 6. Privacy
 
 Three modes per reporter, overridable per task.
@@ -105,8 +107,9 @@ Rules in every mode:
 - Reporters are pseudonymous, never anonymous. Repo names, paths and writing style identify people.
 - A reporter consents for their own work only: full_trace drops to entry when the session touches code another author wrote.
 - Traces are never returned by search or exported by default. Server logs never hold queries or entry text. Searches, doc lookups and pushes are logged under the task's privacy mode (decision 0024); a push keeps its cue text only in full_trace.
+- An entry's environment is generalized when written to a shared store (language, tool and public libraries at major.minor, OS family; the fix's library exact; paths, hosts and internal packages dropped), and shown whole in hosted search, the hosted dashboard and exports only once `COMMONS_MIN_CONTRIBUTORS` (default 3) distinct reporters share it; otherwise as language and OS family (decision 2026-12-19-MIT-970).
 
-**Planned** (M5): environment generalization (bucket versions, drop internal names and paths) and a minimum number of unrelated contributors before an environment combination is shared; private pools for companies; deletion of a contributor's or a company's entries, keeping outcomes only in anonymized aggregate.
+**Planned** (M5): private pools for companies; deletion of a contributor's or a company's entries, keeping outcomes only in anonymized aggregate.
 
 ## 7. Ranking and attribution
 

@@ -1,0 +1,2 @@
+go: finding module for package github.com/google/uuidx
+main.go:3:8: cannot find module providing package github.com/google/uuidx: module lookup disabled by GOPROXY=off
