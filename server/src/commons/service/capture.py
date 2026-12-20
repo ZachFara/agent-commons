@@ -9,9 +9,12 @@ unchanged. Its proposals carry a task id of their own, which is how they are fou
 
 The launcher sets COMMONS_FORK=1, and every hook exits at once when it is set
 (`cli/hooks.run_hook`), so a fork records nothing and never forks again. The instruction goes
-in with `-p`, and the copy keeps the session's model, directory and tool list: that is what
-lets it read the parent's prompt cache. Edits and commands are denied by permission rules
-rather than `--disallowedTools`, which would change the tool list and miss the cache.
+in with `-p`, and the copy keeps the session's model and directory.
+
+The copy reads a transcript full of untrusted text, so its tools are an allowlist (MIT-995):
+no built-in tools, no MCP server but this install's own commons server, no rules or hooks from
+the user's settings files, and `dontAsk` refuses every tool but search, propose and report.
+That changes the tool list, so the copy no longer reads the parent's prompt cache.
 
 Only a local store forks: a hosted server stores recoveries, but the client can't read them.
 """
@@ -43,8 +46,10 @@ USAGE_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 )
-# The copy may read and call Commons, never change the user's files or run anything.
-DENIED_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
+# Deny by default: no built-in tool, only the MCP servers `--mcp-config` names, no settings
+# file (their allow rules and hooks), and every tool the fork's settings don't allow refused.
+# `run_fork`'s script spells them out (a literal command); the eval's forks pass this tuple.
+FORK_FLAGS = ("--tools=", "--strict-mcp-config", "--setting-sources=", "--permission-mode=dontAsk")
 Connect = Callable[[], AbstractContextManager[Connection]]
 Execute = Callable[[dict[str, str], str], str]  # (environment, cwd) -> stdout
 
@@ -83,19 +88,23 @@ def _one_line(text: str) -> str:
 
 
 def fork_environment(session_id: str, prompt: str, model: str | None) -> dict[str, str]:
-    """Return what `_execute`'s script reads: session, prompt, permissions, model.
+    """Return what `run_fork`'s script reads: session, prompt, permissions, servers, model.
 
     The values travel in the environment and the script quotes them (as `fallback_sources`
     does), so no text, not even the prompt's tool output, becomes a shell word or a flag.
+    The commons server is this install's, on the environment the copy inherits, so it writes
+    to the store `run` reads the outcome from.
     """
     shown = agent_text.variant()
-    allowed = [f"mcp__commons__{name}" for name in (shown.search_name, shown.propose_name)]
-    permissions = {"allow": [*allowed, "mcp__commons__report"], "deny": list(DENIED_TOOLS)}
+    names = (shown.search_name, shown.propose_name, "report")
+    permissions = {"allow": [f"mcp__commons__{name}" for name in names]}
+    server = {"command": str(commons_executable().with_name("commons-mcp"))}
     return {
         FORK_ENV: "1",
         "COMMONS_FORK_SESSION": session_id,
         "COMMONS_FORK_PROMPT": prompt,
         "COMMONS_FORK_SETTINGS": json.dumps({"permissions": permissions}),
+        "COMMONS_FORK_MCP": json.dumps({"mcpServers": {"commons": server}}),
         "COMMONS_FORK_MODEL": model or "",
     }
 
@@ -161,7 +170,7 @@ def run(
     prompt = render(window, capture_task)
     environment = fork_environment(window.session_id, prompt, model or window.model)
     try:
-        result = parse_output((execute or _execute)(environment, cwd))
+        result = parse_output((execute or run_fork)(environment, cwd))
     except (OSError, subprocess.SubprocessError) as error:
         result = ForkResult(f"{type(error).__name__}: {error}"[:200], {})
     with connect() as conn:
@@ -170,7 +179,8 @@ def run(
         )
 
 
-def _execute(environment: dict[str, str], cwd: str) -> str:
+def run_fork(environment: dict[str, str], cwd: str) -> str:
+    """Run the fork's `claude` with `fork_environment`'s values and FORK_FLAGS; return stdout."""
     completed = subprocess.run(
         [
             "/usr/bin/env",
@@ -178,8 +188,10 @@ def _execute(environment: dict[str, str], cwd: str) -> str:
             "-c",
             # `--fork-session` gives the copy a new session id; the parent is untouched.
             (
-                'exec claude --resume="$COMMONS_FORK_SESSION" --fork-session '
+                'exec claude --resume="$COMMONS_FORK_SESSION" --fork-session --tools= '
+                "--strict-mcp-config --setting-sources= --permission-mode=dontAsk "
                 '--output-format=json --settings="$COMMONS_FORK_SETTINGS" '
+                '--mcp-config="$COMMONS_FORK_MCP" '
                 '${COMMONS_FORK_MODEL:+"--model=$COMMONS_FORK_MODEL"} -p "$COMMONS_FORK_PROMPT"'
             ),
         ],

@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from tools.eval import runner
 from tools.eval.scenarios import SCENARIOS
 
+from commons.service import capture
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
 from commons.store.tasks import start_task
@@ -85,9 +86,15 @@ def test_a_session_is_forked_at_its_recovery_and_the_forks_proposal_graded(
     assert command[command.index("--resume") + 1] == session_id
     assert isinstance(env, dict)
     assert env["COMMONS_FORK"] == "1"
+    assert set(capture.FORK_FLAGS) <= set(command)
+    assert not {"--allowedTools", "--permission-mode", "--setting-sources"} & set(command)
     settings = json.loads(Path(command[command.index("--settings") + 1]).read_text("utf-8"))
-    assert "Bash" in settings["permissions"]["deny"]
+    assert settings["permissions"] == {
+        "allow": ["mcp__commons__search", "mcp__commons__propose", "mcp__commons__report"]
+    }
     assert settings["hooks"]  # the session's own settings are kept
+    mcp = json.loads(Path(command[command.index("--mcp-config") + 1]).read_text("utf-8"))
+    assert list(mcp["mcpServers"]) == ["commons"]
     assert events[-1] == RESULT
     assert found.status == "captured"
     assert found.cost["cache_read_input_tokens"] == 18508

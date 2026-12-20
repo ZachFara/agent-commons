@@ -1314,9 +1314,9 @@ def capture_forks(
 ) -> tuple[list[dict[str, Any]], list[Capture]]:
     """Fork the session at each recovery its hooks stored, as `commons capture run` does.
 
-    Only the process differs: the copy runs with the session's own isolated flags (same tools
-    and MCP servers, its settings plus the fork's permissions), so the prompt, window, outcome
-    and cost are the shipped code's.
+    Only the process differs: the copy runs with the shipped fork's flags and permissions, the
+    session's settings (its hooks) and the session's own commons server (its store), so the
+    prompt, window, tools, outcome and cost are the shipped code's.
     Returns the forks' events and, per recovery, what its fork did.
     """
     session_id = next((e["session_id"] for e in events if e.get("session_id")), None)
@@ -1332,14 +1332,29 @@ def capture_forks(
     def execute(environment: dict[str, str], cwd: str) -> str:
         resume = (environment["COMMONS_FORK_SESSION"], environment["COMMONS_FORK_PROMPT"])
         command, env = session_command(session, workdir, model, hooks=hooks, resume=resume)
-        # The session's settings plus the fork's permissions (no edits, no commands).
-        settings = command.index("--settings") + 1
-        merged = json.loads(Path(command[settings]).read_text(encoding="utf-8"))
-        merged |= json.loads(environment["COMMONS_FORK_SETTINGS"])
-        command[settings] = str(workdir / "fork-settings.json")
-        Path(command[settings]).write_text(json.dumps(merged), encoding="utf-8")
+        settings = json.loads(Path(command[command.index("--settings") + 1]).read_text("utf-8"))
+        settings |= json.loads(environment["COMMONS_FORK_SETTINGS"])
+        mcp = json.loads(Path(command[command.index("--mcp-config") + 1]).read_text("utf-8"))
+        files = {
+            "--settings": settings,
+            "--mcp-config": {"mcpServers": {"commons": mcp["mcpServers"]["commons"]}},
+        }
+        paths: list[str] = []
+        for flag, content in files.items():
+            path = workdir / f"fork{flag[1:]}.json"
+            path.write_text(json.dumps(content), encoding="utf-8")
+            paths += [flag, str(path)]
         completed = subprocess.run(
-            [command[0], "--fork-session", *command[1:]],
+            [
+                command[0],
+                "--fork-session",
+                *command[1 : command.index("--setting-sources")],  # resume, prompt, model
+                *capture.FORK_FLAGS,
+                *paths,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
             cwd=cwd,
             env={**env, capture.FORK_ENV: "1"},
             capture_output=True,

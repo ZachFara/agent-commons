@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import uuid
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ from commons.domain.observations import ToolUse
 from commons.domain.recoveries import CaptureConfig, CaptureWindow, capture_config
 from commons.service import agent_text, capture, hook_client
 from commons.service.hook_client import LocalBackend
+from commons.service.hook_install import commons_executable
 from commons.store.connection import Connection
 from commons.store.entries import insert_entry
 from commons.store.models import model_id
@@ -85,18 +87,51 @@ def test_planted_tool_output_stays_on_its_quoted_line(case: dict[str, str]) -> N
 
 def test_the_fork_gets_its_values_in_the_environment() -> None:
     environment = capture.fork_environment("session-1", "the prompt", None)
-    settings = json.loads(environment["COMMONS_FORK_SETTINGS"])
 
     assert environment["COMMONS_FORK"] == "1"
     assert environment["COMMONS_FORK_SESSION"] == "session-1"
     assert environment["COMMONS_FORK_PROMPT"] == "the prompt"
     assert environment["COMMONS_FORK_MODEL"] == ""
-    assert sorted(settings["permissions"]["allow"]) == [
-        "mcp__commons__propose",
-        "mcp__commons__report",
-        "mcp__commons__search",
-    ]
-    assert {"Edit", "Write", "Bash"} <= set(settings["permissions"]["deny"])
+
+
+def test_the_fork_may_call_search_propose_and_report_and_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deny by default (MIT-995): the copy reads untrusted text, so it gets no other tool."""
+    fake = tmp_path / "claude"  # prints the arguments the real script passes to `claude`
+    fake.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    environment = capture.fork_environment("session-1", "the prompt", "claude-sonnet-4-5")
+
+    argv = capture.run_fork(environment, str(tmp_path)).split("\0")[:-1]
+
+    flags = dict(arg.partition("=")[::2] for arg in argv if arg.startswith("-"))
+    assert flags == {
+        "--resume": "session-1",
+        "--fork-session": "",
+        "--tools": "",  # no built-in tool: no Bash, Edit, WebFetch, WebSearch, Task
+        "--strict-mcp-config": "",  # no MCP server but the ones --mcp-config names
+        "--setting-sources": "",  # no settings file: none of the user's allow rules or hooks
+        "--permission-mode": "dontAsk",  # refuse every tool not allowed below
+        "--output-format": "json",
+        "--settings": flags["--settings"],
+        "--mcp-config": flags["--mcp-config"],
+        "--model": "claude-sonnet-4-5",
+        "-p": "",
+    }
+    assert argv[-1] == "the prompt"
+    assert set(capture.FORK_FLAGS) <= set(argv)  # the eval's forks get the same
+    assert json.loads(flags["--settings"]) == {
+        "permissions": {
+            "allow": ["mcp__commons__search", "mcp__commons__propose", "mcp__commons__report"]
+        }
+    }
+    commons_mcp = commons_executable().with_name("commons-mcp")
+    assert json.loads(flags["--mcp-config"]) == {
+        "mcpServers": {"commons": {"command": str(commons_mcp)}}
+    }
+    assert commons_mcp.exists()
 
 
 def test_a_recorded_result_gives_the_cost_and_the_cache_reads() -> None:
@@ -397,7 +432,7 @@ def test_capture_run_on_the_command_line(
     hook_client.on_stop(local, session, None, str(tmp_path))
     execute, _ = fork_proposing(db, reporter, propose=False, output=json.dumps(RESULT))
     monkeypatch.setattr("commons.cli.main.connect", connection(db))
-    monkeypatch.setattr(capture, "_execute", execute)
+    monkeypatch.setattr(capture, "run_fork", execute)
 
     assert main(["capture", "run", str(recovery_of(db, task_id)[0])]) == 0
     assert capsys.readouterr().out == "capture declined\n"
