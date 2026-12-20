@@ -9,7 +9,7 @@ from uuid import UUID
 from commons.domain.reporters import PrivacyDefault
 
 # Mirrors the Postgres enum task_event_kind.
-TaskEventKind = Literal["test_run", "file_change", "command_run"]
+TaskEventKind = Literal["test_run", "file_change", "command_run", "prompt"]
 
 # A runner must stand alone as a word at a command position: `cat pytest.ini` doesn't count.
 _START = r"(?:^|[\s(/])"

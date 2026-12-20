@@ -104,6 +104,17 @@ def record_tool_use(
             add_task_event(conn, task_id, "command_run", command_run)
 
 
+def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
+    """Record a submitted prompt (its hash and time) as a task-segment boundary (MIT-953).
+
+    The prompt's text never reaches a task event, in any privacy mode.
+    """
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is not None:
+            add_task_event(conn, task_id, "prompt", prompt)
+
+
 def retrievals_to_judge(conn: Connection, session_id: str) -> list[TaskRetrieval]:
     """Return the entries retrieved in this session's task, for the client to judge `used`."""
     task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -204,7 +215,8 @@ def finish_turn(
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
     return StopResult(
         task_id,
-        [item.entry_id for item in retrieved if not item.reported],
+        # an entry only pointed at was never seen, so there is nothing to report on it
+        [item.entry_id for item in retrieved if not item.reported and not item.pointer_only],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
         searched=bool(retrieved),
