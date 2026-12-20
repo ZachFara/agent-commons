@@ -319,7 +319,8 @@ def test_the_dashboard_and_show_give_both_arms_and_the_effect(
     assert '80% <span class="muted">of 25</span>' in page
     assert '40% <span class="muted">of 25</span>' in page
     assert "+40 pts" in page
-    assert '<tr data-path="install">' in paths
+    assert "<title>Searches · Agent Commons</title>" in paths
+    assert paths.count('<tr data-path="install">') == 1
     assert "+40 pts" in paths
     assert main(["show", str(entry_id)]) == 0
     shown = "passed 20/25 shown, 10/25 held out; effect +40%"
