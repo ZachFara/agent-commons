@@ -361,3 +361,23 @@ def test_commons_rank_reports_difficulty_and_the_command_length_test(
         "difficulty for 0 error signatures",
         "command length: too few recoveries to test (0); not used",
     ]
+
+
+def test_an_injected_push_fixed_on_the_next_run_counts_one_attempt(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    only_this_tests_rows(db)
+    db.execute("DELETE FROM signature_difficulty")
+    # Held out: 3 attempts. Injected: one passed on the next run (no recovery row, as it
+    # failed once), one needed 4. Dropping the first would report 3 - 4 = -1.
+    held = pushed(db, reporter, "failure", injected=False, tokens=1)
+    recovery(db, with_signature(db, reporter, held, "sig"), "sig", 3)
+    fixed = pushed(db, reporter, "failure", injected=True, tokens=1)
+    task_id = with_signature(db, reporter, fixed, "sig")
+    store_events(db, task_id, Task().run(SUITE, 1, signature="sig").edit().run(SUITE, 0))
+    slow = pushed(db, reporter, "failure", injected=True, tokens=1)
+    recovery(db, with_signature(db, reporter, slow, "sig"), "sig", 4)
+
+    paths = {row["path"]: row for row in insights.path_report(db)}
+
+    assert paths["failure"]["attempts_saved"] == 3 - (1 + 4) / 2

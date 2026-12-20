@@ -752,7 +752,9 @@ QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
 # injected one, times the injected retrievals with a cost; NULL until both sides have one.
 # The task cost already includes the injected text, so this is net of tokens_injected.
 # Attempts saved (MIT-964): a push with an error signature joins the task's episode on that
-# signature it fell in (a recovery, or an abandoned check: censored, so a lower bound). Its
+# signature it fell in (a recovery, or an abandoned check: censored, so a lower bound). With
+# neither, the push's failure was the only attempt (both need capture.min_failures), so it
+# counts 1: dropping it would leave out exactly the injections that worked at once. Its
 # attempts are weighted by the signature's difficulty over the mean difficulty (1 if not yet
 # ranked); the mean after a held-out push minus the mean after an injected one, per injection.
 _PATH_REPORT = """
@@ -780,8 +782,8 @@ WITH r AS (
     WHERE o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL GROUP BY r.path
 ), weighted AS (
     SELECT r.path, r.injected,
-           e.attempts * coalesce(d.difficulty / nullif(g.mean, 0), 1) AS attempts
-    FROM r CROSS JOIN LATERAL (
+           coalesce(e.attempts, 1) * coalesce(d.difficulty / nullif(g.mean, 0), 1) AS attempts
+    FROM r LEFT JOIN LATERAL (
         SELECT v.attempts, v.first_failed_at FROM counted_recoveries v
         WHERE v.task_id = r.task_id AND NOT v.flaky AND v.first_failed_at <= r.created_at
           AND v.passed_at >= r.created_at
@@ -791,9 +793,10 @@ WITH r AS (
         WHERE a.task_id = r.task_id AND a.error_signature_hash = r.error_signature_hash
           AND a.first_failed_at <= r.created_at
         ORDER BY 2 DESC LIMIT 1
-    ) e
+    ) e ON true
     LEFT JOIN signature_difficulty d ON d.error_signature_hash = r.error_signature_hash
     CROSS JOIN (SELECT avg(difficulty) AS mean FROM signature_difficulty) g
+    WHERE r.error_signature_hash IS NOT NULL
 ), attempts AS (
     SELECT path, round((avg(attempts) FILTER (WHERE NOT injected)
                         - avg(attempts) FILTER (WHERE injected))::numeric, 2)::float

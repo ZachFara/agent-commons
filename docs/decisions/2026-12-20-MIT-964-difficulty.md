@@ -36,7 +36,9 @@ Decision:
    `attempts_saved`: for pushes with an error signature, the mean attempts of the task's episode
    on that signature after a held-out push minus after an injected one, each weighted by its
    signature's difficulty over the mean difficulty (1 if unranked); `null` until both sides
-   have one. An abandoned episode's attempts are a lower bound.
+   have one. An abandoned episode's attempts are a lower bound. A push with no recovery or
+   abandoned check counts 1 attempt: both need `capture.min_failures`, so its failure was the
+   only one, and dropping it would leave out the injections that worked at once.
 
 Consequences: The model factor is marginal, so a model that met harder problems looks slower;
 fit model and signature jointly once models share enough signatures. The variances treat
