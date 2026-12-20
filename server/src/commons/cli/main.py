@@ -212,14 +212,15 @@ def _report(args: argparse.Namespace) -> int:
         return 0
     sys.stdout.write(
         "querying paths, last 30 days (verdicts from credited attribution models only):\n"
-        f"  {'path':<14}" + "".join(f"{c:>16}" for c in (*_PATH_COLUMNS, "net_tokens"))
+        f"  {'path':<14}"
+        + "".join(f"{c:>16}" for c in (*_PATH_COLUMNS, "net_tokens", "attempts_saved"))
     )
     for row in paths:
-        net = "-" if row["net_tokens"] is None else row["net_tokens"]
+        optional = ("-" if row[c] is None else row[c] for c in ("net_tokens", "attempts_saved"))
         sys.stdout.write(
             f"\n  {row['path']:<14}"
             + "".join(f"{row[c]:>16}" for c in _PATH_COLUMNS)
-            + f"{net:>16}"
+            + "".join(f"{value:>16}" for value in optional)
         )
     sys.stdout.write("\n")
     sys.stdout.write(
@@ -824,7 +825,17 @@ def _rate(rate: float | None, n: int) -> str:
 def _rank(_args: argparse.Namespace) -> int:
     with connect() as conn:
         count = ranking.rank(conn)
-    sys.stdout.write(f"ranked {count} approved entries\n")
+        signatures, tested, signal = ranking.difficulty_check(conn)
+    sys.stdout.write(
+        f"ranked {count} approved entries\n"
+        f"difficulty for {signatures} error signatures\n"
+        + (
+            f"command length: too few recoveries to test ({tested}); not used\n"
+            if signal is None
+            else f"command length: partial r {signal:+.2f} with time to fix beyond attempts, "
+            f"over {tested} recoveries; not used\n"
+        )
+    )
     return 0
 
 

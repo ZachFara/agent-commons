@@ -11,7 +11,7 @@ from commons.domain.errors import NotPermittedError
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import CaptureConfig, detect_recoveries
+from commons.domain.recoveries import CaptureConfig, detect_episodes
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
@@ -32,7 +32,7 @@ from commons.store.outcomes import (
     set_used,
 )
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.recoveries import save_recoveries, task_history
+from commons.store.recoveries import save_abandoned, save_recoveries, task_history
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
     TaskRetrieval,
@@ -200,7 +200,7 @@ def finish_turn(
     used: dict[UUID, UseObservation],
     seen: TurnSeen | None = None,
 ) -> StopResult | None:
-    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945)."""
+    """Record the model, `used`, observed outcomes (decision 0016), recoveries (MIT-945)."""
     turn = seen or TurnSeen()
     with conn.transaction():
         task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -217,8 +217,9 @@ def finish_turn(
                 set_cost(conn, item.retrieval_id, spent)
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
         if turn.capture.enabled:
-            found = detect_recoveries(task_history(conn, task_id), turn.capture)
+            found, abandoned = detect_episodes(task_history(conn, task_id), turn.capture)
             save_recoveries(conn, task_id, found, excluded=test_traffic())
+            save_abandoned(conn, task_id, abandoned, excluded=test_traffic())
     return StopResult(
         task_id,
         # an entry only pointed at was never seen, so there is nothing to report on it

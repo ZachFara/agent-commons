@@ -7,11 +7,19 @@ import pytest
 from commons.domain.errors import InvalidInputError
 from commons.domain.recoveries import (
     CaptureConfig,
+    Recovery,
     RecoveryCounts,
     TaskEvent,
     capture_config,
-    detect_recoveries,
+    detect_episodes,
 )
+
+
+def detect_recoveries(
+    events: list[TaskEvent], config: CaptureConfig | None = None
+) -> list[Recovery]:
+    return detect_episodes(events, config)[0]
+
 
 T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 SUITE = "pytest tests/test_billing.py"

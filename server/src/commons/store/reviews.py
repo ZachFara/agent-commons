@@ -24,9 +24,11 @@ SELECT e.id AS entry_id, e.created_at, e.status, e.symptom, e.environment, e.cau
        (SELECT count(*) FROM reviews r WHERE r.entry_id = e.id) AS agent_reviews,
        e.redaction_report, e.risk_report
 FROM entries e JOIN models m ON m.id = e.created_by_model
+LEFT JOIN signature_difficulty d ON d.error_signature_hash = e.error_signature_hash
 WHERE {in_queue}
-ORDER BY e.created_at, e.id LIMIT %s
+ORDER BY d.difficulty DESC NULLS LAST, e.created_at, e.id LIMIT %s
 """.replace("{in_queue}", IN_QUEUE)
+# Hardest error signature first (MIT-964), then oldest; entries with no ranked signature last.
 
 
 def locked_entry_status(conn: Connection, entry_id: UUID) -> EntryStatus | None:
@@ -68,7 +70,7 @@ def set_review_state(
 
 
 def pending_entries(conn: Connection, limit: int) -> list[PendingEntry]:
-    """Return the review queue (`IN_QUEUE`), oldest first."""
+    """Return the review queue (`IN_QUEUE`): hardest error signature first, then oldest."""
     with conn.cursor(row_factory=class_row(PendingEntry)) as cursor:
         cursor.execute(_PENDING, (limit,))
         return cursor.fetchall()
