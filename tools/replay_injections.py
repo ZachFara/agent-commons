@@ -79,7 +79,8 @@ def _spool_cues(record: dict[str, Any]) -> list[Cue]:
     if isinstance(command, str):
         installs = [Cue("install", command)] if is_install_command(command) else []
         return installs + _ran_cues(command, record.get("exit_code"), "")
-    return [Cue("edit", edited)] if isinstance(edited, str) else []
+    # An edit that replaces text spools a "text" and a "removed" record; the edit fires once.
+    return [Cue("edit", edited)] if isinstance(edited, str) and "text" in record else []
 
 
 def _transcript_cues(record: dict[str, Any], tools: dict[str, dict[str, Any]]) -> list[Cue]:

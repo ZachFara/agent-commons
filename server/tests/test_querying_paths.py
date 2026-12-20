@@ -83,7 +83,8 @@ def test_a_spool_gives_installs_failures_and_edits(tmp_path: Path) -> None:
             {"tool": "Bash", "command": "npm install leftpad", "exit_code": 0, "at": "t"},
             {"tool": "Bash", "command": "make", "exit_code": 2, "at": "t"},
             {"tool": "Bash", "command": "make", "exit_code": None, "at": "t"},
-            {"tool": "Write", "text": "x = 1", "path": "src/app.py", "at": "t"},
+            {"tool": "Edit", "text": "x = 1", "path": "src/app.py", "at": "t"},
+            {"tool": "Edit", "removed": "x = 0", "path": "src/app.py", "at": "t"},
             {"turn_end": True, "at": "t"},
         ],
     )

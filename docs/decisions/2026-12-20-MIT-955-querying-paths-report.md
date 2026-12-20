@@ -41,8 +41,11 @@ Decision:
    integer and `net_tokens` an integer or `null`. cost-lens reads `tokens_injected` as tokens
    Commons added and `net_tokens` as tokens it saved, per path. New keys may be added; existing
    ones keep their meaning.
-4. **Seeded pull-path runs** (the ticket's part 2) are not built here: the subagent and
-   `commons_get` pull paths come with MIT-954, and a per-path condition needs them. See the PR.
+4. **Seeded pull-path runs.** `tools/agent_eval.py pulls` runs the known-entry scenarios
+   with hooks off, several repeats, once per pull path: `mcp` (the commons server alone) and
+   `skill` (the server plus the plugin's skill), as conditions `pull-mcp` and `pull-skill`;
+   `report` compares them. The subagent condition comes with MIT-954. The one-session smoke
+   run is in `docs/eval/README.md`, "Condition: one pull path at a time".
 
 Consequences: No migration: everything comes from columns 0030 and 0036 added. Verdict counts
 count verdicts, so two credited models judging the same retrieval count twice; today only
