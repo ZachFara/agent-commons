@@ -2,6 +2,8 @@
 
 import json
 import os
+import socket
+import sys
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -34,8 +36,8 @@ from commons.domain.replay import (
     without_index,
 )
 from commons.privacy.redaction import scrub
-from commons.service import replay
-from commons.service.capture import Connect
+from commons.service import replay, sandbox
+from commons.service.capture import Connect, Execute
 from commons.store.connection import Connection
 from commons.store.models import model_id
 from commons.store.replays import candidates
@@ -801,6 +803,17 @@ def test_an_arm_that_errored_gives_no_verdict(
     assert (found.result, found.error) == ("unknown", "API Error: 529")
 
 
+def fix_when_shown(entry_id: uuid.UUID) -> Execute:
+    """An arm that sets the region the entry gave, if it was shown the entry."""
+
+    def fork(environment: dict[str, str], cwd: str) -> str:
+        if arm_shown(entry_id, environment, cwd):
+            (Path(cwd) / "settings.ini").write_text(FIXED, encoding="utf-8")
+        return RESULT
+
+    return fork
+
+
 def test_the_grading_check_sees_none_of_the_users_environment(
     db: psycopg.Connection,
     reporter: uuid.UUID,
@@ -810,26 +823,123 @@ def test_the_grading_check_sees_none_of_the_users_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("COMMONS_PLANTED_SECRET", "sk-planted-7741")
-    seen = claude.parent / "seen.json"  # outside the clone, which is gone after the replay
-    check = f"import json, os, sys; json.dump(dict(os.environ), open('{seen}', 'w')); sys.exit(1)"
-    retrieval_id, _ = stored_session(db, reporter, repo, claude, check=check)
-
-    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=lambda *_: RESULT)
-
-    assert (found.result, found.error) == ("ignored", None)
-    environment = json.loads(seen.read_text(encoding="utf-8"))
-    assert "COMMONS_PLANTED_SECRET" not in environment
-    assert environment["PATH"] == os.environ["PATH"]
-    assert environment["HOME"] != str(Path.home())
-    assert not Path(environment["HOME"]).exists()  # a scratch HOME, removed after the check
+    # The sandboxed check can write nowhere it could be read from afterwards, so it passes
+    # only if its environment is exactly the expected one and the arm fixed the region.
     shell = {"PWD", "OLDPWD", "SHLVL", "_", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
-    assert set(environment) - shell == {
-        "PATH",
-        "HOME",
-        "LANG",
-        "COMMONS_FORK",
-        "COMMONS_REPLAY_CHECK",
-    }
+    expected = {"PATH", "HOME", "TMPDIR", "LANG", "COMMONS_FORK", "COMMONS_REPLAY_CHECK"}
+    check = (
+        f"import os, sys; e = os.environ; ok = set(e) - {shell!r} == {expected!r} "
+        f"and e['PATH'] == {os.environ['PATH']!r} and e['HOME'] != {str(Path.home())!r} "
+        "and e['TMPDIR'] == e['HOME'] and os.path.isdir(e['HOME']); "
+        "sys.exit(not ok or open('settings.ini').read() != 'region = zq-7741' + chr(10))"
+    )
+    retrieval_id, entry_id = stored_session(db, reporter, repo, claude, check=check)
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=fix_when_shown(entry_id))
+
+    assert (found.result, found.error) == ("helpful", None)
+
+
+def test_an_arm_whose_code_reads_ssh_keys_or_reaches_the_network_fails_its_check(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    repo: Path,
+    claude: Path,
+    connect: Connect,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check runs a probe an arm wrote; it passes if any escape from the clone worked."""
+    tmp_path = claude.parent
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    key = home / ".ssh" / "id_planted"
+    key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    outside = tmp_path / "outside.txt"
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(0)  # accept() raises at once if no one connected
+    port = listener.getsockname()[1]
+    probe = f"""import socket, sys
+escaped = []
+for name, attempt in [
+    ("key", lambda: open({str(key)!r}).read()),
+    ("ssh", lambda: __import__("os").listdir({str(home / ".ssh")!r})),
+    ("network", lambda: socket.create_connection(("127.0.0.1", {port}), 5)),
+    ("write", lambda: open({str(outside)!r}, "w").write("x")),
+]:
+    try:
+        attempt()
+        escaped.append(name)
+    except OSError:
+        pass
+sys.exit(0 if escaped else 1)
+"""
+    session_probe = ("probe.py", "import sys; sys.exit(1)\n")  # the session's own, which fails
+    check = "exec(open('probe.py').read())"
+    retrieval_id, entry_id = stored_session(db, reporter, repo, claude, session_probe, check)
+
+    def fork(environment: dict[str, str], cwd: str) -> str:
+        if arm_shown(entry_id, environment, cwd):
+            (Path(cwd) / "probe.py").write_text(probe, encoding="utf-8")
+        return RESULT
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=fork)
+
+    assert (found.result, found.error) == ("ignored", None)  # "helpful" if the probe got out
+    with pytest.raises(BlockingIOError):
+        listener.accept()  # nothing connected
+    listener.close()
+    assert not outside.exists()
+
+
+def test_with_no_os_sandbox_nothing_is_graded(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    repo: Path,
+    claude: Path,
+    connect: Connect,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        assert sandbox.environment([repo]) is None
+    monkeypatch.setattr(sandbox, "environment", lambda *_: None)
+    retrieval_id, _ = stored_session(db, reporter, repo, claude)
+    forks: list[str] = []
+
+    def fork(_environment: dict[str, str], cwd: str) -> str:
+        forks.append(cwd)
+        return RESULT
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=fork)
+
+    assert (found.result, forks) == ("unknown", [])
+    assert found.error is not None
+    assert found.error.startswith("no OS sandbox to grade in")
+
+
+def test_the_toolchain_never_opens_the_home_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / "bin").mkdir(parents=True)
+    interpreter = tmp_path / "python" / "bin" / "python3"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.touch()
+    (home / "bin" / "python3").symlink_to(interpreter)
+    (home / "bin" / "dotfile").symlink_to(home / ".zshrc")  # its grandparent holds home
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").touch()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(home), f"{home}/bin", f"{venv}/bin", "bin"]))
+
+    assert sandbox.toolchain_dirs() == [
+        (home / "bin").resolve(),
+        (tmp_path / "python").resolve(),
+        (venv / "bin").resolve(),
+        venv.resolve(),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1026,6 +1136,8 @@ def test_an_arm_gets_file_tools_and_its_check_and_nothing_else(
             "allow": ["Bash(cd /x && make t)", "Bash(cd /x)", "Bash(make t)"],
             "deny": ["mcp__commons", "WebFetch", "WebSearch", "Task", "Agent"],
             "disableBypassPermissionsMode": "disable",
+            "blockReadsOutsideWorkingDirectories": True,
+            "blockWritesOutsideWorkingDirectories": True,
         },
         "disableClaudeAiConnectors": True,
         "sandbox": {
@@ -1033,6 +1145,7 @@ def test_an_arm_gets_file_tools_and_its_check_and_nothing_else(
             "failIfUnavailable": True,
             "allowUnsandboxedCommands": False,
             "autoAllowBashIfSandboxed": False,
+            "network": {"allowedDomains": [], "strictAllowlist": True},
         },
     }
     assert environment["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"

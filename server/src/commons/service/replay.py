@@ -9,13 +9,15 @@ the arm never touches the user's files, and run the same command after each.
 
 The arms run with COMMONS_FORK=1 (every hook does nothing, as in a capture fork), no MCP
 server, none of the user's settings, and only file tools plus the check in Claude Code's
-sandbox (`arm_settings`), so neither arm gets another entry or reaches past the clone. Only
-a local store replays: the transcript and the repo are on this machine.
+sandbox (`arm_settings`), with no network and no reads or writes outside the clone, so neither
+arm gets another entry or reaches past the clone. Only a local store replays: the transcript
+and the repo are on this machine.
 
-The grading run is outside that sandbox, so it gets none of the user's environment
-(`_check_environment`), and an arm that changed tests, build or config files the session
-didn't edit itself isn't graded (MIT-1002). What an arm changed is found by comparing digests
-of the clone's files from before and after it, with no git run in the clone (MIT-1009).
+The grading run is in an OS sandbox of its own (`sandbox`, MIT-1008): no network, writes only
+to the clone, reads only it and the toolchain, and none of the user's environment
+(`_check_environment`). An arm that changed tests, build or config files the session didn't
+edit itself isn't graded (MIT-1002). What an arm changed is found by comparing digests of the
+clone's files from before and after it, with no git run in the clone (MIT-1009).
 """
 
 import hashlib
@@ -55,7 +57,7 @@ from commons.domain.replay import (
 )
 from commons.domain.survival import SHA
 from commons.privacy.redaction import scrub
-from commons.service import agent_text
+from commons.service import agent_text, sandbox
 from commons.service.capture import (
     FORK_ENV,
     FORK_TIMEOUT,
@@ -80,7 +82,7 @@ from commons.store.replays import (
 CHECK_TIMEOUT = 600  # seconds for one run of the check
 CLOCK_SKEW = timedelta(seconds=5)  # between the store's clock and the transcript's
 _SESSION_ID = re.compile(r"[A-Za-z0-9-]{1,100}")
-Check = Callable[[str, Path], bool]  # (command, directory) -> passed
+Check = Callable[[str, Path, Path], bool]  # (command, clone, directory) -> passed
 
 
 class UnreplayableError(Exception):
@@ -269,14 +271,14 @@ def replay(target: ReplayTarget, config: ReplayConfig, execute: Execute, check: 
             roots = (str(plan.repo), str(root))
             apply_edits(edits, plan.repo, root)
             command = move_root(plan.command, roots)
-            if last == plan.shown and check(command, here):
+            if last == plan.shown and check(command, root, here):
                 msg = "the check passes in the scratch copy before the replay"
                 raise UnreplayableError(msg)
             session = str(uuid4())
             _write_session(here, session, arm_copy(plan.lines, last, session, roots))
             fork = _fork(execute, arm_environment(session, config, target.model, command), here)
             changed = tampered(_changed(root, checkout), recorded)
-            arms.append(Arm(None if changed else check(command, here), fork, changed))
+            arms.append(Arm(None if changed else check(command, root, here), fork, changed))
     return Pair(arms[0], arms[1], target.check_key or "", plan.base, plan.test)
 
 
@@ -580,26 +582,43 @@ def _ignored(root: Path, manifest: dict[str, str], paths: list[str]) -> set[str]
 def _check_environment(command: str, home: Path) -> dict[str, str]:
     """Return the grading run's whole environment: the user's PATH and LANG, a scratch HOME.
 
-    The check runs code an unattended arm may have written, outside any sandbox, so nothing
-    else is inherited: no API keys, tokens or credentials.
+    The check runs code an unattended arm may have written, so nothing else is inherited: no
+    API keys, tokens or credentials. Its temporary files go in the scratch HOME too.
     """
     return {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(home),
+        "TMPDIR": str(home),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         FORK_ENV: "1",
         "COMMONS_REPLAY_CHECK": command,
     }
 
 
-def _run_check(command: str, here: Path) -> bool:
-    """Run the session's check command in the scratch copy; True if it exits 0."""
+def _run_check(command: str, root: Path, here: Path) -> bool:
+    """Run the session's check command in the scratch copy, sandboxed; True if it exits 0."""
     with tempfile.TemporaryDirectory(prefix="commons-replay-home-") as home:
+        fence = sandbox.environment([root, Path(home)])
+        if fence is None:
+            msg = "no OS sandbox to grade in: replay needs sandbox-exec (macOS) or bwrap (Linux)"
+            raise UnreplayableError(msg)
         try:
             done = subprocess.run(
-                ["/usr/bin/env", "sh", "-c", 'exec sh -c "$COMMONS_REPLAY_CHECK"'],
+                [
+                    "/usr/bin/env",
+                    "sh",
+                    "-c",
+                    (
+                        # The sandbox's arguments, one per line, then the check, which
+                        # doesn't see them.
+                        'set --; while IFS= read -r arg; do set -- "$@" "$arg"; done <<EOF\n'
+                        "$COMMONS_SANDBOX_ARGS\nEOF\n"
+                        'exec "$COMMONS_SANDBOX" "$@" /usr/bin/env -u COMMONS_SANDBOX '
+                        '-u COMMONS_SANDBOX_ARGS sh -c "$COMMONS_REPLAY_CHECK"'
+                    ),
+                ],
                 cwd=here,
-                env=_check_environment(command, Path(home)),
+                env=_check_environment(command, Path(home)) | fence,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -616,7 +635,9 @@ def _run_check(command: str, here: Path) -> bool:
 # Deny by default (decision 2026-12-20-MIT-961-replay): the arm resumes text that can't be
 # trusted, unattended, so it gets only file tools and the session's own check, no MCP server
 # (Commons, claude.ai connectors or the user's), none of the user's settings, and Bash only
-# inside Claude Code's sandbox, which keeps writes in the clone and has no network.
+# inside Claude Code's sandbox. Neither its file tools nor its commands read or write outside
+# the clone, and its commands reach no host (MIT-1008). Claude Code won't run its sandbox
+# inside another one, so the arm can't also be wrapped in `sandbox`.
 ARM_TOOLS = "Read,Glob,Grep,Edit,Write,Bash"
 ARM_MCP_CONFIG = '{"mcpServers": {}}'
 
@@ -631,6 +652,8 @@ def arm_settings(command: str) -> dict[str, object]:
             "allow": [f"Bash({part})" for part in dict.fromkeys([command, *_parts(command)])],
             "deny": ["mcp__commons", "WebFetch", "WebSearch", "Task", "Agent"],
             "disableBypassPermissionsMode": "disable",
+            "blockReadsOutsideWorkingDirectories": True,
+            "blockWritesOutsideWorkingDirectories": True,
         },
         "disableClaudeAiConnectors": True,
         "sandbox": {
@@ -638,6 +661,7 @@ def arm_settings(command: str) -> dict[str, object]:
             "failIfUnavailable": True,
             "allowUnsandboxedCommands": False,
             "autoAllowBashIfSandboxed": False,
+            "network": {"allowedDomains": [], "strictAllowlist": True},
         },
     }
 
