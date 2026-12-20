@@ -18,7 +18,7 @@ from uuid import UUID
 
 import httpx2
 
-from commons.domain.commands import KEY_VERSION, command_key
+from commons.domain.commands import KEY_VERSION, MAX_KEY_LENGTH, command_key, cut_words
 from commons.domain.errors import (
     InvalidInputError,
     NotInitializedError,
@@ -49,7 +49,9 @@ from commons.domain.usage import (
     observe_use,
     quote_match,
 )
+from commons.privacy.command_runs import shared_command_run
 from commons.privacy.error_signatures import error_signature
+from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks, survival
@@ -68,6 +70,7 @@ from commons.service.local_state import (
     cached_frequencies,
     cached_libraries,
     count_skipped_injection,
+    install_key,
     prune_spools,
     read_spool,
     save_frequencies,
@@ -282,7 +285,7 @@ class RemoteBackend:
             )
         if test_run is not None and "tests_truncated" in test_run:
             # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
-            shared = shared_test_run(test_run, bound_privacy_mode(session_id))
+            shared = shared_test_run(test_run, bound_privacy_mode(session_id), install_key())
             keys = (*TEST_ID_KEYS, "tests_truncated")
             body["test_run"] = {k: v for k, v in body["test_run"].items() if k not in keys}
             body["test_results"] = {k: shared[k] for k in keys}
@@ -291,9 +294,9 @@ class RemoteBackend:
                 doc_lookup = replace(doc_lookup, query=None)
             body["doc_lookup"] = asdict(doc_lookup)
         if command_run is not None:  # servers from before MIT-942 never read the key
-            if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
-                command_run = {k: v for k, v in command_run.items() if k != "description"}
-            body["command_run"] = command_run
+            # Outside full_trace the key goes as a keyed hash, the description not at all.
+            mode = bound_privacy_mode(session_id)
+            body["command_run"] = shared_command_run(command_run, mode, install_key())
         if agent is not None:
             body["agent_id"] = agent
         self._post("tool-use", body)
@@ -539,16 +542,18 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
             test_run["failed_tests"] = tests.ids("failed", "error")
             test_run["passed_tests"] = tests.ids("passed")
             test_run["tests_truncated"] = tests.truncated
+    key = command_key(command, use.project_dir, runners, install_key())
     command_run: dict[str, object] = {
-        "key": scrub(command_key(command, use.project_dir, runners)),
+        "key": cut_words(scrub(key), MAX_KEY_LENGTH),  # scrubbed whole, so no secret is cut
         "key_version": KEY_VERSION,
         "exit_code": code,
         "is_test": is_test,
         "at": at,
     }
     if use.description:
-        command_run["description_sha256"] = _sha256(use.description)
-        command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
+        description = scrub(use.description)
+        command_run["description_sha256"] = keyed_hash(description, install_key())
+        command_run["description"] = cut_words(description, MAX_COMMAND_LENGTH)
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
     return test_run, command_run

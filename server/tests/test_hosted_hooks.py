@@ -1,6 +1,5 @@
 """Hooks against a hosted server (decision 0018): only derived data crosses the wire."""
 
-import hashlib
 import io
 import json
 import time
@@ -25,6 +24,7 @@ from commons.domain.keys import KeyOptions
 from commons.domain.observations import DocLookup, ToolUse
 from commons.domain.search import SearchRequest
 from commons.privacy.error_signatures import signature
+from commons.privacy.keyed import keyed_hash
 from commons.service import agent_text, hook_client, local_state
 from commons.service import search as search_service
 from commons.service.hook_client import RemoteBackend
@@ -758,7 +758,10 @@ INTENT = "Rebuild the frontend for jdoe"
 def test_failing_and_passing_bash_runs_cross_as_command_runs(
     app: Starlette, db: psycopg.Connection, mode: str
 ) -> None:
-    """Only the key, exit code and a hash of the description cross, outside full_trace."""
+    """Outside full_trace only the program, its subcommand and a keyed hash of the key cross.
+
+    MIT-983: the description and its hash stay on the machine too.
+    """
     recorder, sent = recording(app, key_in_mode(db, f"runs-{mode}", mode))
     backend = RemoteBackend(recorder)
     session = str(uuid.uuid4())
@@ -770,11 +773,15 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
         )
         hook_client.on_tool_use(backend, use)
 
-    digest = hashlib.sha256(INTENT.encode()).hexdigest()
-    run = {"key": "npm run build", "key_version": 1, "is_test": False, "description_sha256": digest}
+    secret = local_state.install_key()
+    run: dict[str, Any] = {"key_version": 2, "is_test": False}
     if mode == "full_trace":
-        run["description"] = INTENT
+        run.update(key="npm run build", description=INTENT)
+        run["description_sha256"] = keyed_hash(INTENT, secret)
+    else:
+        run["key"] = f"npm run <args:{keyed_hash('npm run build', secret)[:16]}>"
     assert command_runs(db, task_id) == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
+    assert [body["command_run"]["key"] for body in sent] == [run["key"]] * 2  # as it left
     rows = json.dumps(
         db.execute(
             "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'", (task_id,)
@@ -783,12 +790,13 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
     assert "tail" not in rows
     assert "/Users" not in rows
     assert ("Rebuild" in json.dumps(sent)) == (mode == "full_trace")
+    assert ("build" in json.dumps(sent)) == (mode == "full_trace")
 
 
 def test_the_server_drops_a_description_outside_full_trace(
     app: Starlette, db: psycopg.Connection
 ) -> None:
-    """A client that sends the description anyway still doesn't get it stored."""
+    """A client that sends the description and the key whole doesn't get them stored (MIT-983)."""
     key = create_key(db, "chatty-client", admin=False)
     session = str(uuid.uuid4())
     task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
@@ -797,9 +805,33 @@ def test_the_server_drops_a_description_outside_full_trace(
     response = post(app, key, "tool-use", {"session_id": session, "command_run": run})
 
     assert response.status_code == 200
+    secret = reporter_secret(db, "chatty-client")
+    hashed = f"pytest <args:{keyed_hash('pytest /Users/jdoe/x.py', secret)[:16]}>"
     assert command_runs(db, task_id) == [
-        {"key": "pytest /Users/<user>/x.py", "key_version": 1, "exit_code": 0, "is_test": True}
+        {"key": hashed, "key_version": 1, "exit_code": 0, "is_test": True}
     ]
+
+
+def test_the_server_scrubs_a_key_before_it_cuts_it(app: Starlette, db: psycopg.Connection) -> None:
+    """MIT-983: a token straddling the cut kept its prefix when the server cut first."""
+    key = key_in_mode(db, "long-key-client", "full_trace")
+    session = str(uuid.uuid4())
+    task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
+    long_key = "pytest " + "a" * 480 + " ghp_" + "t" * 36
+
+    run = {**RUN, "key": long_key, "description": "d " * 999 + "ghp_" + "t" * 36}
+    response = post(app, key, "tool-use", {"session_id": session, "command_run": run})
+
+    assert response.status_code == 200
+    [stored] = command_runs(db, task_id)
+    assert stored["key"] == "pytest " + "a" * 480
+    assert "ghp_" not in json.dumps(stored)
+
+
+def reporter_secret(db: psycopg.Connection, pseudonym: str) -> bytes:
+    row = db.execute("SELECT hash_key FROM reporters WHERE pseudonym = %s", (pseudonym,)).fetchone()
+    assert row is not None
+    return bytes(row[0])
 
 
 @pytest.mark.usefixtures("state")
@@ -1028,17 +1060,19 @@ def pytest_run(session_id: str, command: str, exit_code: int, output: str) -> To
 
 
 @pytest.mark.usefixtures("state")
-@pytest.mark.parametrize(
-    ("mode", "fixed"),
-    [
-        ("entry", "sha256:" + hashlib.sha256(DIVIDES.encode()).hexdigest()),
-        ("full_trace", DIVIDES),
-    ],
-)
+@pytest.mark.parametrize("mode", ["entry", "full_trace"])
 def test_a_suite_pass_fixes_the_single_test_that_failed(
-    app: Starlette, db: psycopg.Connection, mode: str, fixed: str
+    app: Starlette, db: psycopg.Connection, mode: str
 ) -> None:
-    """MIT-944: `pytest` passing after `pytest <one test>` failed fixes that test's id."""
+    """MIT-944: `pytest` passing after `pytest <one test>` failed fixes that test's id.
+
+    Outside full_trace the id is keyed with this install's secret (MIT-983).
+    """
+    fixed = (
+        DIVIDES
+        if mode == "full_trace"
+        else "hmac:" + keyed_hash(DIVIDES, local_state.install_key())
+    )
     recorder, sent = recording(app, key_in_mode(db, f"ids-{mode}", mode))
     backend = RemoteBackend(recorder)
     session = str(uuid.uuid4())

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import secrets
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,6 +46,28 @@ def read_spool(session_id: str) -> list[dict[str, object]]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def install_key() -> bytes:
+    """Return this install's secret for keyed hashes (MIT-983), made on first use.
+
+    It never leaves the machine, so a hash made with it can be matched only here.
+    """
+    path = state_dir() / "install-key"
+    if path.exists():
+        return path.read_bytes()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    draft = path.with_name(f"install-key.{os.getpid()}")
+    descriptor = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as file:
+        file.write(secrets.token_bytes(32))
+    try:
+        os.link(draft, path)  # fails if another hook made the key first; theirs is kept
+    except FileExistsError:
+        pass
+    finally:
+        draft.unlink()
+    return path.read_bytes()
 
 
 SPOOL_RETENTION_DAYS = 30

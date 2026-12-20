@@ -20,7 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from commons.domain.commands import MAX_KEY_LENGTH
+from commons.domain.commands import MAX_KEY_LENGTH, cut_words
 from commons.domain.entries import Proposal
 from commons.domain.errors import (
     InvalidInputError,
@@ -37,7 +37,6 @@ from commons.domain.injection import (
 )
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
-    MAX_COMMAND_LENGTH,
     MAX_TOKENS,
     DocLookup,
     TaskCost,
@@ -398,9 +397,10 @@ _COMMAND_RUN_OPTIONAL = frozenset({"description_sha256", "description"})
 
 
 def _command_run(value: object) -> dict[str, object] | None:
-    """Return the command run to store: its key and description redacted again, its time in UTC.
+    """Return the command run to store, its time in UTC.
 
-    The description is dropped below unless the task is full_trace.
+    `record_tool_use` keeps its key and description as the task's privacy mode allows,
+    redacted before they are cut (MIT-983).
     """
     if value is None:
         return None
@@ -419,11 +419,7 @@ def _command_run(value: object) -> dict[str, object] | None:
             "is_test: bool, at: time, description_sha256?: SHA-256 hex, description?: str}."
         )
         raise InvalidInputError(msg)
-    run = {**value, "key": scrub(value["key"][:MAX_KEY_LENGTH])}
-    run["at"] = _aware_time(value["at"], "command_run.at").isoformat()
-    if "description" in run:
-        run["description"] = scrub(value["description"][:MAX_COMMAND_LENGTH])
-    return run
+    return {**value, "at": _aware_time(value["at"], "command_run.at").isoformat()}
 
 
 def _is_sha256(value: object) -> bool:
@@ -481,7 +477,7 @@ def _inject(conn: Connection, body: Body) -> Body:
     if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
         msg = "signature must be an error signature hash, 16 hex digits."
         raise InvalidInputError(msg)
-    check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
+    check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
     # The client's settings may only tighten the server's defaults, never loosen them.
     config = stricter(injection_config(body.get("injection")), InjectionConfig())
