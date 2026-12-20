@@ -54,7 +54,7 @@ from commons.domain.usage import (
     observe_use,
     quote_match,
 )
-from commons.privacy.command_runs import shared_command_run
+from commons.privacy.command_runs import program_words, shared_command_run
 from commons.privacy.environment import public_names, shared_libraries
 from commons.privacy.error_signatures import error_signature, shared_signature
 from commons.privacy.keyed import keyed_hash
@@ -449,8 +449,8 @@ class RemoteBackend:
         """Return the cue as `mode` lets it leave, or None if nothing of it may.
 
         Local sends nothing. Libraries keep only plain version specs, and outside full_trace
-        only public names; the index's query is those names. Outside full_trace a failure's
-        query is its error type alone: its template can hold paths and hosts.
+        only public names; the index's query is those names. Only full_trace sends a cue's
+        text as it is; every other mode sends only what `_entry_query` allows (MIT-1007).
         """
         if mode == "local":
             return None
@@ -462,14 +462,14 @@ class RemoteBackend:
             kept = shared_libraries(libraries, None if full else self.public_packages())
         if kept:
             environment["libraries"] = kept
-        query = cue.query
         if cue.path == "session_index":
-            query = " ".join(kept)
-            if not query:
-                return None
-        elif cue.error_type is not None and not full:
-            query = cue.error_type
-        return replace(cue, query=query, environment=environment or None)
+            query = " ".join(kept) or None
+        else:
+            query = cue.query if full else _entry_query(cue)
+        if query is None:
+            return None
+        check = cue.check if full else None  # a whole command key
+        return replace(cue, query=query, environment=environment or None, check=check)
 
     def public_packages(self) -> frozenset[str]:
         """Return the names both this store and the registries call public, each fetched daily.
@@ -526,6 +526,23 @@ class RemoteBackend:
         frequencies = ArtifactFrequencies(int(result["entries"]), dict(result["counts"]))
         save_frequencies(frequencies)
         return frequencies
+
+
+def _entry_query(cue: Cue) -> str | None:
+    """Return what of a cue's text may leave outside full_trace; None if the cue may not leave.
+
+    Deny by default: a failure sends its error type (its template can hold paths and hosts),
+    an install its program and subcommand. A prompt (the user's words), an edit (a file path)
+    and any path added later send nothing. Stop and compaction carry no text: the server
+    finds their cue in the store.
+    """
+    if cue.path in {"stop", "compaction"}:
+        return ""
+    if cue.path in {"failure", "test_output"}:
+        return cue.error_type or None
+    if cue.path == "install":
+        return program_words(cue.query) or None
+    return None
 
 
 def _command_run_fields(
