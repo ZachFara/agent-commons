@@ -14,8 +14,11 @@ Decision:
    - `language`: family and major.minor (`"Python 3.11.7 (CPython)"` -> `"python 3.11"`;
      `"python3.12"` and `"Node.js 20.x"` parse too, as `"python 3.12"` and `"node 20"`).
    - `tool`: the same, only if the tool is a public package or a common tool (`COMMON_TOOLS`).
-     When nothing else versioned survives, an uncommon tool keeps its family at major
-     (`"cronie 1.7.2"` -> `"cronie 1"`), since versions are required (DESIGN §3).
+     An uncommon tool is dropped even when it is the only versioned key: an internal CLI's
+     name can identify the company. With nothing versioned left, the propose is rejected and
+     asks for the language with its version, as for internal libraries only. `cron` and
+     `cronie` are in `COMMON_TOOLS` so the shipped propose example (`"cronie 1.7.2"`) still
+     works on a shared store.
    - `os`: the family only (`linux`, `macos`, `windows`), else dropped.
    - `libraries`: public packages at major.minor. The library the fix is about (the one the fix
      text, then the cause, names first) keeps its exact release, without a local suffix such

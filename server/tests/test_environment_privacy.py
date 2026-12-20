@@ -104,10 +104,10 @@ def test_language_and_tool_names_parse_leniently() -> None:
     assert family_version("acme-lang 1.0") is None
 
 
-def test_an_uncommon_tool_alone_keeps_its_family_at_major() -> None:
-    assert generalize_environment({"tool": "cronie 1.7.2"}, PUBLIC) == {"tool": "cronie 1"}
-    # Next to something versioned, an uncommon tool is still dropped.
-    assert generalize_environment({"tool": "cronie 1.7.2", "language": "go1.22"}, PUBLIC) == {
+def test_an_uncommon_tool_is_dropped_even_alone() -> None:
+    # Its name can identify the company (an internal CLI), so it never reaches a shared store.
+    assert generalize_environment({"tool": "acmectl 1.2"}, PUBLIC) == {}
+    assert generalize_environment({"tool": "acmectl 1.2", "language": "go1.22"}, PUBLIC) == {
         "language": "go 1.22"
     }
 
@@ -211,7 +211,9 @@ def test_a_hosted_propose_stores_the_generalized_environment(
 @pytest.mark.parametrize(
     ("env", "stored"),
     [
-        ({"tool": "cronie 1.7.2"}, {"tool": "cronie 1"}),
+        ({"tool": "docker 27.3.1"}, {"tool": "docker 27.3"}),
+        # The shipped propose example's tool (agent_text.APP_EXAMPLE).
+        ({"tool": "cronie 1.7.2"}, {"tool": "cronie 1.7"}),
         ({"language": "python3.12"}, {"language": "python 3.12"}),
         ({"language": "Node.js 20.x", "os": "macOS 15"}, {"language": "node 20", "os": "macos"}),
     ],
@@ -224,13 +226,14 @@ def test_a_hosted_propose_keeps_something_versioned(
     assert stored_env(db, result["entry_id"]) == stored
 
 
-def test_a_hosted_propose_of_internal_libraries_only_is_rejected(
-    hosted: FastMCP, db: psycopg.Connection
+@pytest.mark.parametrize(
+    "env", [{"libraries": {"acme-billing-core": "4.2.0"}}, {"tool": "acmectl 1.2"}]
+)
+def test_a_hosted_propose_of_internal_names_only_is_rejected(
+    hosted: FastMCP, db: psycopg.Connection, env: dict[str, object]
 ) -> None:
     key = create_key(db, "gen-internal", admin=False)
-    result = call_http(
-        hosted, key, "propose", proposal({"libraries": {"acme-billing-core": "4.2.0"}})
-    )
+    result = call_http(hosted, key, "propose", proposal(env))
     assert result["error"]["code"] == "invalid_input"
     assert "internal names are dropped" in result["error"]["message"]
 

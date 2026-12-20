@@ -10,11 +10,12 @@ from collections.abc import Collection, Mapping
 
 DEFAULT_MIN_CONTRIBUTORS = 3
 
-# Tools that aren't packages on PyPI or npm but are common enough to name no one.
+# Tools that aren't packages on PyPI or npm but are common enough to name no one. cronie is in
+# the shipped propose example (agent_text.APP_EXAMPLE), so it must survive a shared store.
 COMMON_TOOLS = frozenset({
-    "bash", "bazel", "bun", "cargo", "clang", "cmake", "deno", "docker", "gcc", "git", "go",
-    "gradle", "helm", "java", "kubectl", "make", "maven", "node", "npm", "pnpm", "rustc",
-    "terraform", "yarn", "zsh",
+    "bash", "bazel", "bun", "cargo", "clang", "cmake", "cron", "cronie", "deno", "docker", "gcc",
+    "git", "go", "gradle", "helm", "java", "kubectl", "make", "maven", "node", "npm", "pnpm",
+    "rustc", "terraform", "yarn", "zsh",
 })  # fmt: skip
 
 _OS_FAMILIES = (
@@ -26,7 +27,6 @@ _SEPARATORS = re.compile(r"[-_.]+")
 _NAME = re.compile(r"[a-z][a-z0-9+#.]*")
 # A name with its version glued on: 'python3.12', 'gcc-13', 'go1.22'.
 _GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)?)")
-_VERSIONED_KEYS = ("language", "tool", "libraries")
 _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
 # A leading release, without a local suffix such as `+acme.internal`, which can name a company.
 _EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?)")
@@ -72,9 +72,6 @@ def generalize_environment(
         kept = _libraries(libraries, known_public_packages, fix_library)
         if kept:
             general["libraries"] = kept
-    if tool is not None and not any(key in general for key in _VERSIONED_KEYS):
-        # Versions are required (DESIGN.md §3): an uncommon tool alone keeps its family at major.
-        general["tool"] = tool.split(".")[0]
     return general
 
 
