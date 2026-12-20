@@ -86,6 +86,30 @@ def injection_config(raw: object) -> InjectionConfig:
     )
 
 
+def stricter(client: InjectionConfig, server: InjectionConfig) -> InjectionConfig:
+    """Each setting at whichever of the two bounds injection more (MIT-982).
+
+    A hosted client may tighten the server's settings but never loosen them.
+    """
+    return InjectionConfig(
+        paths={
+            path: PathConfig(
+                enabled=limit.enabled and client.paths[path].enabled,
+                min_score=max(limit.min_score, client.paths[path].min_score),
+            )
+            for path, limit in server.paths.items()
+        },
+        session_token_budget=min(client.session_token_budget, server.session_token_budget),
+        max_entries_per_injection=min(
+            client.max_entries_per_injection, server.max_entries_per_injection
+        ),
+        once_per_entry_per_session=(
+            client.once_per_entry_per_session or server.once_per_entry_per_session
+        ),
+        risky="skip" if "skip" in {client.risky, server.risky} else "warn",
+    )
+
+
 def _path_config(path: str, value: object, default: PathConfig) -> PathConfig:
     if not isinstance(value, dict) or not set(value) <= {"enabled", "min_score"}:
         msg = f"injection.{path} must be an object with enabled and min_score."

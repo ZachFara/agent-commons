@@ -15,7 +15,13 @@ import factories
 from commons.cli.hooks import MAX_CONTEXT, ContextEvent, context_output
 from commons.cli.main import main
 from commons.domain.errors import InvalidInputError
-from commons.domain.injection import Cue, InjectionConfig, PathConfig, injection_config
+from commons.domain.injection import (
+    Cue,
+    InjectionConfig,
+    PathConfig,
+    injection_config,
+    stricter,
+)
 from commons.domain.lifecycle import FixedIn
 from commons.domain.search import SearchHit, SearchRequest
 from commons.service import agent_text, injection, lifecycle
@@ -114,6 +120,25 @@ def test_the_config_overrides_the_defaults() -> None:
 def test_a_malformed_config_is_refused(raw: object) -> None:
     with pytest.raises(InvalidInputError):
         injection_config(raw)
+
+
+def test_a_client_config_only_tightens_the_servers() -> None:
+    loose = injection_config(
+        {
+            "prompt": {"enabled": True, "min_score": 0.0},
+            "failure": {"min_score": 0.0},
+            "session_token_budget": 10**6,
+            "max_entries_per_injection": 50,
+            "once_per_entry_per_session": False,
+            "risky": "warn",
+        }
+    )
+    assert stricter(loose, DEFAULT) == DEFAULT
+    tight = injection_config(
+        {"install": {"enabled": False, "min_score": 0.9}, "session_token_budget": 100}
+    )
+    assert stricter(tight, DEFAULT) == tight
+    assert stricter(DEFAULT, replace(DEFAULT, risky="warn")).risky == "skip"
 
 
 # ---------------------------------------------------------------- rendering
@@ -385,7 +410,11 @@ def cli_on_db(db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("commons.cli.main.connect", test_connection)
 
 
-def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
+def hosted_session(
+    db: psycopg.Connection,
+) -> tuple[TestClient, uuid.UUID, dict[str, Any], uuid.UUID]:
+    """A hosted client, its session's task, an inject body, and the entry it matches."""
+
     @contextmanager
     def test_connection() -> Iterator[Connection]:
         yield db
@@ -402,6 +431,11 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
     query = word()
     entry_id = factories.entry(db, holder[0], symptom=f"{query} broke the build")
     body = {"session_id": session, "path": "install", "query": query}
+    return http, task_id, body, entry_id
+
+
+def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
+    http, task_id, body, entry_id = hosted_session(db)
 
     shown = http.post("/api/hooks/inject", json=body).json()
 
@@ -412,6 +446,37 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
     assert http.post("/api/hooks/inject", json=off).json() == {"context": None, "entry_ids": []}
     refused = http.post("/api/hooks/inject", json={**body, "path": "anywhere"})
     assert refused.status_code == 400
+
+
+def test_a_hosted_client_cannot_loosen_the_servers_limits(db: psycopg.Connection) -> None:
+    http, task_id, body, _entry_id = hosted_session(db)
+    loose = {
+        "install": {"min_score": 0.0},
+        "prompt": {"enabled": True, "min_score": 0.0},
+        "once_per_entry_per_session": False,
+        "session_token_budget": 10**6,
+    }
+    pushed = {**body, "injection": loose}
+
+    assert http.post("/api/hooks/inject", json=pushed).json()["context"] is not None
+    assert http.post("/api/hooks/inject", json=pushed).json()["context"] is None  # once only
+    prompt = http.post("/api/hooks/inject", json={**pushed, "path": "prompt", "query": word()})
+    assert prompt.json() == {"context": None, "entry_ids": []}
+    assert [path for _, path, *_ in rows(db, task_id)] == ["install"]
+
+
+def test_hosted_injection_counts_against_the_search_limit(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COMMONS_RATE_LIMIT_SEARCH", "1")
+    http, _task_id, body, _entry_id = hosted_session(db)
+
+    assert http.post("/api/hooks/inject", json=body).status_code == 200
+    refused = http.post("/api/hooks/inject", json=body)
+
+    assert refused.status_code == 429
+    assert refused.json()["error"]["code"] == "rate_limited"
+    assert int(refused.headers["retry-after"]) > 0
 
 
 @pytest.mark.usefixtures("cli_on_db")

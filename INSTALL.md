@@ -89,7 +89,9 @@ and `compaction`; all are on at `min_score` 0.3 except `prompt`. Once a session 
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `commons inject <path> "<error text>"` shows what a path would push, without
-logging anything.
+logging anything. On a hosted server these settings can only tighten the defaults above (turn a
+path off, raise a `min_score`, lower the budget), never loosen them, and every push counts
+against the key's search rate limit.
 
 ## 5. Agent instructions
 

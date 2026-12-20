@@ -28,7 +28,13 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
-from commons.domain.injection import Cue, injection_config, push_path
+from commons.domain.injection import (
+    Cue,
+    InjectionConfig,
+    injection_config,
+    push_path,
+    stricter,
+)
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -396,7 +402,8 @@ def _inject(conn: Connection, body: Body) -> Body:
         msg = "query must be a string and environment an object."
         raise InvalidInputError(msg)
     cue = Cue(push_path(body["path"]), query, environment)
-    config = injection_config(body.get("injection"))
+    # The client's settings may only tighten the server's defaults, never loosen them.
+    config = stricter(injection_config(body.get("injection")), InjectionConfig())
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}

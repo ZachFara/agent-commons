@@ -15,6 +15,7 @@ from commons.privacy.redaction import scrub
 from commons.service import agent_text
 from commons.service.environments import shared_hits
 from commons.service.identity import current_model, current_reporter, test_traffic
+from commons.service.rates import limit
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.retrievals import Push, PushLog, pushed_in_task, record_pushes
@@ -66,6 +67,7 @@ def decide_injection(
         return None
     request = SearchRequest(cue.query, task_id, cue.environment, CANDIDATES)
     with conn.transaction():
+        limit(conn, "search")  # a push searches like `search`, so a key's pushes count too
         pushed = pushed_in_task(conn, task_id)
         hits = shared_hits(conn, find_entries(conn, request))  # MIT-970 k rule, as in search
         chosen = _choose(hits, setting.min_score, pushed.entries, config)
