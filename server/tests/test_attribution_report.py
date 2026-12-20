@@ -54,6 +54,9 @@ def test_the_rule_needs_both_references_for_credit_and_no_contradiction_for_a_ti
     assert strong.kappa() == pytest.approx(0.32 / 0.52)  # above 0.6, but no holdout yet
     assert recommend(strong, Agreement()) == "tiebreaker"
     assert recommend(perfect, chance) == "keep off"  # the holdout contradicts it
+    one_label = agreement([("helpful", "helpful")] * 20)
+    assert one_label.kappa() is None
+    assert recommend(perfect, one_label) == "tiebreaker"  # an undefined kappa is no contradiction
     assert recommend(chance, perfect) == "keep off"
     assert recommend(few, perfect) == "keep off"  # too few replays
 

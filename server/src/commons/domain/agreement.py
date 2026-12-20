@@ -70,7 +70,9 @@ def recommend(replay: Agreement, holdout: Agreement) -> Recommendation:
     """Turn agreement into a role, by the rule in the layered-attribution record."""
     if replay.meets(CREDIT_KAPPA, MIN_REPLAYS) and holdout.meets(CREDIT_KAPPA, MIN_ENTRIES):
         return "credit"
-    contradicted = holdout.n >= MIN_ENTRIES and not holdout.meets(TIEBREAKER_KAPPA, MIN_ENTRIES)
+    # An undefined kappa (one label throughout on both sides) is not below the bar.
+    found = holdout.kappa()
+    contradicted = holdout.n >= MIN_ENTRIES and found is not None and found < TIEBREAKER_KAPPA
     if replay.meets(TIEBREAKER_KAPPA, MIN_REPLAYS) and not contradicted:
         return "tiebreaker"
     return "keep off"
