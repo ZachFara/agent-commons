@@ -188,8 +188,8 @@ def pushed_and_stopped(
     return row[0], entry_id, result.unreported
 
 
-def judged(db: psycopg.Connection, retrieval_id: uuid.UUID) -> dict[str, tuple[object, ...]]:
-    """The outcome's (used, outcome), then each model's (check_passed, attempts, credited)."""
+def judged(db: psycopg.Connection, retrieval_id: uuid.UUID) -> dict[str, tuple[object, ...] | None]:
+    """The outcome's (used, outcome) or None, then each model's (check_passed, attempts, credit)."""
     outcome = db.execute(
         "SELECT used::text, outcome::text FROM outcomes WHERE retrieval_id = %s", (retrieval_id,)
     ).fetchone()
@@ -198,24 +198,48 @@ def judged(db: psycopg.Connection, retrieval_id: uuid.UUID) -> dict[str, tuple[o
         "FROM attribution_verdicts WHERE retrieval_id = %s",
         (retrieval_id,),
     ).fetchall()
-    assert outcome is not None
     return {"outcome": outcome, **{model: tuple(rest) for model, *rest in verdicts}}
 
 
-def test_held_out_and_shown_pushes_are_judged_the_same_way(
+def test_both_arms_get_the_holdout_check_and_only_the_shown_one_an_outcome(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     shown, shown_entry, shown_unreported = pushed_and_stopped(db, reporter, NEVER)
     held, _, held_unreported = pushed_and_stopped(db, reporter, ALWAYS)
 
     shown_judged, held_judged = judged(db, shown), judged(db, held)
-    assert shown_judged["outcome"] == held_judged["outcome"] == ("yes", "tests_passed")
     assert shown_judged["holdout"] == held_judged["holdout"] == (True, 3, False)
-    # Only the shown push can earn credit, and only it is asked about.
-    assert shown_judged["diff_check"][-1] is True
-    assert held_judged["diff_check"][-1] is False
+    # Only the shown push gets an outcome and its credited diff check, and only it is asked
+    # about: the agent never saw the held-out entry (MIT-991).
+    assert shown_judged["outcome"] == ("yes", "tests_passed")
+    assert shown_judged["diff_check"] == (True, None, True)
+    assert held_judged == {"outcome": None, "holdout": (True, 3, False)}
     assert shown_unreported == [shown_entry]
     assert held_unreported == []
+
+
+def counted_outcomes(db: psycopg.Connection, entry_id: uuid.UUID) -> int:
+    row = db.execute(
+        "SELECT count(*) FROM counted_outcomes o JOIN retrievals r ON r.id = o.retrieval_id "
+        "WHERE r.entry_id = %s",
+        (entry_id,),
+    ).fetchone()
+    assert row is not None
+    count: int = row[0]
+    return count
+
+
+def test_a_held_out_retrieval_leaves_the_entrys_counted_outcomes_unchanged(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    held, entry_id, _ = pushed_and_stopped(db, reporter, ALWAYS)
+    assert counted_outcomes(db, entry_id) == 0
+    # An outcome written for it anyway (as Stop did before MIT-991) still doesn't count.
+    db.execute(
+        "INSERT INTO outcomes (retrieval_id, outcome, used) VALUES (%s, 'tests_passed', 'yes')",
+        (held,),
+    )
+    assert counted_outcomes(db, entry_id) == 0
 
 
 def track_record(db: psycopg.Connection, entry_id: uuid.UUID) -> tuple[object, ...]:
@@ -233,7 +257,7 @@ def test_a_held_out_push_is_no_track_record(db: psycopg.Connection, reporter: uu
     held, held_entry, _ = pushed_and_stopped(db, reporter, ALWAYS)
     _, shown_entry, _ = pushed_and_stopped(db, reporter, NEVER)
 
-    assert judged(db, held)["outcome"] == ("yes", "tests_passed")
+    assert judged(db, held)["outcome"] is None
     assert track_record(db, held_entry) == (None, 0)
     assert track_record(db, shown_entry) == ((1, 1), 1)
 

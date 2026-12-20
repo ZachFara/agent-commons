@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
@@ -64,6 +65,7 @@ from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
+from commons.store.environments import public_package_names
 from commons.store.searches import privacy_mode
 
 ConnectionFactory = Callable[[], AbstractContextManager[Connection]]
@@ -92,6 +94,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "stop": _stop,
         "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
+        "public-packages": lambda conn, _body: {"names": public_package_names(conn)},
         "similar": _similar,
         "inject": _inject,
         "prompt": _prompt,
@@ -303,12 +306,15 @@ def _error_signature(value: object) -> ErrorSignature:
         )
         raise InvalidInputError(msg)
     library = value["library"]
-    return signature(
+    found = signature(
         scrub(value["error_type"]),
         scrub(value["message_template"]),
         None if library is None else scrub(library),
         value["version"],
     )
+    if not (found.message_template or found.library):  # withheld outside full_trace (MIT-994)
+        return replace(found, hash=value["hash"])
+    return found
 
 
 def _short_text(value: object, limit: int) -> bool:

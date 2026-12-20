@@ -40,6 +40,7 @@ from commons.domain.observations import (
     observed_exit_code,
 )
 from commons.domain.prompts import PromptVersion
+from commons.domain.reporters import PrivacyDefault
 from commons.domain.retries import CommandRun, fixed_failing_command
 from commons.domain.survival import SurvivalVerdict, fix_lines
 from commons.domain.test_results import parse_test_results
@@ -52,7 +53,8 @@ from commons.domain.usage import (
     quote_match,
 )
 from commons.privacy.command_runs import shared_command_run
-from commons.privacy.error_signatures import error_signature
+from commons.privacy.environment import shared_libraries
+from commons.privacy.error_signatures import error_signature, shared_signature
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
@@ -71,12 +73,14 @@ from commons.service.local_state import (
     bound_privacy_mode,
     cached_frequencies,
     cached_libraries,
+    cached_public_packages,
     count_skipped_injection,
     install_key,
     prune_spools,
     read_spool,
     save_frequencies,
     save_libraries,
+    save_public_packages,
     session_salt,
 )
 from commons.store.connection import Connection
@@ -288,9 +292,7 @@ class RemoteBackend:
             # Older servers accept exactly {command, exit_code} in test_run, so the run's
             # time and error signature go beside it, where they don't look.
             body["test_run"] = {k: v for k, v in test_run.items() if k not in _BESIDE_TEST_RUN}
-            body.update(
-                {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
-            )
+            body.update(_beside_test_run(test_run, bound_privacy_mode(session_id)))
         if test_run is not None and "tests_truncated" in test_run:
             # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
             keys = (*TEST_ID_KEYS, "tests_truncated")
@@ -411,15 +413,25 @@ class RemoteBackend:
         """Have the server decide and render the injection, under this machine's config.
 
         A push must never hold the agent up: past INJECT_TIMEOUT it is skipped and counted.
+        The SessionStart index is off here unless the config turns it on (DESIGN.md §5's
+        defaults), and the cue is cut to what the session's privacy mode lets leave (MIT-994).
         """
+        injection = read_config().get("injection")
+        if cue.path == "session_index" and not (
+            isinstance(injection, dict) and "session_index" in injection
+        ):
+            return None
+        shared = self._shared_cue(cue, bound_privacy_mode(session_id))
+        if shared is None:
+            return None
         body = {
             "session_id": session_id,
-            "path": cue.path,
-            "query": cue.query,
-            "environment": cue.environment,
-            "signature": cue.signature,
-            "check": cue.check,
-            "injection": read_config().get("injection"),
+            "path": shared.path,
+            "query": shared.query,
+            "environment": shared.environment,
+            "signature": shared.signature,
+            "check": shared.check,
+            "injection": injection,
         }
         try:
             context = self._post("inject", body, INJECT_TIMEOUT).get("context")
@@ -427,6 +439,43 @@ class RemoteBackend:
             count_skipped_injection(cue.path)
             return None
         return context if isinstance(context, str) else None
+
+    def _shared_cue(self, cue: Cue, mode: PrivacyDefault) -> Cue | None:
+        """Return the cue as `mode` lets it leave, or None if nothing of it may.
+
+        Local sends nothing. Libraries keep only plain version specs, and outside full_trace
+        only public names; the index's query is those names. Outside full_trace a failure's
+        query is its error type alone: its template can hold paths and hosts.
+        """
+        if mode == "local":
+            return None
+        full = mode == "full_trace"
+        environment = dict(cue.environment or {})
+        libraries = environment.pop("libraries", None)
+        kept: dict[str, str] = {}
+        if isinstance(libraries, dict) and libraries:
+            kept = shared_libraries(libraries, None if full else self.public_packages())
+        if kept:
+            environment["libraries"] = kept
+        query = cue.query
+        if cue.path == "session_index":
+            query = " ".join(kept)
+            if not query:
+                return None
+        elif cue.error_type is not None and not full:
+            query = cue.error_type
+        return replace(cue, query=query, environment=environment or None)
+
+    def public_packages(self) -> frozenset[str]:
+        """Return the server's public package names, fetched once a day; none if it can't say."""
+        if (cached := cached_public_packages()) is not None:
+            return cached
+        try:
+            names = self._post("public-packages", {}, INJECT_TIMEOUT)["names"]
+        except httpx2.HTTPError:  # older servers, or slow: no library name leaves
+            return frozenset()
+        save_public_packages(names)
+        return frozenset(names)
 
     def mine(self) -> list[dict[str, Any]]:
         """Return the key holder's entries, from the server (`commons mine`)."""
@@ -482,6 +531,14 @@ def _command_run_fields(
     if "description_words" in command_run:
         fields["description_words"] = command_run["description_words"]
     return fields
+
+
+def _beside_test_run(test_run: dict[str, object], mode: PrivacyDefault) -> dict[str, object]:
+    """Return a run's time and error signature, the signature as the mode lets it leave."""
+    beside = {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
+    if isinstance(found := beside.get("test_run_error_signature"), dict):
+        beside["test_run_error_signature"] = shared_signature(found, mode)
+    return beside
 
 
 def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
@@ -627,6 +684,7 @@ def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
         query,
         {"libraries": named} if named else None,
         signature=found.hash,
+        error_type=found.error_type,
     )
 
 

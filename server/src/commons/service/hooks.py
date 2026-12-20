@@ -25,10 +25,10 @@ from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.command_runs import shared_command_run
 from commons.privacy.doc_lookup_log import doc_lookup_record
-from commons.privacy.error_signatures import NORMALIZER_VERSION
+from commons.privacy.error_signatures import NORMALIZER_VERSION, shared_signature
 from commons.privacy.test_ids import shared_test_run
 from commons.service.agent_text import TURN_NUDGES, capture_version, turn_nudge_setting
-from commons.service.identity import current_reporter, test_traffic
+from commons.service.identity import current_reporter, is_hosted, test_traffic
 from commons.service.ranking import rank, ranking_is_stale
 from commons.store.connection import Connection
 from commons.store.doc_lookups import record_doc_lookup
@@ -107,6 +107,9 @@ def record_tool_use(
         mode = privacy_mode(conn, reporter, task_id)
         if test_run is not None:
             shared = shared_test_run(test_run, mode, hash_key(conn, reporter))
+            # A hosted store keeps a signature as the mode lets it leave, from older clients too.
+            if is_hosted() and isinstance(found := shared.get("error_signature"), dict):
+                shared["error_signature"] = shared_signature(found, mode)
             add_task_event(conn, task_id, "test_run", shared)
         if file_change is not None:
             add_task_event(conn, task_id, "file_change", file_change)
@@ -216,9 +219,9 @@ def finish_turn(
 ) -> StopResult | None:
     """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
 
-    Held-out pushes are judged exactly like shown ones, and every push the holdout drew for
-    also gets its holdout check (MIT-958). Only shown entries are asked about. Also each shown
-    retrieval's event-rule verdict (model A, MIT-959).
+    Every push the holdout drew for gets its holdout check (MIT-958); a held-out push gets
+    only that, no outcome, `used` or cost (MIT-991). Only shown entries are asked about. Also
+    each shown retrieval's event-rule verdict (model A, MIT-959).
     """
     turn = seen or TurnSeen()
     with conn.transaction():
@@ -230,11 +233,13 @@ def finish_turn(
         runs = test_runs(conn, task_id)
         retrieved = task_retrievals(conn, task_id)
         for item in retrieved:
-            observed = used.get(item.retrieval_id, UseObservation(None))
-            _record_observation(conn, item, runs, observed, paired=turn.paired)
             spent = turn.cost.get(item.retrieval_id)
-            if spent is not None:
-                set_cost(conn, item.retrieval_id, spent)
+            # a held-out entry was never shown, so it gets no outcome to rank it by (MIT-991)
+            if item.injected:
+                observed = used.get(item.retrieval_id, UseObservation(None))
+                _record_observation(conn, item, runs, observed, paired=turn.paired)
+                if spent is not None:
+                    set_cost(conn, item.retrieval_id, spent)
             if item.holdout_rate is not None:
                 tokens = None if spent is None else spent.tokens_in + spent.tokens_out
                 check = holdout_check(runs, item.retrieved_at, tokens)
