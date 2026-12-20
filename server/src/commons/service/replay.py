@@ -411,7 +411,10 @@ def _clone(source: Path, root: Path, base: str) -> str | None:
                 "sh",
                 "-c",
                 (
-                    'git clone --quiet --shared --no-checkout -- "$SOURCE" . '
+                    # run_git bans every transport; this clone needs only the local one, from
+                    # a source common_dir already refused if it was a partial clone
+                    "git -c protocol.file.allow=always "
+                    'clone --quiet --shared --no-checkout -- "$SOURCE" . '
                     '&& git checkout --quiet --detach "$BASE" '
                     # no remote: a resumed session's push must not reach the user's repo
                     "&& git remote remove origin"

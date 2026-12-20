@@ -13,7 +13,7 @@ the fix touches, so they are left out.
 import re
 from collections.abc import Iterable, Mapping
 
-from commons.domain.commands import UNPARSED, command_key
+from commons.domain.commands import MAX_KEY_LENGTH, UNPARSED, command_key, cut_words
 from commons.domain.usage import fix_artifacts, is_generic
 
 Anchor = dict[str, str | None]  # kind: file, package, command or flag
@@ -71,7 +71,7 @@ def _anchor(kind: str, value: str, version_range: str | None) -> Anchor:
 
 
 def _add_command(anchors: dict[tuple[str, str], str | None], command: str) -> None:
-    key = command_key(command)
+    key = cut_words(command_key(command), MAX_KEY_LENGTH)
     if key == UNPARSED:
         return
     anchors[("command", key)] = None

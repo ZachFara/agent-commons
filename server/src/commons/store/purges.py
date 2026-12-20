@@ -27,7 +27,9 @@ def set_keys_revoked(conn: Connection, key_ids: list[UUID], *, revoked: bool) ->
 def approved_entries_by(conn: Connection, reporter_id: UUID) -> list[UUID]:
     """Return the entries the reporter proposed that are live in search."""
     rows = conn.execute(
-        "SELECT id FROM entries WHERE created_by = %s AND status = 'approved'", (reporter_id,)
+        "SELECT id FROM entries WHERE created_by = %s AND status = 'approved' "
+        "AND deleted_at IS NULL",
+        (reporter_id,),
     )
     return [entry_id for (entry_id,) in rows]
 

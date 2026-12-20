@@ -1,4 +1,3 @@
-import hashlib
 import json
 import stat
 import uuid
@@ -9,7 +8,8 @@ from typing import Any
 import psycopg
 import pytest
 
-from commons.service.local_state import spool_path
+from commons.privacy.keyed import keyed_hash
+from commons.service.local_state import install_key, spool_path
 from hook_env import HookEnv
 
 TOKEN = "ghp_" + "t" * 36
@@ -79,6 +79,23 @@ def untimed(kind: str, data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def reporter_key(database_url: str, task_id: str) -> bytes:
+    """The secret the store keys this task's hashes with (MIT-983)."""
+    with psycopg.connect(database_url) as conn:
+        row = conn.execute(
+            "SELECT r.hash_key FROM tasks t JOIN reporters r ON r.id = t.reporter_id "
+            "WHERE t.id = %s",
+            (task_id,),
+        ).fetchone()
+    assert row is not None
+    return bytes(row[0])
+
+
+def hashed_key(secret: bytes, kept: str, key: str) -> str:
+    """A command key as stored outside full_trace: `kept` words, then the keyed hash of `key`."""
+    return f"{kept} <args:{keyed_hash(key, secret)[:16]}>"
+
+
 def spool(session_id: str) -> list[dict[str, Any]]:
     path = spool_path(session_id)
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -119,7 +136,7 @@ def test_a_piped_test_run_is_judged_by_its_summary_not_the_pipe(
     env.run("post-tool-use", bash(session_id, piped, ""))  # no summary: not recorded
 
     named = {
-        "failed_tests": ["sha256:" + hashlib.sha256(b"t.py::x").hexdigest()],
+        "failed_tests": ["hmac:" + keyed_hash("t.py::x", reporter_key(database_url, task_id))],
         "passed_tests": [],
         "tests_truncated": False,
     }
@@ -182,7 +199,8 @@ def test_configured_test_runners_count(
     env.run("post-tool-use", bash(session_id, "./check.sh && git status"))
     assert [kind for kind, _ in events(database_url, task_id)] == ["test_run"]
     (run,) = command_runs(database_url, task_id)
-    assert (run["key"], run["is_test"]) == ("check.sh", True)
+    secret = reporter_key(database_url, task_id)
+    assert (run["key"], run["is_test"]) == (hashed_key(secret, "check.sh", "check.sh"), True)
 
 
 # Every Bash call as a command run with a normalized key (MIT-942).
@@ -215,23 +233,31 @@ def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
     env.run("post-tool-use-failure", described(bash_failed(session_id, FAILING, "Exit code 1")))
     env.run("post-tool-use-failure", bash_failed(session_id, "ls", "Interrupted", interrupted=True))
 
-    intent_sha = hashlib.sha256(INTENT.encode()).hexdigest()
-    assert command_runs(database_url, task_id) == [
+    # Entry mode (MIT-983): the program, a subcommand, a keyed hash; no description or its hash.
+    secret = reporter_key(database_url, task_id)
+    runs = command_runs(database_url, task_id)
+    words = [run.pop("description_words", None) for run in runs]  # keyed hashes (MIT-946)
+    assert words[0] == words[1]
+    assert (len(words[0]), words[2]) == (6, None)
+    assert runs == [
         {
-            "key": "pytest tests/a.py",
-            "key_version": 1,
+            "key": hashed_key(secret, "pytest", "pytest tests/a.py"),
+            "key_version": 2,
             "exit_code": 0,
             "is_test": True,
-            "description_sha256": intent_sha,
         },
         {
-            "key": "npm run build",
-            "key_version": 1,
+            "key": hashed_key(secret, "npm run", "npm run build"),
+            "key_version": 2,
             "exit_code": 1,
             "is_test": False,
-            "description_sha256": intent_sha,
         },
-        {"key": "ls", "key_version": 1, "exit_code": None, "is_test": False},
+        {
+            "key": hashed_key(secret, "ls", "ls"),
+            "key_version": 2,
+            "exit_code": None,
+            "is_test": False,
+        },
     ]
     with psycopg.connect(database_url) as conn:
         rows = json.dumps(
@@ -413,8 +439,8 @@ def test_a_failed_test_run_carries_its_error_signature_not_its_output(
     assert TOKEN not in stored
 
 
-def hashed(test_id: str) -> str:
-    return "sha256:" + hashlib.sha256(test_id.encode()).hexdigest()
+def hashed(secret: bytes, test_id: str) -> str:
+    return "hmac:" + keyed_hash(test_id, secret)
 
 
 def test_test_ids_come_from_a_failures_error_text_and_a_cut_output(
@@ -432,15 +458,29 @@ def test_test_ids_come_from_a_failures_error_text_and_a_cut_output(
     env.run("post-tool-use", bash(session_id, "pytest -v 2>&1 | tail", long))
 
     (_, first), (_, second) = events(database_url, task_id)
+    secret = reporter_key(database_url, task_id)
     assert first.pop("error_signature")["error_type"] == "AssertionError"
     assert first == {
         "command": "pytest -q",
         "exit_code": 1,
-        "failed_tests": [hashed("tests/test_calc.py::test_divides")],
+        "failed_tests": [hashed(secret, "tests/test_calc.py::test_divides")],
         "passed_tests": [],
         "tests_truncated": False,
     }
     assert second["exit_code"] == 1  # the summary, as before
-    assert second["failed_tests"] == [hashed("tests/test_many.py::test_row[117]")]
-    assert hashed("tests/test_many.py::test_row[119]") in second["passed_tests"]
+    assert second["failed_tests"] == [hashed(secret, "tests/test_many.py::test_row[117]")]
+    assert hashed(secret, "tests/test_many.py::test_row[119]") in second["passed_tests"]
     assert second["tests_truncated"] is True
+
+
+def test_the_install_key_is_made_once_and_only_this_user_reads_it(env: HookEnv) -> None:
+    """MIT-983: the secret keyed hashes use never leaves the machine."""
+    first = install_key()
+    assert first is not None
+    assert len(first) == 32
+    assert install_key() == first
+    path = env.state_dir / "install-key"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [p.name for p in env.state_dir.iterdir() if p.name.startswith("install-key")] == [
+        "install-key"
+    ]

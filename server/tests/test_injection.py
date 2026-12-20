@@ -33,7 +33,7 @@ from commons.store.search import find_entries
 from commons.web.app import build_app
 from commons.web.hooks_api import MAX_QUERY_LENGTH
 
-DEFAULT = InjectionConfig()
+DEFAULT = InjectionConfig(holdout_rate=0.0)  # these tests check everything but the holdout
 
 
 def word() -> str:
@@ -83,7 +83,7 @@ def test_the_defaults_follow_the_design() -> None:
     assert DEFAULT.max_entries_per_injection == 2
     assert DEFAULT.once_per_entry_per_session
     assert DEFAULT.risky == "skip"
-    assert injection_config(None) == DEFAULT
+    assert injection_config(None) == replace(DEFAULT, holdout_rate=0.15)
 
 
 def test_the_config_overrides_the_defaults() -> None:
@@ -133,9 +133,11 @@ def test_a_client_config_only_tightens_the_servers() -> None:
             "max_entries_per_injection": 50,
             "once_per_entry_per_session": False,
             "risky": "warn",
+            "holdout_rate": 0,
         }
     )
     assert stricter(loose, DEFAULT) == DEFAULT
+    assert stricter(loose, InjectionConfig()).holdout_rate == 0.15  # can't turn the holdout off
     tight = injection_config(
         {"install": {"enabled": False, "min_score": 0.9}, "session_token_budget": 100}
     )
@@ -318,14 +320,13 @@ def test_risky_entries_are_skipped_or_shown_as_warnings(
 
 
 def test_a_held_out_entry_is_logged_as_not_injected(
-    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+    db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     query = word()
     entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
-    monkeypatch.setattr(injection, "HOLDOUT_RATE", 1.0)
     task_id = uuid.uuid4()
 
-    assert decide(db, task_id, query) is None
+    assert decide(db, task_id, query, replace(DEFAULT, holdout_rate=1.0)) is None
 
     [(logged, path, injected, tokens, kind)] = rows(db, task_id)
     assert (logged, path, injected, kind) == (entry_id, "failure", False, "injection")
@@ -413,9 +414,13 @@ def cli_on_db(db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def hosted_session(
-    db: psycopg.Connection,
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[TestClient, uuid.UUID, dict[str, Any], uuid.UUID]:
-    """A hosted client, its session's task, an inject body, and the entry it matches."""
+    """A hosted client, its session's task, an inject body, and the entry it matches.
+
+    A client can't turn the server's holdout off, so these tests make it never withhold.
+    """
+    monkeypatch.setattr("commons.service.injection.held_out", lambda *_: False)
 
     @contextmanager
     def test_connection() -> Iterator[Connection]:
@@ -436,8 +441,10 @@ def hosted_session(
     return http, task_id, body, entry_id
 
 
-def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
-    http, task_id, body, entry_id = hosted_session(db)
+def test_the_hosted_api_renders_the_injection(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    http, task_id, body, entry_id = hosted_session(db, monkeypatch)
 
     shown = http.post("/api/hooks/inject", json=body).json()
 
@@ -453,8 +460,10 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
     assert len(rows(db, task_id)) == 1  # the refused cue was never searched
 
 
-def test_a_hosted_client_cannot_loosen_the_servers_limits(db: psycopg.Connection) -> None:
-    http, task_id, body, _entry_id = hosted_session(db)
+def test_a_hosted_client_cannot_loosen_the_servers_limits(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    http, task_id, body, _entry_id = hosted_session(db, monkeypatch)
     loose = {
         "failure": {"min_score": 0.0},
         "prompt": {"enabled": True, "min_score": 0.0},
@@ -474,7 +483,7 @@ def test_hosted_injection_counts_against_the_search_limit(
     db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("COMMONS_RATE_LIMIT_SEARCH", "1")
-    http, _task_id, body, _entry_id = hosted_session(db)
+    http, _task_id, body, _entry_id = hosted_session(db, monkeypatch)
 
     assert http.post("/api/hooks/inject", json=body).status_code == 200
     refused = http.post("/api/hooks/inject", json=body)

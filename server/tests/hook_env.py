@@ -16,14 +16,19 @@ class HookEnv:
 
     def __init__(self, database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.state_dir = tmp_path / "state"
+        self.config_path = tmp_path / "config.json"
         self.monkeypatch = monkeypatch
         monkeypatch.setenv("COMMONS_DATABASE_URL", database_url)
-        monkeypatch.setenv("COMMONS_CONFIG", str(tmp_path / "config.json"))
+        monkeypatch.setenv("COMMONS_CONFIG", str(self.config_path))
         monkeypatch.setenv("COMMONS_STATE_DIR", str(self.state_dir))
         self.pseudonym = f"hooker-{uuid.uuid4().hex[:8]}"
 
     def init(self, privacy: str = "entry") -> None:
         assert main(["init", "--pseudonym", self.pseudonym, "--privacy", privacy]) == 0
+        # Hook tests check everything but the holdout (test_holdout.py), so it never withholds.
+        config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        config["injection"] = {"holdout_rate": 0}
+        self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     def run(self, event: str, payload: dict[str, Any] | str) -> dict[str, Any] | None:
         """Run the hook; return its parsed stdout, or None if it printed nothing."""
