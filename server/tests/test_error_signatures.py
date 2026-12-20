@@ -98,6 +98,8 @@ def test_a_changed_normalizer_version_is_kept_apart() -> None:
 def test_output_without_an_error_has_no_signature() -> None:
     assert error_signature("collected 3 items\n\n3 passed in 0.10s\n") is None
     assert error_signature("") is None
+    warned = "/home/dev/proj/app.py:3: DeprecationWarning: use load\n3 passed, 1 warning in 0.1s\n"
+    assert error_signature(warned) is None
 
 
 def secret_in(text: str) -> str:

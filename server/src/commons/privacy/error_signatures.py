@@ -55,15 +55,14 @@ def error_signature(output: str) -> ErrorSignature | None:
     for extract in _EXTRACTORS:
         found = extract(text)
         if found is not None:
+            # A bare exception (`NotImplementedError`) has an empty template: its type is the key.
             error_type, message, library = found
-            template = message_template(message)
-            if template:
-                return signature(
-                    error_type[:MAX_TYPE_LENGTH],
-                    template,
-                    _library_of(text, message, library),
-                    NORMALIZER_VERSION,
-                )
+            return signature(
+                error_type[:MAX_TYPE_LENGTH],
+                message_template(message),
+                _library_of(text, message, library),
+                NORMALIZER_VERSION,
+            )
     return None
 
 
@@ -176,6 +175,24 @@ def _python_traceback(text: str) -> _Found | None:
     return None
 
 
+# pytest's short summary (`FAILED id - Type: message`, `ERROR id - ...`) and `--tb=line`
+# (`path.py:3: Type: message`): what is left when the output was cut to its tail.
+_PYTEST_SHORT = re.compile(
+    r"^(?:(?:FAILED|ERROR) \S.*? - |\S+\.py:\d+: (?!\w*Warning\b))(.+)$", re.MULTILINE
+)
+
+
+def _pytest_summary(text: str) -> _Found | None:
+    """Read the last pytest short-summary or `--tb=line` line that names an error."""
+    for line in reversed(_PYTEST_SHORT.findall(text)):
+        match = _PYTHON_EXCEPTION.fullmatch(line.strip())
+        if match is not None:
+            return match.group("type"), match.group("message") or "", None
+        if line.startswith("assert "):
+            return "AssertionError", line, None
+    return None
+
+
 _JS_EXCEPTION = re.compile(
     r"^(?P<type>(?:[A-Za-z_][\w.]*)?(?:Error|Exception))(?: \[(?P<code>\w+)\])?: (?P<message>.+)$",
     re.MULTILINE,
@@ -196,7 +213,7 @@ def _thrown_error(text: str) -> _Found | None:
 def _generic_error(text: str) -> _Found | None:
     """Find the last line that starts with `error:` or `fatal:`, in any case."""
     found = re.findall(
-        r"^\s*(?:error|fatal)(?:\[\w+\])?:\s*(.+)$", text, re.MULTILINE | re.IGNORECASE
+        r"^\s*(?:error|fatal)(?:\[\w+\])?:\s*(\S.*)$", text, re.MULTILINE | re.IGNORECASE
     )
     return ("error", found[-1], None) if found else None
 
@@ -210,6 +227,7 @@ _EXTRACTORS: tuple[Callable[[str], _Found | None], ...] = (
     _go_or_rust_runtime,
     _pytest_error,
     _python_traceback,
+    _pytest_summary,
     _thrown_error,
     _generic_error,
 )
