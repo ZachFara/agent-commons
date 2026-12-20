@@ -116,6 +116,14 @@ def test_absorbed_when_a_newer_model_stops_hitting_what_an_older_one_still_does(
     assert absorbed([use("old", 400, 40, 0), use("new", 30, 10, 4)]) is None
 
 
+def test_a_newer_model_not_due_enough_hits_is_not_absorbed() -> None:
+    # 3 in 1000 predicts 0.06 hits in 20 searches, and 3 in 300 predicts 2 in 200: both noise.
+    assert absorbed([use("old", 400, 1000, 3), use("new", 30, 20, 0)]) is None
+    assert absorbed([use("old", 400, 300, 3), use("new", 30, 200, 1)]) is None
+    # Due 3 hits (3 in 300 over 300 searches) and saw none: absorbed.
+    assert absorbed([use("old", 400, 300, 3), use("new", 30, 300, 0)]) == ("old", "new")
+
+
 def mine(db: psycopg.Connection, entry_id: uuid.UUID, kind: str | None = None) -> list[DecayFlag]:
     """This entry's flags; other tests' models can add an absorbed flag, so filter by kind."""
     return [f for f in decay_flags(db) if f.entry_id == entry_id and kind in {None, f.kind}]

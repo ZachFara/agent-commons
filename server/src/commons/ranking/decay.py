@@ -125,8 +125,11 @@ def absorbed(uses: Sequence[ModelUse]) -> tuple[str, str] | None:
             continue
         old_rate = old.retrievals / old.searches
         for new in ordered[index + 1 :]:
-            if new.searches >= MIN_SEARCHES and new.retrievals / new.searches <= (
-                old_rate * ABSORBED_RATIO
+            # Silence means something only if the older rate predicts MIN_SAMPLES hits.
+            if (
+                new.searches >= MIN_SEARCHES
+                and new.searches * old_rate >= MIN_SAMPLES
+                and new.retrievals / new.searches <= old_rate * ABSORBED_RATIO
             ):
                 return old.model, new.model
     return None
