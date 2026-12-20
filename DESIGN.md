@@ -51,12 +51,13 @@ Built:
 - outcomes: one per retrieval. `used` (yes, partial, no) from the diff (decision 0036); outcome (tests_passed, tests_failed, error_resolved, error_persisted, user_accepted, user_rejected, abandoned, unknown); evidence; agent_assessment, kept apart; cost columns from the Stop hook.
 - reporters (pseudonym, reliability, privacy_default, role, trust_level), api_keys (decision 0032), reviews (any number per entry, source agent or human), models, corrections and the `counted_` views (decision 0030), doc_lookups, traces, ranking_snapshots, counterfactual_runs.
 - attribution_verdicts (migration 0036, decision 2026-12-19-MIT-957-layered-attribution): one row per retrieval, attribution model (event_rule, diff_check, holdout, replay, verifiable_self_report, self_report, llm_judge, survival) and model_version, with result (helpful, harmful, ignored, unknown), the nullable measures (confidence, anchors_touched, diff_match, check_passed, attempts_after, tokens_after, survived_days), evidence and `used_for_credit`. A trigger copies `diff_check` (credited) and `self_report` (never credited) from every outcome write; counts read `counted_attribution_verdicts`, which follows the retrieval's and outcome's exclusion.
+- entry fields of the Dec 2026 design (migration 0029, MIT-949): `error_signature_hash` (indexed) of the symptom; `anchors`, the files (repo-relative), packages with version ranges, commands (command keys) and flags the fix points to, derived by `domain/anchors.py` on every write and by `commons admin backfill-anchors`; `failed_approaches`, an optional `propose` argument, redacted and risk-scanned, kept out of search hits; `attempts`, `time_to_fix_seconds` and `command_length`, NULL until capture writes them; `source` (captured, docs, github_issue, changelog, seed, import).
 - prompt_versions: the server and hook texts served, hashed, with `prompt_version_id` on searches, retrievals and entries and `tasks.hook_prompt_version_id` (decision `2026-11-07-MIT-566-prompt-versions`).
 
 **Planned** (Dec 2026, not in the schema yet; each lands with its ticket's migration):
 
 - Capture (M1): command events with a normalized command key, per-test results, and recoveries.
-- entries: `error_signature`, `anchors` (files, packages, commands, flags the fix points to), `failed_approaches`, `attempts`, `time_to_fix_seconds`, `command_length`, `capture_config`, `capture_cost`, `trigger_type` (fork, stop_hook, extractor, fallback, manual), `source` (captured, or the fallback source), `pool` (public or a company's private pool), `deleted_at`.
+- entries: `capture_config`, `capture_cost`, `trigger_type` (fork, stop_hook, extractor, fallback, manual), `pool` (public or a company's private pool), `deleted_at`.
 - retrievals: `path` (which querying path), `injected` (false when held out), `template_version`, `tokens_injected`.
 
 How the note's fields map onto what exists:
@@ -75,7 +76,7 @@ How the note's fields map onto what exists:
 All tools return JSON with structured errors. The calling model comes from the SessionStart record for the task, else the optional `model` argument, else unknown (decision 0009).
 
 - `search(query, task_id, environment?, limit=5, model?)`: entries ranked by relevance × outcome score × version factor (decision 0025), each with a provenance line; results wrapped in `data` with an untrusted note, plus a `store` field. Logs the search and its retrievals.
-- `propose(symptom, environment, cause, fix, domains, repro?, task_id, model?)`: a pending entry after secret scanning and redaction; returns the redaction report.
+- `propose(symptom, environment, cause, fix, domains, repro?, task_id, model?, failed_approaches?)`: a pending entry after secret scanning and redaction; returns the redaction report.
 - `report(task_id, entry_id, agent_assessment, outcome?, evidence?, applied?)`: the self-report; observed fields win. `applied: {entry_id, quoted_change}` is checked against the session's edits by the Stop hook (attribution model E, decision 2026-12-20-MIT-962-self-report-and-judge).
 - `approve`, `reject`: agent reviews, always provisional (decision 0018). Human reviews come from `commons review` and the dashboard.
 - `pending()`, `status()`: the review queue and store statistics.

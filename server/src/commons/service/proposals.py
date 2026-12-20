@@ -5,6 +5,7 @@ from commons.domain.entries import EntryStatus, Proposal, validate_proposal
 from commons.domain.prompts import PromptVersion
 from commons.privacy.redaction import redact_proposal
 from commons.privacy.risks import scan_proposal
+from commons.service.anchors import store_derived
 from commons.service.duplicates import flag_duplicates
 from commons.service.environments import for_sharing
 from commons.service.identity import current_model, current_reporter
@@ -53,6 +54,7 @@ def propose(
             prompt_version_id=prompt_version_id(conn, prompt),
         )
         set_risk_report(conn, entry_id, risk_report)
+        store_derived(conn, entry_id, redacted.symptom, redacted.fix, redacted.environment)
         # Flagged for the reviewer only: the reply to the agent is unchanged (decision 0027).
         candidates = flag_duplicates(conn, entry_id, redacted, reporter)
         risky = bool(risk_report.get("findings"))
