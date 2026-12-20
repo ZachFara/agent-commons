@@ -67,7 +67,9 @@ TABLES = {
         "confirmed_at",
         "imported_from",
         "prompt_version_id",
+        "deleted_at",
     },
+    "deletions": {"requested_by", "entry_ids"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
     "purges": {
         "reporter_id",
@@ -109,6 +111,11 @@ TABLES = {
         "excluded",
         "revision",
         "prompt_version_id",
+        "path",
+        "injected",
+        "template_version_id",
+        "tokens_injected",
+        "search_id",
     },
     "searches": {
         "task_id",
@@ -324,3 +331,13 @@ def test_updated_at_is_maintained_on_update(db: psycopg.Connection) -> None:
         "SELECT updated_at = now(), created_at < now() FROM entries WHERE id = %s", (entry_id,)
     ).fetchone()
     assert row == (True, True)
+
+
+def test_task_events_are_found_by_error_signature_hash(db: psycopg.Connection) -> None:
+    """The later lookups by signature (matching, push at failure, difficulty) use the index."""
+    db.execute("SET LOCAL enable_seqscan = off")
+    plan = db.execute(
+        "EXPLAIN SELECT task_id FROM task_events WHERE data #>> '{error_signature,hash}' = %s",
+        ("0123456789abcdef",),
+    ).fetchall()
+    assert "task_events_error_signature_idx" in str(plan)

@@ -8,6 +8,7 @@ from commons.store.connection import Connection
 
 IN_QUEUE = (
     "NOT e.human_reviewed AND e.status <> 'retired' AND (NOT e.provisional OR e.sampled) "
+    "AND e.deleted_at IS NULL "
     "AND NOT EXISTS (SELECT 1 FROM reporters qr WHERE qr.id = e.created_by "
     "AND qr.suspended_at IS NOT NULL)"
 )

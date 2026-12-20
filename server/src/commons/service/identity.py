@@ -15,13 +15,12 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from commons.domain.errors import NotInitializedError, NotPermittedError
+from commons.domain.injection import InjectionConfig, injection_config
 from commons.domain.reporters import PrivacyDefault, validate_pseudonym
 from commons.privacy.redaction import scrub
 from commons.store.connection import Connection, database_label
 from commons.store.models import model_id
 from commons.store.reporters import find_reporter, pseudonym_of, upsert_reporter
-
-UNKNOWN_MODEL = "unknown"
 
 # Hosted mode (decision 0018): identity comes only from the request's API key, never from a
 # config file on the server. The entry point sets _HOSTED; each request sets _REQUEST_REPORTER.
@@ -39,6 +38,11 @@ def serving_hosted() -> Iterator[None]:
         yield
     finally:
         _HOSTED.reset(token)
+
+
+def is_hosted() -> bool:
+    """Whether this process serves a hosted (shared) store rather than a local one."""
+    return _HOSTED.get()
 
 
 @contextmanager
@@ -139,6 +143,11 @@ def configured_test_runners() -> list[str]:
     return [r for r in runners if isinstance(r, str)] if isinstance(runners, list) else []
 
 
+def configured_injection() -> InjectionConfig:
+    """Return the config's `injection` section over the defaults (MIT-950)."""
+    return injection_config(read_config().get("injection"))
+
+
 def current_reporter(conn: Connection) -> UUID:
     """Return the calling reporter: the request's key holder, else this machine's identity."""
     if (requested := _REQUEST_REPORTER.get()) is not None:
@@ -159,7 +168,7 @@ def current_reporter(conn: Connection) -> UUID:
 
 def current_model(conn: Connection, model: str | None) -> UUID:
     """Return the model row for the calling model (decision 0009), or `unknown`."""
-    return model_id(conn, (model or "").strip() or UNKNOWN_MODEL)
+    return model_id(conn, model)
 
 
 def current_pseudonym(conn: Connection) -> str:

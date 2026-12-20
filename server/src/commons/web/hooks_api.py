@@ -22,7 +22,13 @@ from starlette.routing import Route
 
 from commons.domain.commands import MAX_KEY_LENGTH
 from commons.domain.entries import Proposal
-from commons.domain.errors import InvalidInputError, NotPermittedError, RateLimitedError
+from commons.domain.errors import (
+    InvalidInputError,
+    NotFoundError,
+    NotPermittedError,
+    RateLimitedError,
+)
+from commons.domain.injection import Cue, injection_config, push_path
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -34,10 +40,19 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
+from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
+from commons.privacy.error_signatures import (
+    MAX_LIBRARY_LENGTH,
+    MAX_TEMPLATE_LENGTH,
+    MAX_TYPE_LENGTH,
+    ErrorSignature,
+    signature,
+)
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
@@ -65,9 +80,12 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "tool-use": _tool_use,
         "retrievals": _retrievals,
         "stop": _stop,
+        "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
+        "inject": _inject,
         "mine": _mine,
+        "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
         "import": _import,
     }
@@ -205,7 +223,7 @@ def _tool_use(conn: Connection, body: Body) -> Body:
     hooks.record_tool_use(
         conn,
         _session_id(body),
-        _test_run(body.get("test_run"), body.get("test_run_at"), body.get("test_results")),
+        _test_run(body),
         _file_change(body.get("file_change")),
         _doc_lookup(body.get("doc_lookup")),
         _command_run(body.get("command_run")),  # absent from hooks before MIT-942
@@ -213,19 +231,60 @@ def _tool_use(conn: Connection, body: Body) -> Body:
     return {}
 
 
-def _test_run(value: object, at: object, tests: object) -> dict[str, object] | None:
-    """Return the run to store, with the client's time of it and its test ids when sent.
+def _test_run(body: Body) -> dict[str, object] | None:
+    """Return the run to store, with what the client sent beside it.
 
-    Hooks from before MIT-680 send no time, and those from before MIT-944 no test ids.
+    That is the client's time of the run (absent before MIT-680), its test ids (absent before
+    MIT-944) and a failed run's error signature (absent before MIT-943).
     """
-    run = _run_shape(value)
+    run = _run_shape(body.get("test_run"))
     if run is None:
         return None
-    if at is not None:
+    if (at := body.get("test_run_at")) is not None:
         run["at"] = _aware_time(at, "test_run_at").isoformat()
-    if tests is not None:
+    if (tests := body.get("test_results")) is not None:
         run.update(_test_results(tests))
+    if (found := body.get("test_run_error_signature")) is not None:
+        run["error_signature"] = _error_signature(found).as_json()
     return run
+
+
+_SIGNATURE_KEYS = frozenset({"error_type", "message_template", "library", "hash", "version"})
+_SIGNATURE_HASH = re.compile(r"[0-9a-f]{16}")
+
+
+def _error_signature(value: object) -> ErrorSignature:
+    """Check a client's signature; keep its fields scrubbed, with the hash they give here."""
+    if not (
+        isinstance(value, dict)
+        and set(value) == _SIGNATURE_KEYS
+        and _short_text(value["error_type"], MAX_TYPE_LENGTH)
+        # A bare raise or assert has an empty template, so this field alone may be empty.
+        and isinstance(value["message_template"], str)
+        and len(value["message_template"]) <= MAX_TEMPLATE_LENGTH
+        and (value["library"] is None or _short_text(value["library"], MAX_LIBRARY_LENGTH))
+        and isinstance(value["hash"], str)
+        and _SIGNATURE_HASH.fullmatch(value["hash"])
+        and type(value["version"]) is int
+        and value["version"] > 0
+    ):
+        msg = (
+            "test_run_error_signature must be {error_type, message_template, library, hash, "
+            "version}: short strings (library may be null, message_template may be empty), "
+            "16 hex digits, a positive integer."
+        )
+        raise InvalidInputError(msg)
+    library = value["library"]
+    return signature(
+        scrub(value["error_type"]),
+        scrub(value["message_template"]),
+        None if library is None else scrub(library),
+        value["version"],
+    )
+
+
+def _short_text(value: object, limit: int) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit
 
 
 def _test_results(value: object) -> dict[str, object]:
@@ -371,14 +430,44 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "fix": item.fix,
                 "retrieved_at": item.retrieved_at.isoformat(),
                 "reported": item.reported,
+                "quoted_change": item.quoted_change,
             }
             for item in items
         ]
     }
 
 
+def _inject(conn: Connection, body: Body) -> Body:
+    """Render a push path's injection on the server, which owns the templates (MIT-950)."""
+    query, environment = body["query"], body.get("environment")
+    if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
+        msg = "query must be a string and environment an object."
+        raise InvalidInputError(msg)
+    cue = Cue(push_path(body["path"]), query, environment)
+    config = injection_config(body.get("injection"))
+    injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:
+        return {"context": None, "entry_ids": []}
+    return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
+
+
 def _mine(conn: Connection, _body: Body) -> Body:
     return {"entries": [_mine_json(entry) for entry in contributors.my_entries(conn)]}
+
+
+def _delete_mine(conn: Connection, body: Body) -> Body:
+    """Erase one of the key holder's entries (`entry_id`), or all of them (`all: true`)."""
+    if body.get("all") is True:
+        entry_id = None
+    elif isinstance(body.get("entry_id"), str):
+        entry_id = UUID(body["entry_id"])
+    else:
+        msg = "Send entry_id, or all: true."
+        raise InvalidInputError(msg)
+    try:
+        return {"deleted": deletions.delete_mine(conn, entry_id)}
+    except NotFoundError as error:
+        raise InvalidInputError(str(error)) from error
 
 
 def _mine_json(entry: dict[str, Any]) -> Body:
@@ -426,6 +515,19 @@ def _artifact_frequencies(conn: Connection, _body: Body) -> Body:
     return {"entries": frequencies.entries, "counts": dict(frequencies.counts)}
 
 
+def _quote_matches(value: object) -> dict[str, float]:
+    """Parse `quote_match`: retrieval ids to the share of a quoted change found (model E)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1
+        for v in value.values()
+    ):
+        msg = "quote_match must map retrieval ids to shares between 0 and 1."
+        raise InvalidInputError(msg)
+    return {str(k): float(v) for k, v in value.items()}
+
+
 def _stop(conn: Connection, body: Body) -> Body:
     used_in = body.get("used", {})
     if not isinstance(used_in, dict) or not all(v in _USAGES for v in used_in.values()):
@@ -436,8 +538,11 @@ def _stop(conn: Connection, body: Body) -> Body:
         msg = "matched_at must map retrieval ids to ISO times or null."
         raise InvalidInputError(msg)
     matched = matched_in or {}
+    quoted = _quote_matches(body.get("quote_match"))  # absent from hooks before MIT-962
     used = {
-        UUID(k): UseObservation(v, datetime.fromisoformat(matched[k]) if matched.get(k) else None)
+        UUID(k): UseObservation(
+            v, datetime.fromisoformat(matched[k]) if matched.get(k) else None, quoted.get(k)
+        )
         for k, v in used_in.items()
     }
     result = hooks.finish_turn(
@@ -461,6 +566,22 @@ def _stop(conn: Connection, body: Body) -> Body:
         "searched": result.searched,
         "nudge": result.nudge,
     }
+
+
+def _survival(conn: Connection, body: Body) -> Body:
+    """Store a survival verdict (model H): three values, never code or commit ids."""
+    landed, reverted, days = body["landed"], body["reverted"], body["survived_days"]
+    shaped = isinstance(landed, bool) and isinstance(reverted, bool)
+    counted = days is None or (isinstance(days, int) and not isinstance(days, bool) and days >= 0)
+    if not shaped or not counted or (reverted and not landed) or (landed != (days is not None)):
+        msg = (
+            "landed and reverted must be booleans (reverted only if landed), and survived_days "
+            "a non-negative integer when landed, else null."
+        )
+        raise InvalidInputError(msg)
+    verdict = SurvivalVerdict(landed=landed, reverted=reverted, survived_days=days)
+    retrieval_id = UUID(str(body["retrieval_id"]))
+    return {"recorded": hooks.record_survival(conn, _session_id(body), retrieval_id, verdict)}
 
 
 def _cost(value: object) -> dict[UUID, TaskCost]:

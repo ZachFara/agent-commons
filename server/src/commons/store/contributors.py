@@ -22,7 +22,7 @@ SELECT e.id, e.symptom, e.status::text AS status, e.created_at, e.human_reviewed
        (SELECT count(*) FROM counted_outcomes o JOIN counted_retrievals r
         ON r.id = o.retrieval_id WHERE r.entry_id = e.id AND o.used IN ('yes', 'partial')
         AND o.outcome = ANY(%(success)s::outcome_kind[])) AS worked
-FROM entries e WHERE e.created_by = %(reporter)s
+FROM entries e WHERE e.created_by = %(reporter)s AND e.deleted_at IS NULL
 ORDER BY e.created_at DESC LIMIT %(limit)s
 """
 

@@ -50,3 +50,12 @@ each is versioned and red-teamed. Injections cost context in every session; the 
 and thresholds bound it, and "Are Online Skill and Memory Modules Always Worth Their Tokens"
 says the benefit must be shown against a same-budget baseline. Built in milestone M2 (Push
 querying).
+
+Update (MIT-950): the framework every push path shares is built; see decision
+`2026-12-19-MIT-950-injection-framework`. Templates are a new prompt version kind, `injection`
+(rendered by the server, recorded on each retrieval as `template_version_id`). The config is an
+`injection` object in `config.json`: per path `enabled` and `min_score`, plus
+`session_token_budget`, `max_entries_per_injection`, `once_per_entry_per_session` and `risky`
+(INSTALL.md). Migration 0030 adds `path`, `injected`, `template_version_id`, `tokens_injected`
+and `search_id` to `retrievals`, and lets push rows leave `query` empty outside full_trace.
+The per-path hooks are still to build.

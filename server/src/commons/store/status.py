@@ -12,7 +12,7 @@ from commons.store.reviews import IN_QUEUE
 _TOP_ENTRIES = """
 SELECT e.id AS entry_id, e.symptom, o.used_outcomes, o.successes
 FROM entries e JOIN ({stats}) o ON o.entry_id = e.id
-WHERE e.status = 'approved'
+WHERE e.status = 'approved' AND e.deleted_at IS NULL
 ORDER BY o.successes::float / o.used_outcomes DESC, o.used_outcomes DESC, e.created_at DESC
 LIMIT %(limit)s
 """.replace("{stats}", OUTCOME_STATS)
