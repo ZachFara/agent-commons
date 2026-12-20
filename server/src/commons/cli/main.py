@@ -170,9 +170,42 @@ def _status(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _report(_args: argparse.Namespace) -> int:
+def _report_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json", action="store_true", help="Print only the per-path figures, as JSON."
+    )
+
+
+_PATH_COLUMNS = (
+    "fired",
+    "injected",
+    "held_out",
+    "tokens_injected",
+    "helpful",
+    "harmful",
+    "ignored",
+)
+
+
+def _report(args: argparse.Namespace) -> int:
     with connect() as conn:
+        paths = insights.path_report(conn)
         flags = decay.decay_flags(conn)
+    if args.json:  # read by cost-lens; the shape is in docs/decisions/*-MIT-955-*.md
+        sys.stdout.write(json.dumps({"window_days": 30, "paths": paths}, indent=1) + "\n")
+        return 0
+    sys.stdout.write(
+        "querying paths, last 30 days (verdicts from credited attribution models only):\n"
+        f"  {'path':<14}" + "".join(f"{c:>16}" for c in (*_PATH_COLUMNS, "net_tokens"))
+    )
+    for row in paths:
+        net = "-" if row["net_tokens"] is None else row["net_tokens"]
+        sys.stdout.write(
+            f"\n  {row['path']:<14}"
+            + "".join(f"{row[c]:>16}" for c in _PATH_COLUMNS)
+            + f"{net:>16}"
+        )
+    sys.stdout.write("\n")
     sys.stdout.write(
         "entries flagged as decaying (advice only; retire from the dashboard):\n"
         if flags
@@ -814,7 +847,11 @@ COMMANDS: dict[str, Command] = {
     "pending": Command("List entries awaiting human review.", _pending),
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
-    "report": Command("List entries flagged as stale, absorbed or dormant.", _report),
+    "report": Command(
+        "Per-path figures (--json for cost-lens), then entries flagged as decaying.",
+        _report,
+        _report_arguments,
+    ),
     "join": Command(
         "Join a hosted server: check the key, save it, install hooks.",
         onboarding.join,
