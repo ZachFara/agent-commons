@@ -81,6 +81,7 @@ def test_join_saves_the_server_and_installs_hooks(
     settings = json.loads((machine / "claude" / "settings.json").read_text())
     assert set(settings["hooks"]) == {
         "SessionStart",
+        "PreToolUse",
         "PostToolUse",
         "PostToolUseFailure",
         "UserPromptSubmit",

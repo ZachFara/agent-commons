@@ -320,7 +320,7 @@ def test_compaction_reinjects_only_entries_whose_check_still_fails(session: Sess
     (first, _), (second, _) = command_keys(session)
     session.push(Cue("failure", still, check=first))
     session.push(Cue("failure", fixed, check=second))
-    session.push(Cue("install", unchecked))
+    session.push(Cue("test_output", unchecked))
     session.bash("npm run build")  # that check passes now
 
     context = session.start(source="compact")

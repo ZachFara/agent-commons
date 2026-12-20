@@ -432,7 +432,7 @@ def hosted_session(
     assert holder is not None
     query = word()
     entry_id = factories.entry(db, holder[0], symptom=f"{query} broke the build")
-    body = {"session_id": session, "path": "install", "query": query}
+    body = {"session_id": session, "path": "failure", "query": query}
     return http, task_id, body, entry_id
 
 
@@ -443,8 +443,8 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
 
     assert shown["entry_ids"] == [str(entry_id)]
     assert f'commons_get("{entry_id}")' in shown["context"]
-    assert [path for _, path, *_ in rows(db, task_id)] == ["install"]
-    off = {**body, "injection": {"install": {"enabled": False}}}
+    assert [path for _, path, *_ in rows(db, task_id)] == ["failure"]
+    off = {**body, "injection": {"failure": {"enabled": False}}}
     assert http.post("/api/hooks/inject", json=off).json() == {"context": None, "entry_ids": []}
     refused = http.post("/api/hooks/inject", json={**body, "path": "anywhere"})
     assert refused.status_code == 400
@@ -456,7 +456,7 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
 def test_a_hosted_client_cannot_loosen_the_servers_limits(db: psycopg.Connection) -> None:
     http, task_id, body, _entry_id = hosted_session(db)
     loose = {
-        "install": {"min_score": 0.0},
+        "failure": {"min_score": 0.0},
         "prompt": {"enabled": True, "min_score": 0.0},
         "once_per_entry_per_session": False,
         "session_token_budget": 10**6,
@@ -467,7 +467,7 @@ def test_a_hosted_client_cannot_loosen_the_servers_limits(db: psycopg.Connection
     assert http.post("/api/hooks/inject", json=pushed).json()["context"] is None  # once only
     prompt = http.post("/api/hooks/inject", json={**pushed, "path": "prompt", "query": word()})
     assert prompt.json() == {"context": None, "entry_ids": []}
-    assert [path for _, path, *_ in rows(db, task_id)] == ["install"]
+    assert [path for _, path, *_ in rows(db, task_id)] == ["failure"]
 
 
 def test_hosted_injection_counts_against_the_search_limit(

@@ -7,9 +7,11 @@ left, and logs a retrieval for each entry it chose, including ones the holdout w
 
 import hashlib
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import Literal
 from uuid import UUID
 
+from commons.domain.commands import planned_install
 from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.error_signatures import error_signature
@@ -28,7 +30,7 @@ from commons.store.retrievals import (
     record_pushes,
     still_failing_pushes,
 )
-from commons.store.search import entry_hits, library_hits
+from commons.store.search import anchored_hits, entry_hits, library_hits
 from commons.store.searches import Searcher, privacy_mode
 from commons.store.task_events import (
     last_command_run,
@@ -139,11 +141,33 @@ def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Cand
         libraries = (cue.environment or {}).get("libraries")
         found = library_hits(conn, libraries) if isinstance(libraries, dict) else []
         found = shared_hits(conn, found)  # MIT-970 k rule, as in search
+    elif cue.path in {"install", "edit"}:
+        found = shared_hits(conn, _anchored(conn, cue))  # MIT-970 k rule, as in search
     else:
         found = find_shared(conn, request)  # MIT-970 k rule, ranked before the cut (MIT-984)
         found = _signature_first(found, cue.signature)
     check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
     return [(hit, check) for hit in found]
+
+
+def _anchored(conn: Connection, cue: Cue) -> list[SearchHit]:
+    """Entries tied to an action (MIT-952), with the repo's declared versions in `environment`.
+
+    An install's cue is its command key: entries anchored to that command, or to a package it
+    installs (at the requested version). An edit's is the file's repo-relative path, matched
+    against file anchors as any of its trailing parts: `alembic.ini` matches
+    `server/alembic.ini`.
+    """
+    libraries = (cue.environment or {}).get("libraries")
+    versions = dict(libraries) if isinstance(libraries, dict) else {}
+    if cue.path == "edit":
+        parts = PurePosixPath(cue.query.strip()).parts
+        files = ["/".join(parts[start:]) for start in range(len(parts))]
+        return anchored_hits(conn, versions, files=files)
+    planned = planned_install(cue.query)
+    packages = {} if planned is None else planned.packages
+    versions.update({name: version for name, version in packages.items() if version})
+    return anchored_hits(conn, versions, packages=list(packages), commands=[cue.query.strip()])
 
 
 def _seen(
