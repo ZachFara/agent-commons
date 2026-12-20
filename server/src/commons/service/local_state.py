@@ -129,13 +129,21 @@ def session_salt(session_id: str) -> bytes:
     name = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
     path = state_dir() / "sessions" / f"{name}.salt"
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:  # made by an earlier hook of the session
-        return path.read_bytes()
     salt = secrets.token_bytes(32)
-    with os.fdopen(descriptor, "wb") as file:
+    # Written whole under a private name, then linked into place, so a concurrent hook of the
+    # session never reads a half-written key; the name ends .salt so pruning finds strays.
+    draft = path.with_name(f"{name}-{secrets.token_hex(8)}.salt")
+    with os.fdopen(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
         file.write(salt)
+    try:
+        os.link(draft, path)
+    except FileExistsError:  # made by an earlier hook of the session
+        existing = path.read_bytes()
+        if len(existing) == len(salt):
+            return existing
+        draft.replace(path)  # a short key, never to be used: take its place
+    finally:
+        draft.unlink(missing_ok=True)
     return salt
 
 

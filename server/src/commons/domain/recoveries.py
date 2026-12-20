@@ -275,7 +275,8 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
 
     A command whose key no failing check has goes to the failing command the learned matcher
     scores highest, if any clears its threshold, and later runs of its key join that episode
-    without asking again. If such a run passes, the episode is matched by the classifier.
+    without asking again. An episode any such run fails or passes in is matched by the
+    classifier, whichever key its pass has.
     """
     own: Check = ("command_key", run.key)
     commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
@@ -303,6 +304,8 @@ def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
     elif episode.changed:
         episode.attempts += 1
         episode.changed = False
+    if check[0] == "command_key" and check[1] != run.key:
+        episode.matched_by = "classifier"  # the learned matcher sent this failure here
     episode.keys.add(run.key)
     episode.failed_runs.add(run.at)
     episode.last = run

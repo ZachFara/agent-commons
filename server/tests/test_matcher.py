@@ -15,7 +15,7 @@ from tools import matcher_pairs
 from commons.domain import matcher
 from commons.domain.matcher import Attempt, description_words, features, probability
 from commons.domain.observations import ToolUse
-from commons.service import agent_text, hook_client
+from commons.service import agent_text, hook_client, local_state
 from commons.service.hook_client import LocalBackend
 from commons.service.keys import create_key
 from commons.store.connection import Connection
@@ -73,6 +73,29 @@ def test_description_words_are_keyed_hashes() -> None:
     assert set(first).isdisjoint(description_words("Run the billing tests again", b"session-b"))
     assert all(len(word) == 12 and "billing" not in word for word in first)
     assert len(description_words(" ".join(f"w{n}" for n in range(99)), b"k")) == 32
+
+
+def test_a_session_salt_is_whole_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COMMONS_STATE_DIR", str(tmp_path))
+    salt = local_state.session_salt("s1")
+    assert len(salt) == 32
+    assert local_state.session_salt("s1") == salt
+    assert local_state.session_salt("s2") != salt
+    assert len(list((tmp_path / "sessions").iterdir())) == 2  # no drafts left behind
+
+
+@pytest.mark.parametrize("left", [b"", b"short"])
+def test_an_empty_or_short_salt_file_is_never_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: bytes
+) -> None:
+    """A file a crashed or racing hook left part-written is replaced, never used."""
+    monkeypatch.setenv("COMMONS_STATE_DIR", str(tmp_path))
+    local_state.session_salt("s1")
+    [path] = (tmp_path / "sessions").iterdir()
+    path.write_bytes(left)
+    salt = local_state.session_salt("s1")
+    assert len(salt) == 32
+    assert path.read_bytes() == salt
 
 
 def test_it_matches_only_at_or_above_the_threshold(monkeypatch: pytest.MonkeyPatch) -> None:

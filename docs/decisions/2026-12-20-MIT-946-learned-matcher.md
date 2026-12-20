@@ -20,9 +20,10 @@ Decision:
   subagent apart, so every pair it asks about has the same agent.
 - The detector asks it only about a command whose key no failing check has, against each
   failing command check's latest failure. It takes the best-scoring match at or above
-  `THRESHOLD`; later runs of that key join the episode without asking again. A recovery whose
-  passing run was matched this way is `matched_by = 'classifier'` (least reliable, after
-  `error_signature`) and records `matcher_version` (migration 0053; null on other rows).
+  `THRESHOLD`; later runs of that key join the episode without asking again. A recovery decided
+  by an episode any run joined this way (failing or passing) is `matched_by = 'classifier'`
+  (least reliable, after `error_signature`) and records `matcher_version` (migration 0053;
+  null on other rows).
 - Descriptions: the hook sends each description's distinct words as 12 hex characters of an
   HMAC-SHA256 under a random key kept per session in the state directory
   (`sessions/<hash>.salt`, pruned with the spools). The store can measure overlap within a
