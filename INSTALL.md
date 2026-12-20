@@ -127,8 +127,10 @@ environment and is off without it. GitHub is searched without a token (10 search
 because the repository comes from metadata the package's author writes. What leaves the machine
 is the package name and the error's last line with paths, numbers and search qualifiers taken
 out, and only as the session's privacy mode allows: nothing in `local` mode, and in `entry`
-mode only for packages on the public list (`commons admin refresh-packages`). Summaries that
-carry a command or a host name are dropped. On a hosted server each reporter's lookups are kept
+mode only for packages on the public list (`commons admin refresh-packages`), with only the
+common error words, builtin names and public names of that line. A summary is dropped unless
+every word in it is a plain word, a version or the package's own name or module path, so one
+that carries a command, a flag, a file, a host or another package is never shown. On a hosted server each reporter's lookups are kept
 apart and looked up again after 30 days. Set it in the `fallback` object:
 
 ```json

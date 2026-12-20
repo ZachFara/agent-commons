@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from commons.domain.errors import InvalidInputError
+from commons.domain.tlds import TLDS
 
 ErrorKind = Literal["api", "runtime"]
 # Mirrors the Postgres enum fallback_source.
@@ -233,14 +234,13 @@ _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _WORD = re.compile(r"[a-z0-9]+")
 
 
-def parse_summary(answer: str, findings: list[Finding]) -> Summary | None:
+def parse_summary(answer: str, findings: list[Finding], package: Package) -> Summary | None:
     """Return the summarizer's answer if it is usable, else None.
 
     Usable: one JSON object naming a source by number, with a cause and a fix that are
-    short, carry no links, commands or host names (the only link shown is the source's,
-    which we chose), and copy no run of COPIED_WORDS words from any source. Sources can
-    carry planted instructions; a summary that repeats them, or passes on something to run,
-    is dropped here.
+    short, carry no links or commands, name no package but `package` (the miss's own), and
+    copy no run of COPIED_WORDS words from any source. Sources can carry planted instructions;
+    a summary that repeats them, or passes on something to run or fetch, is dropped here.
     """
     parsed = _json_object(answer)
     number, cause, fix = parsed.get("source"), parsed.get("cause"), parsed.get("fix")
@@ -251,6 +251,7 @@ def parse_summary(answer: str, findings: list[Finding]) -> Summary | None:
         0 < len(f) <= MAX_SUMMARY_FIELD
         and not _links(f)
         and not _commands(f)
+        and all(_allowed(token, package) for token in f.split())
         and not _copies(f, findings)
         for f in fields
     )
@@ -270,23 +271,86 @@ def _links(text: str) -> bool:
     return bool(re.search(r"https?:|www\.|\]\(", text, re.IGNORECASE))
 
 
-# A command to run, or a host to fetch from: a source steering the agent through our summary.
+# A package manager told to fetch something, or a tool that fetches or runs what it is given.
 # Fixes are described in words ("pin numpy below 2"), never handed over as something to run.
 _COMMAND = re.compile(
     r"\b(?:pip3?|pipx|uv|poetry|conda|mamba|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|brew|port"
-    r"|apt|apt-get|yum|dnf|apk|choco|winget|snap)\s+(?:install|add|i|get|exec|dlx|x|run)\b"
+    r"|apt|apt-get|yum|dnf|apk|choco|winget|snap)\s+(?:tool\s+)?(?:install|add|i|get|exec|dlx|x|run)\b"
     r"|\b(?:curl|wget|sudo|su|chmod|chown|iwr|iex|invoke-webrequest|invoke-expression)\b"
-    r"|\brm\s+-|\|\s*(?:ba|z|da)?sh\b|`|\$\(|(?:^|\s)\$\s"
-    # a bare host name: labels ending in a common top-level domain (not `run`, `to` or `info`,
-    # which end Python calls such as `asyncio.run` and `tensor.to`); a TLD followed by another
-    # dotted part or a call is a module path such as `pandas.io.json` or `scipy.io.loadmat()`
-    r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|sh|co|ai|xyz|ru|cn|gg|ly|biz|cc|tk|top)\b(?!\.\w|\()",
+    r"|\|\s*(?:ba|z|da)?sh\b|`|\$\(|(?:^|\s)\$\s",
     re.IGNORECASE,
 )
 
 
 def _commands(text: str) -> bool:
     return _COMMAND.search(text) is not None
+
+
+# What a summary's words may be, token by token (MIT-1006); anything else drops it. A host, an
+# address, a flag, a file or a module path (`setup.py`, `evil.store`, `10.0.0.5`, `-c`) is
+# shaped like none of these, so it is dropped whatever its TLD or tool.
+# Each part at most 4 digits, so `3405803783` and `203.0.29447` are not versions.
+_VERSION = r"[<>=!~^]*v?\d{1,4}(?:\.(?:\d{1,4}|x|\*)){0,2}(?:(?:a|b|rc|\.?dev|\.?post)\d*)?\+?"
+_PROSE = re.compile(
+    # words, with inner hyphens or apostrophes and a C++ or C# suffix; `e.g.`; `64-bit`
+    r"[a-z][a-z0-9]*(?:['\u2019-][a-z0-9]+)*(?:\+\+|#)?|[a-z](?:\.[a-z])+|\d+(?:-[a-z]+)+"
+    rf"|{_VERSION}",
+    re.IGNORECASE,
+)
+# Programs that run or fetch whatever text they are given. They are not PyPI or npm packages,
+# so only a list names them. shortcut: a plain word that is some other package (`requests`)
+# passes, since the public list holds many English words; upgrade if summaries name some.
+# npx, bunx, pnpx and uvx download and run whatever package they're given.
+_PROGRAMS = frozenset({
+    "bash", "bunx", "cmd", "eval", "git", "iex", "iwr", "npx", "pnpx", "powershell", "pwsh",
+    "sh", "uvx", "zsh",
+})  # fmt: skip
+_OPEN = "\"'(\u201c\u2018"
+_CLOSE = "\"')\u201d\u2019,;:!?."
+_DASHES = ("", "-", "\u2013", "\u2014")
+# A module path ending in a TLD or a private suffix is a host (`numpy.dev`, `requests.evil.store`,
+# `requests.internal`); one that goes on past it is a module path (`pandas.io.json`).
+_BYTE = 256
+_HOST_ENDS = TLDS | {
+    "corp", "example", "home", "internal", "intranet", "invalid", "lan", "local", "localdomain",
+    "localhost", "onion", "test",
+}  # fmt: skip
+
+
+def _address(word: str) -> bool:
+    """Whether a resolver reads the dotted number as an IPv4 address (`10.1`, `192.168.1`).
+
+    inet_aton's rules: 2 to 4 parts, a leading 0 means octal, every part but the last is one
+    byte and the last fills the bytes left. A bare number is never one here: `_VERSION` caps it
+    at 4 digits, which as an address is not routable.
+    """
+    parts = word.split(".")
+    if len(parts) not in (2, 3, 4) or not all(part.isdecimal() for part in parts):
+        return False
+    try:
+        *head, last = [int(part, 8 if part[0] == "0" else 10) for part in parts]
+    except ValueError:  # `09`: not octal, so inet_aton refuses it too
+        return False
+    return all(n < _BYTE for n in head) and last < _BYTE ** (5 - len(parts))
+
+
+def _allowed(token: str, package: Package) -> bool:
+    """Whether a summary may carry the token: a plain word or version, or the miss's package.
+
+    The package may be named with a module path or a version: `numpy.core.multiarray`,
+    `numpy<2`. Any other module path, file, host, address or flag is not allowed.
+    """
+    word = token.lstrip(_OPEN).rstrip(_CLOSE)
+    own = re.fullmatch(
+        rf"{re.escape(package.name)}((?:\.\w+)*)(?:[<>=!~^]{_VERSION})?",
+        word,
+        re.IGNORECASE | re.ASCII,
+    )
+    if word in _DASHES or (own and own[1].rpartition(".")[2].lower() not in _HOST_ENDS):
+        return True
+    return (
+        _PROSE.fullmatch(word) is not None and word.lower() not in _PROGRAMS and not _address(word)
+    )
 
 
 def _copies(text: str, findings: list[Finding]) -> bool:

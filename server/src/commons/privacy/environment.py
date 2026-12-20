@@ -7,6 +7,7 @@ the caller. Decision: docs/decisions/2026-12-19-MIT-970-environment-generalizati
 
 import builtins
 import re
+import sys
 from collections.abc import Collection, Mapping
 
 DEFAULT_MIN_CONTRIBUTORS = 3
@@ -137,34 +138,110 @@ _HOST = re.compile(
     r"intranet|home)$",
     re.IGNORECASE,
 )
-# What marks a word as a name in code: a separator, a digit or a camel hump.
-_IN_CODE = re.compile(r"[._:\d-]|[a-z][A-Z]")
 _ROOT = re.compile(r"\.|::")
+# Names every Python or JavaScript program shares: builtins, standard library modules, globals.
+PUBLIC_NAMES = (
+    frozenset(dir(builtins))
+    | frozenset(sys.stdlib_module_names)
+    | BUILTIN_ERRORS
+    | {"NoneType", "Array", "Object", "Promise", "Symbol", "globalThis", "null", "undefined"}
+)
+# The words error messages are written in (MIT-1006). An entry-mode error line keeps only these,
+# builtin and public names; any other word may be an internal name, whatever its shape.
+COMMON_WORDS = frozenset({
+    "a", "abi", "abort", "aborted", "about", "above", "accepted", "access", "across", "after",
+    "again", "against", "alias", "all", "allocate", "allocation", "allowed", "already", "also",
+    "ambiguous", "an", "and", "any", "api", "are", "argument", "arguments", "array", "as",
+    "assertion", "assign", "assigned", "async", "at", "attempt", "attempted", "attribute",
+    "available", "await", "bad", "be", "because", "been", "before", "being", "below", "between",
+    "binary", "blocked", "both", "bound", "broken", "buffer", "build", "built", "but", "by",
+    "cache", "call", "called", "calling", "can", "cannot", "cause", "caused", "certificate",
+    "change", "changed", "character", "check", "child", "circular", "class", "closed", "code",
+    "column", "command", "compatible", "compilation", "compile", "compiled", "compiler",
+    "compiling", "concurrent", "condition", "config", "configuration", "conflict", "conflicting",
+    "connect", "connection", "constructor", "contain", "contains", "context", "convert", "copy",
+    "corrupt", "corrupted", "could", "crash", "crashed", "create", "created", "cycle", "data",
+    "declared", "decode", "default", "defined", "delete", "denied", "dependencies", "dependency",
+    "deprecated", "depth", "descriptor", "detected", "device", "did", "directory", "disabled",
+    "disk", "division", "do", "does", "done", "dumped", "duplicate", "during", "each", "element",
+    "else", "empty", "encode", "encoding", "encountered", "end", "enough", "entry", "enum",
+    "environment", "eof", "error", "errors", "event", "exceeded", "exception", "executable",
+    "execute", "exist", "exists", "exit", "expected", "expecting", "export", "exported", "exports",
+    "expression", "extension", "extra", "fail", "failed", "fails", "failure", "false", "fatal",
+    "fetch", "field", "file", "files", "find", "finished", "first", "float", "for", "format",
+    "found", "frame", "from", "frozen", "function", "functions", "future", "generator", "given",
+    "global", "got", "handle", "handler", "has", "hash", "have", "header", "identifier", "if",
+    "ignored", "illegal", "immutable", "implemented", "implicit", "import", "imported", "imports",
+    "in", "include", "incompatible", "incorrect", "index", "infinite", "inherit", "initialization",
+    "initialize", "initialized", "input", "install", "installed", "instance", "instruction",
+    "integer", "interface", "internal", "interpreter", "interrupted", "into", "invalid", "is", "it",
+    "item", "iterable", "iterator", "its", "kernel", "key", "keyword", "killed", "last", "level",
+    "library", "limit", "line", "link", "linking", "list", "load", "loaded", "loading", "local",
+    "lock", "long", "loop", "malformed", "mapping", "match", "matching", "maximum", "may", "member",
+    "memory", "method", "minimum", "mismatch", "missing", "mode", "modified", "module", "modules",
+    "more", "most", "multiple", "must", "mutable", "name", "named", "names", "native", "need",
+    "needs", "negative", "nested", "network", "new", "no", "non", "none", "nonzero", "not", "null",
+    "number", "object", "of", "on", "one", "only", "open", "operand", "operation", "operator",
+    "option", "or", "ordered", "other", "out", "output", "overflow", "overload", "package",
+    "packages", "panic", "panicked", "parameter", "parent", "parse", "parsing", "partially", "pass",
+    "passed", "path", "peer", "pending", "permission", "permitted", "platform", "please", "pointer",
+    "positional", "possible", "precision", "previous", "private", "process", "property", "protocol",
+    "provide", "provided", "public", "query", "raise", "raised", "range", "reached", "read",
+    "reading", "readonly", "received", "recompile", "recursion", "recursive", "redefinition",
+    "reference", "referenced", "refused", "registered", "rejected", "release", "removed", "renamed",
+    "request", "required", "requirement", "requires", "reserved", "resolve", "resolving",
+    "response", "restricted", "result", "retry", "return", "returned", "root", "run", "running",
+    "runtime", "same", "satisfies", "schema", "scope", "segmentation", "self", "sequence", "server",
+    "set", "shape", "should", "signal", "signature", "size", "slice", "so", "socket", "solution",
+    "some", "source", "space", "specified", "stack", "started", "statement", "static", "status",
+    "still", "stopped", "stream", "string", "subscriptable", "success", "successfully", "such",
+    "support", "supported", "symbol", "syntax", "system", "take", "takes", "target", "terminated",
+    "than", "that", "the", "their", "then", "there", "these", "this", "thread", "through", "thrown",
+    "timed", "timeout", "to", "token", "too", "trace", "traceback", "tried", "try", "tuple", "type",
+    "types", "unable", "unbound", "uncaught", "undefined", "unexpected", "unhandled", "unicode",
+    "unique", "unknown", "unpack", "unreachable", "unrecognized", "unresolved", "unsupported",
+    "update", "upgrade", "usage", "use", "used", "using", "utf", "valid", "value", "values",
+    "variable", "version", "versions", "violation", "void", "warning", "was", "wheel", "when",
+    "where", "which", "while", "will", "with", "without", "would", "write", "writing", "wrong",
+    "yet", "yield", "you", "zero",
+})  # fmt: skip
 
 
 def term_roots(terms: str) -> set[str]:
-    """Return the normalized package each name in the error terms starts with."""
-    return {_root(word) for word in _words(terms) if _IN_CODE.search(word)}
+    """Return the normalized root of each word in the error terms that only a list can vouch for."""
+    return {_root(word) for word in _words(terms) if not _vouched(word)}
 
 
 def generalize_terms(terms: str, known_public_packages: Collection[str]) -> str:
-    """Return the error terms with every name dropped that isn't builtin or public.
+    """Return the error terms with every word dropped that isn't common, builtin or public.
 
-    Kept: plain words, builtin error classes, known error codes, and the public root of a
-    name whose first part is in `known_public_packages` (`numpy.core.multiarray` -> `numpy`,
-    `NumPy`); its later parts may be internal (`requests.acme_internal`), so they are dropped.
-    Dropped: host-like names and any other dotted, underscored, hyphenated, numbered or
-    camel-case name, such as an internal module or class. shortcut: a plain lowercase word
-    that is an internal name is kept, since it reads like English; upgrade if entry-mode
-    lookups are seen carrying one.
+    Kept: common error words (COMMON_WORDS), builtin and standard library names, known error
+    codes, tokens with no letters or digits, and the public root of a name whose first part is
+    builtin or in `known_public_packages` (`numpy.core.multiarray` -> `numpy`, `NumPy`,
+    `asyncio.events` -> `asyncio`); its later parts
+    may be internal (`requests.acme_internal`), so they are dropped. Everything else is dropped,
+    whatever its shape: an internal module, class, host, variable or plain-looking word.
     """
     kept = []
     for token, word in zip(terms.split(), _words(terms), strict=True):
-        if not _IN_CODE.search(word) or word in BUILTIN_ERRORS or _public_code(word):
+        root = _ROOT.split(word, maxsplit=1)[0]
+        if _vouched(word):
             kept.append(token)
-        elif not _HOST.search(word) and _root(word) in known_public_packages:
-            kept.append(_ROOT.split(word, maxsplit=1)[0])
+        elif not _HOST.search(word) and (
+            root in PUBLIC_NAMES or package_name(root) in known_public_packages
+        ):
+            kept.append(root)
     return " ".join(kept)
+
+
+def _vouched(word: str) -> bool:
+    """Whether the word names no one on its own: no list lookup needed."""
+    return (
+        not any(c.isalnum() for c in word)
+        or word.lower() in COMMON_WORDS
+        or word in PUBLIC_NAMES
+        or _public_code(word)
+    )
 
 
 def _public_code(word: str) -> bool:
@@ -172,7 +249,8 @@ def _public_code(word: str) -> bool:
 
 
 def _words(terms: str) -> list[str]:
-    return [token.rstrip(":,;.!?") for token in terms.split()]
+    # Error lines quote and bracket names: `cannot import name 'json' from 'numpy'`, `(not 'int')`.
+    return [token.lstrip("'\"`([{").rstrip("'\"`)]}:,;.!?") for token in terms.split()]
 
 
 def _root(word: str) -> str:

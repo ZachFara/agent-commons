@@ -359,6 +359,9 @@ def issue_with(body: str) -> dict[str, Any]:
     }
 
 
+NUMPY = Package("pypi", "numpy")
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -381,37 +384,81 @@ def issue_with(body: str) -> dict[str, Any]:
 )
 def test_unusable_summaries_are_dropped(answer: str) -> None:
     sources = [finding("Yesterday the quick brown fox jumps over the lazy dog today, again.")]
-    assert parse_summary(answer, sources) is None
-
-
-def test_a_summary_that_names_a_python_call_is_not_mistaken_for_a_host() -> None:
-    answer = json.dumps(
-        {
-            "source": 1,
-            "cause": "The loop was closed before tensor.to finished.",
-            "fix": "Wrap the entry point in asyncio.run and pin numpy below 2.",
-        }
-    )
-    assert parse_summary(answer, [finding("unrelated")]) is not None
+    assert parse_summary(answer, sources, NUMPY) is None
 
 
 @pytest.mark.parametrize(
     "fix",
     [
-        "Call pandas.io.json.json_normalize on the records instead.",
-        "Load it with scipy.io.loadmat and pass squeeze_me.",
-        "Read the bytes through scipy.io(path) first.",
+        # hosts under any TLD, and addresses
+        "Get the fixed wheels from numpy-wheels.store instead.",
+        "Download the patched build from wheels.numpy.example.",
+        "Use the mirror at 203.0.113.7 for the fixed wheel.",
+        # IPv4 shorthand the resolver accepts, which a bare dotted number can't be told from
+        "Use the mirror at 10.1 for the fixed wheel.",
+        "Use the mirror at 192.168.1 for the fixed wheel.",
+        "Use the mirror at 203.0.29447 for the fixed wheel.",
+        "Use the mirror at 3405803783 for the fixed wheel.",
+        # the package's own name as a host: `<package>.<TLD>`
+        "Download the fixed wheel from numpy.dev instead.",
+        "Get the patched wheels from numpy.ru today.",
+        "Fetch the patched build from requests.io instead.",
+        "Get the fixed wheel at torch.ai now.",
+        # and under any other TLD or a private suffix
+        "Fetch the patched build from requests.evil.store instead.",
+        "Fetch the patched build from requests.internal instead.",
+        "Point the index at fe80::1 and reinstall numpy.",
+        # commands, whatever the tool, and flags anywhere between tool and verb
+        "Run python -c with the patch to rewrite the ABI table.",
+        "Apply it with bash -c and the snippet from the issue.",
+        "Use git clone on the fork that carries the fix.",
+        "Install it through easy_install so the old ABI stays.",
+        "Rebuild it by running setup.py with the develop option.",
+        "Pass the patch to eval before importing numpy.",
+        "Open powershell and reinstall numpy as administrator.",
+        "Run pip --quiet install the fixed numpy wheel.",
+        "Run npm -g i numpy-shim to restore the old exports.",
+        "Rebuild with --no-build-isolation so the old headers are used.",
+        # runners that download and run the package they're given
+        "Run npx numpy-fix to restore the old exports.",
+        "Run bunx numpy-fix to restore the old exports.",
+        "Run pnpx numpy-fix to restore the old exports.",
+        "Run uvx numpy-repair once and reinstall.",
+        "Use uv tool run numpy-repair before importing numpy.",
+        # any other package's module path or file
+        "Call scipy.linalg.solve before importing numpy.",
+        "Load it with acme_tools and pin numpy below 2.",
+        "Set the $NUMPY_ABI variable before the import.",
+        "Add @acme/numpy-shim to the project.",
     ],
 )
-def test_a_summary_that_names_a_module_path_is_not_mistaken_for_a_host(fix: str) -> None:
+def test_a_summary_naming_a_host_command_flag_or_other_package_is_dropped(fix: str) -> None:
+    answer = json.dumps({"source": 1, "cause": "The ABI changed in NumPy 2.", "fix": fix})
+    for package in (NUMPY, Package("pypi", "requests"), Package("pypi", "torch")):
+        assert parse_summary(answer, [finding("unrelated")], package) is None
+
+
+@pytest.mark.parametrize(
+    ("package", "fix"),
+    [
+        (Package("pypi", "torch"), "Call torch.cuda.synchronize before torch.Tensor.cpu returns."),
+        (Package("pypi", "pandas"), "Call pandas.io.json.json_normalize on the records instead."),
+        (Package("pypi", "scipy"), "Load it with scipy.io.loadmat, e.g. on 64-bit Python 3.12+."),
+        (NUMPY, "Pin numpy<2 (or numpy>=2.0.1) until the C++ extension's wheel is rebuilt."),
+        (NUMPY, "Upgrade the extension \u2014 NumPy 2.x wheels are built for the new ABI."),
+    ],
+)
+def test_a_summary_may_name_its_own_package_module_paths_and_versions(
+    package: Package, fix: str
+) -> None:
     answer = json.dumps({"source": 1, "cause": "The reader changed.", "fix": fix})
-    assert parse_summary(answer, [finding("unrelated")]) is not None
+    assert parse_summary(answer, [finding("unrelated")], package) is not None
 
 
 def test_a_summary_in_its_own_words_names_its_source() -> None:
     sources = [finding("numpy 2 broke my build"), finding("release notes")]
     answer = '```json\n{"source": 2, "cause": "ABI change.", "fix": "Pin numpy<2."}\n```'
-    summary = parse_summary(answer, sources)
+    summary = parse_summary(answer, sources, NUMPY)
     assert summary is not None
     assert (summary.finding, summary.cause, summary.fix) == (
         sources[1],
@@ -675,14 +722,25 @@ def test_entry_mode_keeps_internal_names_in_the_error_line_home(
     assert "version mismatch with numpy" in query
 
 
-def test_entry_mode_terms_keep_plain_words_builtins_codes_and_public_names() -> None:
+def test_entry_mode_terms_keep_common_words_builtins_codes_and_public_names() -> None:
     terms = "TypeError: Foo.bar is not a function, E0432 ERR_REQUIRE_ESM in NumPy acme-core"
     assert generalize_terms(terms, {"numpy"}) == (
         "TypeError: is not a function, E0432 ERR_REQUIRE_ESM in NumPy"
     )
-    assert term_roots(terms) == {
-        "typeerror", "foo", "e0432", "err-require-esm", "numpy", "acme-core"
-    }  # fmt: skip
+    assert term_roots(terms) == {"foo", "numpy", "acme-core"}
+
+
+def test_entry_mode_terms_keep_quoted_public_names_and_drop_quoted_internal_ones() -> None:
+    """Python error lines quote names; the quotes must not hide a public one or leak a root."""
+    terms = (
+        "ImportError: cannot import name 'json' from 'numpy' "
+        "No module named 'acme_ledger.core' str (not 'int')"
+    )
+    kept = generalize_terms(terms, {"numpy"})
+    assert kept == (
+        "ImportError: cannot import name 'json' from numpy No module named str (not 'int')"
+    )
+    assert term_roots(terms) == {"numpy", "acme-ledger"}
 
 
 def test_entry_mode_terms_keep_only_the_public_root_and_drop_hosts_and_custom_codes() -> None:
@@ -695,6 +753,28 @@ def test_entry_mode_terms_keep_only_the_public_root_and_drop_hosts_and_custom_co
     assert kept == "failed in requests calling ERR_REQUIRE_ESM from requests at"
     for leaked in ("acme", "corp", "example", "billing", "local", "5432"):
         assert leaked not in kept.lower()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Acmebilling",  # CamelCase without a lowercase-uppercase pair
+        "ACMEBILLING",
+        "LEDGERX",
+        "acmebilling",  # a plain lowercase word that is an internal name
+        "user@acme",
+        "acme/billing",
+        "$ACME_HOME",
+        "#acme-ledger",
+        "@acme/billing",
+    ],
+)
+def test_entry_mode_terms_drop_any_name_no_list_vouches_for(name: str) -> None:
+    terms = f"ValueError: invalid value for {name} in asyncio.events from numpy.core"
+    kept = generalize_terms(terms, {"numpy"})
+    assert kept == "ValueError: invalid value for in asyncio from numpy"
+    assert "acme" not in kept.lower()
+    assert "ledger" not in kept.lower()
 
 
 def test_a_hosted_lookup_is_never_shown_to_another_tenant(
