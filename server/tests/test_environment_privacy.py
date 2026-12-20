@@ -22,6 +22,7 @@ from commons.privacy.environment import (
     family_version,
     fix_library,
     generalize_environment,
+    shared_libraries,
     shown_environment,
 )
 from commons.service import environments
@@ -439,3 +440,33 @@ def test_refresh_packages_stores_both_lists_at_most_daily(
     ]
     assert main(["admin", "refresh-packages"]) == 0
     assert "nothing fetched" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("spec", "kept"),
+    [
+        (">=2.31,<3", ">=2.31,<3"),
+        ("^18.2.0", "^18.2.0"),
+        ("  ~= 1.4 ", "~= 1.4"),
+        ("latest", "latest"),
+        ("", ""),
+        ("@ git+https://user:ghp_token@github.com/acme/x.git", None),
+        ("git+ssh://git@github.com/acme/x.git", None),
+        ("file:../x", None),
+        ("workspace:*", None),
+        ("npm:other@1.0.0", None),
+        ("https://registry.acme.internal/x-1.0.tgz", None),
+        ("../local/pkg", None),
+        ("1.0+acme.internal", None),
+    ],
+)
+def test_a_cue_keeps_only_plain_version_specs(spec: str, kept: str | None) -> None:
+    """MIT-994: a direct reference (URL, path, token) drops its library before it is sent."""
+    shared = shared_libraries({"x": spec}, None)
+    assert shared == ({} if kept is None else {"x": kept})
+
+
+def test_outside_full_trace_a_cue_keeps_only_public_names() -> None:
+    libraries = {"Requests": ">=2", "acme_billing": "==1.4", 7: "1"}
+    assert shared_libraries(libraries, {"requests"}) == {"Requests": ">=2"}
+    assert shared_libraries(libraries, None) == {"Requests": ">=2", "acme_billing": "==1.4"}

@@ -19,6 +19,11 @@ def known_packages(conn: Connection, names: Iterable[str]) -> set[str]:
     return {row[0] for row in rows}
 
 
+def public_package_names(conn: Connection) -> list[str]:
+    """Return the whole public package list, for hooks to filter what they send (MIT-994)."""
+    return [row[0] for row in conn.execute("SELECT name FROM public_packages ORDER BY name")]
+
+
 def packages_refreshed_at(conn: Connection) -> datetime | None:
     """Return when the public package list was last refreshed, or None if it never was."""
     row = conn.execute("SELECT max(refreshed_at) FROM public_packages").fetchone()

@@ -101,6 +101,15 @@ against the key's search rate limit. `session_index_size` is how many entry titl
 repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
 when it is on; every prompt sends its SHA-256, never its text.
 
+Against a hosted server the SessionStart index is off unless the `injection` object names
+`session_index`, and a push sends only what the session's privacy mode allows: in `local`,
+nothing; in `entry`, only library names on the public package list (fetched from the server
+once a day) and a failure's error type and signature hash, never its message template; in
+`full_trace`, every library and the template. A failed test run's error signature is sent the
+same way, and the server keeps it so even from older hooks. In every mode a library's version is sent only
+when it is a plain version spec: a dependency given as a URL, a `git+` or `file:` reference or
+a path is left out, with any token in it. An edited file outside the repo is sent as its name.
+
 The `failure` and `test_output` paths fire when a Bash command fails, or when its tests fail
 behind a pipe, and push the fixes for that error once per session. They read the repo's
 lockfiles (`uv.lock`, `poetry.lock`, `requirements*.txt`, `package-lock.json`,

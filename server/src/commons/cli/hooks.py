@@ -7,6 +7,7 @@ directory and the hook exits 0 with no output.
 import json
 import logging
 import os
+import posixpath
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import PurePosixPath
@@ -127,11 +128,14 @@ def _action_cue(payload: Payload) -> Cue | None:
 
 
 def _repo_path(path: str, project: str | None) -> str:
-    """Return the file relative to the project; outside it only its name: no home path leaves."""
-    file = PurePosixPath(path)
-    if project and file.is_relative_to(project):
-        return str(file.relative_to(project))
-    return str(file) if not file.is_absolute() else file.name
+    """Return the file relative to the project; outside it only its name: no home path leaves.
+
+    Normalized first, so `<project>/../../Users/x` is outside it, and no `..` part is sent.
+    """
+    file = PurePosixPath(posixpath.normpath(path))
+    if project and file.is_relative_to(root := posixpath.normpath(project)):
+        return str(file.relative_to(root))
+    return file.name if file.is_absolute() or ".." in file.parts else str(file)
 
 
 # Claude Code drops a hook's additionalContext past this many characters.

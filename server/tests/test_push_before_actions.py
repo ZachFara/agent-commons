@@ -285,8 +285,12 @@ def test_a_file_outside_the_project_is_matched_by_its_name_only(
 
     session.before("Write", {"file_path": "/home/someone/.zshrc", "content": "x"})
     session.before("MultiEdit", {"file_path": str(session.project / "a" / "b.toml")})
+    # Normalized before the project check, so `..` can't climb out of it (MIT-994).
+    session.before("Edit", {"file_path": f"{session.project}/../../Users/name/secret.txt"})
+    session.before("Edit", {"file_path": "../../Users/name/notes.md"})
+    session.before("Edit", {"file_path": f"{session.project}/a/../c.toml"})
 
-    assert sent == [".zshrc", "a/b.toml"]
+    assert sent == [".zshrc", "a/b.toml", "secret.txt", "notes.md", "c.toml"]
 
 
 def test_the_cue_carries_the_repos_declared_versions(
