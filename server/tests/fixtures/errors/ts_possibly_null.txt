@@ -1,0 +1,2 @@
+b.ts(2,1): error TS18047: 'el' is possibly 'null'.
+b.ts(2,4): error TS2339: Property 'value' does not exist on type 'HTMLElement'.

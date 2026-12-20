@@ -6,6 +6,8 @@ sends only derived data to a backend: the local database, or a hosted server.
 
 import hashlib
 import json
+import re
+import tomllib
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
@@ -23,6 +25,7 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
+from commons.domain.injection import Cue
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -45,11 +48,13 @@ from commons.domain.usage import (
     observe_use,
     quote_match,
 )
+from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks, survival
 from commons.service.hooks import StopResult
-from commons.service.identity import configured_test_runners
+from commons.service.identity import configured_injection, configured_test_runners, read_config
+from commons.service.injection import inject_for_session
 from commons.service.local_state import (
     append_spool,
     bind_privacy_mode,
@@ -111,6 +116,14 @@ class HookBackend(Protocol):
         """Return a "since your last session" line, when the store turned that on (0035)."""
         ...
 
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Record that the user submitted a prompt: a task-segment boundary (MIT-953)."""
+        ...
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Return what a push path shows for the cue, rendered by the store, or None."""
+        ...
+
 
 class LocalBackend:
     """Write straight to the database (local mode)."""
@@ -170,6 +183,21 @@ class LocalBackend:
         with self._connection() as conn:
             return contributors.session_feedback(conn)
 
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Record that the user submitted a prompt: its hash and time only."""
+        with self._connection() as conn:
+            hooks.record_prompt(conn, session_id, prompt)
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Decide and log the injection on the local store, with this machine's config."""
+        with self._connection() as conn:
+            shown = inject_for_session(conn, session_id, cue, configured_injection())
+        return None if shown is None else shown.text
+
+
+# Test-run fields sent beside `test_run`, under these body keys.
+_BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
+
 
 class RemoteBackend:
     """Post derived observations to a hosted server's hook API (decision 0018)."""
@@ -224,11 +252,13 @@ class RemoteBackend:
             "test_run": test_run,
             "file_change": file_change,
         }
-        if test_run is not None and "at" in test_run:
+        if test_run is not None:
             # Older servers accept exactly {command, exit_code} in test_run, so the run's
-            # time goes beside it, where they don't look.
-            body["test_run"] = {k: v for k, v in test_run.items() if k != "at"}
-            body["test_run_at"] = test_run["at"]
+            # time and error signature go beside it, where they don't look.
+            body["test_run"] = {k: v for k, v in test_run.items() if k not in _BESIDE_TEST_RUN}
+            body.update(
+                {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
+            )
         if test_run is not None and "tests_truncated" in test_run:
             # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
             shared = shared_test_run(test_run, bound_privacy_mode(session_id))
@@ -330,6 +360,23 @@ class RemoteBackend:
             return None
         return line if isinstance(line, str) else None
 
+    def prompt(self, session_id: str, prompt: dict[str, object]) -> None:
+        """Send that the user submitted a prompt: its hash and time only."""
+        self._post("prompt", {"session_id": session_id, **prompt})
+
+    def inject(self, session_id: str, cue: Cue) -> str | None:
+        """Have the server decide and render the injection, under this machine's config."""
+        body = {
+            "session_id": session_id,
+            "path": cue.path,
+            "query": cue.query,
+            "environment": cue.environment,
+            "check": cue.check,
+            "injection": read_config().get("injection"),
+        }
+        context = self._post("inject", body).get("context")
+        return context if isinstance(context, str) else None
+
     def mine(self) -> list[dict[str, Any]]:
         """Return the key holder's entries, from the server (`commons mine`)."""
         entries: list[dict[str, Any]] = self._post("mine", {})["entries"]
@@ -390,6 +437,8 @@ def on_session_start(
 def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     """Spool scrubbed text locally; send only derived runs, file hashes and doc lookups.
 
+    A failed test run carries its output's error signature, never the output.
+
     A Bash call sends its command's key (MIT-942), and the test run when it ran tests; the
     command and the agent's description of it are spooled, and the description goes up only
     toward full_trace, which the backend enforces. A test run's output is read for its summary
@@ -437,6 +486,9 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     test_run: dict[str, object] | None = None
     if is_test and code is not None:
         test_run = {"command": scrub(command_tail(command)), "exit_code": code, "at": at}
+        found = error_signature(use.output or "") if code != 0 else None
+        if found is not None:
+            test_run["error_signature"] = found.as_json()
         tests = parse_test_results(use.output or "", cut=use.output_cut)
         if tests is not None:
             test_run["failed_tests"] = tests.ids("failed", "error")
@@ -463,6 +515,61 @@ def _command_record(use: ToolUse) -> dict[str, object]:
     if _observing_commands():
         record["exit_code"] = use.exit_code
     return record
+
+
+def on_prompt(backend: HookBackend, session_id: str, prompt: str) -> None:
+    """Record a prompt as a task-segment boundary; only its hash leaves the machine."""
+    at = datetime.now(UTC).isoformat()
+    backend.prompt(session_id, {"prompt_sha256": _sha256(prompt), "at": at})
+
+
+# A PEP 508 requirement's name, then its version spec (extras and markers are dropped).
+_REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)")
+
+
+def repo_libraries(project_dir: str | None) -> dict[str, str]:
+    """Return the direct dependencies the repo declares, by name, with their version specs.
+
+    Read from pyproject.toml's `[project] dependencies` and package.json's `dependencies` and
+    `devDependencies`. shortcut: no lockfiles, so specs not installed versions; swap in the
+    lockfile reader once the failure path has one.
+    """
+    if not project_dir:
+        return {}
+    root = Path(project_dir)
+    try:
+        return {**_pyproject_libraries(root / "pyproject.toml"), **_package_libraries(root)}
+    except (OSError, ValueError):  # unreadable or malformed manifests: no index, never a crash
+        return {}
+
+
+def _pyproject_libraries(path: Path) -> dict[str, str]:
+    project = (
+        tomllib.loads(path.read_text(encoding="utf-8")).get("project") if path.is_file() else None
+    )
+    specs = project.get("dependencies") if isinstance(project, dict) else None
+    matches = [
+        _REQUIREMENT.match(spec)
+        for spec in (specs if isinstance(specs, list) else [])
+        if isinstance(spec, str)
+    ]
+    return {match[1].lower(): match[2].strip() for match in matches if match}
+
+
+def _package_libraries(root: Path) -> dict[str, str]:
+    path = root / "package.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    groups = (
+        [data.get(group) for group in ("dependencies", "devDependencies")]
+        if isinstance(data, dict)
+        else []
+    )
+    return {
+        str(name).lower(): str(spec)
+        for named in groups
+        if isinstance(named, dict)
+        for name, spec in named.items()
+    }
 
 
 def _scrubbed(lookup: DocLookup | None) -> DocLookup | None:

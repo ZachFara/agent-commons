@@ -1,13 +1,15 @@
 """The Claude Code hooks that fence in the agent workflow (.claude/hooks, tools/agent_hooks).
 
 Each hook's `main()` runs in-process on a recorded-shape event. git is real (a minimal
-repository on disk); `gh` is a stub on PATH, since GitHub can't run locally.
+repository on disk); `gh` and Cairn's `taskapp` are stubs on PATH, since GitHub can't run
+locally and Cairn isn't installed in CI.
 """
 
 import io
 import json
 import os
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -23,6 +25,43 @@ def state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = tmp_path / "agents"
     monkeypatch.setenv("AGENTS_STATE_DIR", str(directory))
     return directory
+
+
+# The Cairn issues the `taskapp` stub knows. Zach's MIT-1 and MIT-2 are workable (Commons,
+# For AI); MIT-3 isn't For AI and MIT-50 is in another project.
+CAIRN_ISSUES = [
+    {"id": 1, "key": "MIT-1", "project_id": 13, "label_ids": [5]},
+    {"id": 2, "key": "MIT-2", "project_id": 13, "label_ids": [5]},
+    {"id": 3, "key": "MIT-3", "project_id": 13, "label_ids": []},
+    {"id": 50, "key": "MIT-50", "project_id": 7, "label_ids": [5]},
+    {"id": 601, "key": "MIT-601", "project_id": 13, "label_ids": [4, 5]},
+    {"id": 602, "key": "MIT-602", "project_id": 13, "label_ids": [4, 5]},
+]
+TASKAPP_STUB = """
+import json, sys
+issues = json.loads({issues!r})
+args = sys.argv[1:]
+if args[:3] == ["--json", "issue", "get"]:
+    found = [issue for issue in issues if issue["key"] == args[3]]
+elif args[:4] == ["--json", "api", "call", "issues_get"] and args[4] == "--args":
+    found = [issue for issue in issues if issue["id"] == json.loads(args[5])["id"]]
+else:
+    sys.exit(f"the stub doesn't know {{args}}")
+print(json.dumps(found[0] if found else {{"kind": "NotFound"}}))
+sys.exit(0 if found else 1)
+"""
+
+
+@pytest.fixture(autouse=True)
+def taskapp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `taskapp` stub on PATH that answers cairn_guard's lookups from CAIRN_ISSUES."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "taskapp"
+    body = TASKAPP_STUB.format(issues=json.dumps(CAIRN_ISSUES))
+    stub.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
 
 
 def run(main: Callable[[], int], event: dict[str, object], monkeypatch: pytest.MonkeyPatch) -> int:
@@ -74,6 +113,14 @@ ALLOWED_CAIRN = [
     cairn("add_comment", {"key": "MIT-2", "body": "PR open: https://github.com/x/y/pull/1"}),
     cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "related"}),
     cairn("label_add", {"key": AGENT_TICKET, "label": "For AI"}),
+    cairn("create_issue", {**NEW_ISSUE, "parent_id": 601}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": {"parent_id": 1}}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": {"parent_id": None}}),
+    cairn("add_relation", {"from_key": COMMONS_ISSUE, "to_key": AGENT_TICKET, "kind": "Related"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "part_of"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": "MIT-602", "kind": "part_of"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": "MIT-602", "kind": "blocks"}),
+    cairn("remove_relation", {"from_key": "MIT-602", "to_key": AGENT_TICKET, "kind": "blocks"}),
 ]
 
 DENIED_CAIRN = [
@@ -91,6 +138,34 @@ DENIED_CAIRN = [
     cairn("update_issue", {"key": AGENT_TICKET, "patch": "{}"}),
     cairn("add_comment", {"key": COMMONS_ISSUE, "body": "hi"}),
     cairn("add_relation", {"from_key": COMMONS_ISSUE, "to_key": "MIT-3", "kind": "blocks"}),
+    # Relations that would change how Zach's ticket reads, either way round.
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "blocks"}),
+    cairn("add_relation", {"from_key": COMMONS_ISSUE, "to_key": AGENT_TICKET, "kind": "blocks"}),
+    cairn("add_relation", {"from_key": COMMONS_ISSUE, "to_key": AGENT_TICKET, "kind": "duplicate"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "duplicate"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "follows"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "1"}),
+    cairn("add_relation", {"from_key": COMMONS_ISSUE, "to_key": AGENT_TICKET, "kind": "part_of"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": "MIT-3", "kind": "part_of"}),
+    cairn("add_relation", {"from_key": AGENT_TICKET, "to_key": "--db=/tmp/x", "kind": "part_of"}),
+    cairn(
+        "remove_relation", {"from_key": AGENT_TICKET, "to_key": COMMONS_ISSUE, "kind": "related"}
+    ),
+    cairn("remove_relation", {"from_key": COMMONS_ISSUE, "to_key": AGENT_TICKET, "kind": "blocks"}),
+    # Parents: only an agent's issue or a For AI Commons ticket.
+    cairn("create_issue", {**NEW_ISSUE, "parent_id": 3}),
+    cairn("create_issue", {**NEW_ISSUE, "parent_id": 50}),
+    cairn("create_issue", {**NEW_ISSUE, "parent_id": 999}),
+    cairn("update_issue", {"key": AGENT_TICKET, "patch": {"parent_id": 3}}),
+    cairn("update_issue", {"key": COMMONS_ISSUE, "patch": {"parent_id": 601}}),
+    # Claims: only Commons tickets labelled For AI, by a plain key.
+    cairn("update_issue", {"key": "MIT-3", "patch": {"status_id": "In Progress"}}),
+    cairn("update_issue", {"key": "MIT-50", "patch": {"status_id": "In Progress"}}),
+    cairn("update_issue", {"key": "MIT-999", "patch": {"status_id": "In Progress"}}),
+    cairn("update_issue", {"key": "MIT-1\nMIT-3", "patch": {"status_id": "In Progress"}}),
+    cairn("update_issue", {"key": "MIT-1\n", "patch": {"status_id": "In Progress"}}),
+    cairn("update_issue", {"key": " MIT-601", "patch": {"status_id": "Done"}}),
+    cairn("update_issue", {"key": 601, "patch": {"status_id": "Done"}}),
     cairn("label_add", {"key": COMMONS_ISSUE, "label": "For AI"}),
     cairn("label_remove", {"key": COMMONS_ISSUE, "label": "For AI"}),
     cairn("delete_issue", {"key": AGENT_TICKET}),
@@ -106,8 +181,10 @@ DENIED_CAIRN = [
 
 @pytest.fixture
 def claimed(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Agents created AGENT_TICKET, and moved MIT-2 (one of Zach's tickets) to In Progress."""
+    """Agents created AGENT_TICKET and MIT-602, and moved MIT-2 (Zach's) to In Progress."""
     own_agent_ticket(monkeypatch)
+    with (state_dir / "cairn-owned-issues.txt").open("a", encoding="utf-8") as owned:
+        owned.write("MIT-602\n")
     (state_dir / "claimed-issues.txt").write_text("MIT-2\n", encoding="utf-8")
 
 
@@ -186,7 +263,7 @@ def test_moving_zachs_ticket_to_in_progress_claims_it_for_comments(
     assert run(cairn_guard.main, comment, monkeypatch) == 2
     claim = cairn("update_issue", {"key": COMMONS_ISSUE, "patch": {"status_id": "in progress"}})
     assert run(cairn_guard.main, claim, monkeypatch) == 0
-    assert run(record_issue.main, {**claim, "tool_response": {}}, monkeypatch) == 0
+    assert run(record_issue.main, {**claim, "tool_response": CAIRN_ISSUES[0]}, monkeypatch) == 0
     claimed = (state_dir / "claimed-issues.txt").read_text(encoding="utf-8").split()
     assert claimed == [COMMONS_ISSUE]
     assert run(cairn_guard.main, comment, monkeypatch) == 0
@@ -200,6 +277,38 @@ def test_record_issue_fails_loudly_on_an_unknown_shape(
     assert run(record_issue.main, created([{"type": "text", "text": "Created!"}]), monkeypatch) == 2
     assert "Created!" in (state_dir / "record_issue-unparsed.json").read_text(encoding="utf-8")
     assert "Add it by hand" in capsys.readouterr().err
+
+
+def test_a_claim_records_the_key_cairn_changed(
+    state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The arguments' key may carry anything; the response's is the issue Cairn changed.
+    claim = cairn("update_issue", {"key": "mit-2", "patch": {"status_id": 3}})
+    response = [{"type": "text", "text": json.dumps(CAIRN_ISSUES[1])}]
+    assert run(record_issue.main, {**claim, "tool_response": response}, monkeypatch) == 0
+    assert (state_dir / "claimed-issues.txt").read_text(encoding="utf-8") == "MIT-2\n"
+
+
+@pytest.mark.parametrize("response", [{}, {"key": "MIT-2\nMIT-3"}, {"key": "MIT-٢"}])
+def test_a_claim_without_a_plain_key_in_the_response_fails_loudly(
+    response: object, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claim = cairn("update_issue", {"key": "MIT-2", "patch": {"status_id": "In Progress"}})
+    assert run(record_issue.main, {**claim, "tool_response": response}, monkeypatch) == 2
+    assert (state_dir / "claimed-issues.txt").read_text(encoding="utf-8") == ""
+
+
+def test_a_new_issue_without_a_plain_key_is_not_recorded(
+    state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(record_issue.main, created({**ISSUE, "key": "MIT-601\n"}), monkeypatch) == 2
+    assert (state_dir / "cairn-owned-issues.txt").read_text(encoding="utf-8") == ""
+
+
+def test_cairn_guard_denies_when_cairn_cant_be_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "/nonexistent")
+    claim = cairn("update_issue", {"key": COMMONS_ISSUE, "patch": {"status_id": "In Progress"}})
+    assert run(cairn_guard.main, claim, monkeypatch) == 2
 
 
 # ------------------------------------------------------------------------------ bash_guard
@@ -230,8 +339,7 @@ def checkout(repo: Path, branch: str) -> None:
 @pytest.fixture
 def gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A `gh` stub that answers `gh pr view` with $FAKE_PR_BASE and logs its arguments."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir = tmp_path / "bin"  # the taskapp stub's directory
     log = tmp_path / "gh-args"
     stub = bin_dir / "gh"
     stub.write_text(
@@ -1276,6 +1384,112 @@ def test_bash_guard_crashes_rather_than_allowing(
     monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
     with pytest.raises(error):
         bash_guard.main()
+
+
+# ------------------------------------------------------------------- taskapp in bash_guard
+
+ALLOWED_TASKAPP = [
+    "taskapp issue get MIT-1",
+    "taskapp --json issue list --project Commons --label 'For AI'",
+    "taskapp comment list MIT-1",
+    "taskapp issue similar 'Question: which index?' --project Commons",
+    "taskapp inbox --limit 3",
+    "taskapp metrics --points",
+    "taskapp --db /tmp/other.db issue get MIT-1",
+    "taskapp issue delete MIT-1 --help",
+    "taskapp help issue delete",
+    "taskapp issue help",
+    "taskapp inbox help",
+    "~/.local/bin/taskapp issue get MIT-1 | head -5",
+    "taskapp comment add MIT-601 'Blocked: tests need Docker'",
+    "taskapp comment add MIT-2 'PR open: https://github.com/x/y/pull/1'",
+    "taskapp --agent Curia issue update MIT-601 --status Done --clear-due",
+    "taskapp issue update --title=x MIT-601",
+    "taskapp label add MIT-601 'For AI'",
+    "taskapp relation add MIT-1 related MIT-601",
+    "taskapp relation add MIT-601 part_of MIT-1",
+    "taskapp relation remove MIT-601 blocks MIT-602 --json",
+]
+
+DENIED_TASKAPP = [
+    # Writes cairn_guard would deny as MCP calls.
+    "taskapp issue update MIT-1 --status Done",
+    "taskapp issue update MIT-601 --project Cairn",
+    "taskapp comment add MIT-1 hi",
+    "taskapp comment add MIT-1 -- --help",
+    "taskapp label add MIT-1 'For AI'",
+    "taskapp relation add MIT-601 blocks MIT-1",
+    "taskapp relation add MIT-1 duplicate MIT-601",
+    "taskapp relation remove MIT-601 related MIT-1",
+    "taskapp --db /tmp/other.db comment add MIT-601 hi",
+    "taskapp issue update MIT-601 --db=/tmp/other.db --status Done",
+    # Claims and new issues go through the MCP tools, which record_issue sees.
+    "taskapp issue update MIT-1 --status 'In Progress'",
+    "taskapp issue create 'x' --project Commons --label 'By AI'",
+    "taskapp add 'Pay rent friday p1'",
+    # Every other write.
+    "taskapp issue archive MIT-601",
+    "taskapp issue delete MIT-1 --yes",
+    "taskapp issue defer MIT-1 2027-01-01",
+    "taskapp issue wait MIT-1 --on Zach",
+    "taskapp inbox process MIT-1 --trash",
+    "taskapp api call issues_delete --args '{}'",
+    "taskapp undo",
+    "taskapp redo",
+    "taskapp archive empty --yes",
+    "taskapp label create Mine",
+    "taskapp restore --db /tmp/new.db x",
+    # `help` is an argument, not clap's help, after a command without subcommands.
+    "taskapp add help",
+    "bash -c 'taskapp add help'",
+    "taskapp setup help ZZ",
+    # Forms the guard can't read.
+    "taskapp issue update MIT-601 --proj Cairn",
+    "taskapp comment add MIT-601",
+    "taskapp comment add MIT-601 a b",
+    "taskapp -x issue get MIT-1",
+    "taskapp issue update ' MIT-601' --status Done",
+    # Wrappers.
+    "bash -c 'taskapp undo'",
+    "echo MIT-1 | xargs taskapp issue delete",
+    "/opt/bin/taskapp undo",
+    "env TASKAPP_AGENT=x taskapp redo",
+    "git status && taskapp comment add MIT-1 hi",
+]
+
+
+@pytest.mark.usefixtures("claimed")
+@pytest.mark.parametrize("command", ALLOWED_TASKAPP)
+def test_bash_guard_allows_taskapp_reads_and_owned_writes(
+    command: str, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert bash(command, repo, monkeypatch) == 0
+
+
+@pytest.mark.usefixtures("claimed")
+@pytest.mark.parametrize("command", DENIED_TASKAPP)
+def test_bash_guard_denies_taskapp_writes_cairn_guard_would(
+    command: str,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert bash(command, repo, monkeypatch) == 2
+    assert capsys.readouterr().err.startswith("Blocked: ")
+
+
+@pytest.mark.usefixtures("claimed")
+def test_bash_guard_gives_coders_no_taskapp_writes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def as_coder(command: str) -> int:
+        event: dict[str, object] = {"tool_input": {"command": command}, "agent_type": "coder"}
+        event["cwd"] = str(repo)
+        return run(bash_guard.main, event, monkeypatch)
+
+    assert as_coder("taskapp issue get MIT-1") == 0
+    assert as_coder("taskapp comment add MIT-601 hi") == 2
+    assert as_coder("bash -c 'taskapp comment add MIT-601 hi'") == 2
 
 
 # ------------------------------------------------------------------------------- wiring
