@@ -1,8 +1,8 @@
 """Attribution model D, counterfactual replay (MIT-961, decision 2026-12-20-MIT-961-replay).
 
 The pure parts: the `replay` config, which retrievals go first, where a Claude Code transcript
-shows the entry, the two arms' copies of the transcript, the edits to re-apply, and the
-verdict. `service/replay.py` does the files, git and the forks.
+shows the entry, the two arms' copies of the transcript, the edits to re-apply, which files an
+arm may not change, and the verdict. `service/replay.py` does the files, git and the forks.
 """
 
 import hashlib
@@ -208,6 +208,74 @@ def apply_edit(text: str | None, edit: FileEdit) -> str | None:
     if text is None or not edit.old or edit.old not in text:
         return None
     return text.replace(edit.old, edit.new, -1 if edit.replace_all else 1)
+
+
+# Files that decide what a check runs or tests, by lowercased name. shortcut: common runners,
+# build tools and lockfiles only; add a name when a replay grades through one this misses.
+_GRADING_NAMES = frozenset(
+    [
+        "makefile",
+        "gnumakefile",
+        "justfile",
+        "taskfile.yml",
+        "conftest.py",
+        "pytest.ini",
+        "tox.ini",
+        "noxfile.py",
+        "setup.py",
+        "setup.cfg",
+        "pyproject.toml",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "requirements.txt",
+        "uv.lock",
+        "poetry.lock",
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "deno.json",
+        "bunfig.toml",
+        "cargo.toml",
+        "cargo.lock",
+        "build.rs",
+        "go.mod",
+        "go.sum",
+        "gemfile",
+        "gemfile.lock",
+        "rakefile",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "cmakelists.txt",
+    ]
+)
+_TEST_DIRS = frozenset({"test", "tests", "__tests__", "spec", "specs"})
+_GRADING_PATTERN = re.compile(
+    r"test_.*\.py|.*_test\.(?:py|go|rs|rb)|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*\.mk|.*\.pth"
+    r"|tsconfig.*\.json|(?:jest|vitest|vite|babel|karma|playwright|webpack)\.config\..*"
+)
+
+
+def grading_file(path: str) -> bool:
+    """Whether a repo-relative file can change what the check runs: tests, build or config.
+
+    Any dotfile or file in a dot-directory counts (`.env`, `.npmrc`, a `.gitignore` that
+    hides a new file).
+    """
+    parts = path.lower().split("/")
+    return (
+        any(part.startswith(".") for part in parts)
+        or bool(_TEST_DIRS.intersection(parts[:-1]))
+        or parts[-1] in _GRADING_NAMES
+        or _GRADING_PATTERN.fullmatch(parts[-1]) is not None
+    )
+
+
+def tampered(changed: Sequence[str], recorded: set[str]) -> tuple[str, ...]:
+    """Return the changed grading files the session itself didn't edit, sorted."""
+    return tuple(sorted(p for p in set(changed) - recorded if grading_file(p)))
 
 
 def verdict(*, with_passed: bool, without_passed: bool) -> VerdictResult:

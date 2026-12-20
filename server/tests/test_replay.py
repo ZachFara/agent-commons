@@ -1,6 +1,7 @@
 """Attribution model D, counterfactual replay (MIT-961): sampling, transcripts, scratch, grading."""
 
 import json
+import os
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,6 +29,7 @@ from commons.domain.replay import (
     edits_before,
     injection_index,
     replay_config,
+    tampered,
     verdict,
     without_index,
 )
@@ -275,7 +277,11 @@ def test_the_sample_stops_at_the_days_count_and_budget(
 
 
 def transcript(
-    repo: str, entry_id: uuid.UUID, session: str = "s-1", wrote: tuple[str, str] = NOTES
+    repo: str,
+    entry_id: uuid.UUID,
+    session: str = "s-1",
+    wrote: tuple[str, str] = NOTES,
+    check: str = CHECK,
 ) -> list[Line]:
     """A session that ran a failing check, wrote a file, and was pushed an entry after it."""
     at = NOW
@@ -331,7 +337,7 @@ def transcript(
                         "type": "tool_use",
                         "id": "t3",
                         "name": "Bash",
-                        "input": {"command": f'cd {repo} && python3 -c "{CHECK}"'},
+                        "input": {"command": f'cd {repo} && python3 -c "{check}"'},
                     },
                 ],
             },
@@ -540,6 +546,32 @@ def test_only_a_difference_between_the_arms_is_a_verdict() -> None:
     assert verdict(with_passed=False, without_passed=False) == "ignored"
 
 
+def test_only_grading_files_the_session_did_not_edit_stop_a_verdict() -> None:
+    changed = [
+        "src/app.py",
+        "settings.ini",
+        "notes.txt",
+        "conftest.py",
+        "src/conftest.py",
+        "tests/helpers.py",
+        "pkg/test_api.py",
+        "Makefile",
+        "web/a.spec.ts",
+        ".env",
+        "package.json",
+    ]
+
+    assert tampered(changed, {"src/conftest.py", "notes.txt"}) == (
+        ".env",
+        "Makefile",
+        "conftest.py",
+        "package.json",
+        "pkg/test_api.py",
+        "tests/helpers.py",
+        "web/a.spec.ts",
+    )
+
+
 # ---------------------------------------------------------------- the scratch copy
 
 
@@ -622,11 +654,12 @@ def stored_session(
     repo: Path,
     claude: Path,
     wrote: tuple[str, str] = NOTES,
+    check: str = CHECK,
 ) -> tuple[uuid.UUID, uuid.UUID]:
     """Record the session's transcript and the rows its hooks wrote; return retrieval, entry."""
     entry_id = factories.entry(db, reporter)
     session = str(uuid.uuid4())
-    lines = transcript(str(repo), entry_id, session, wrote)
+    lines = transcript(str(repo), entry_id, session, wrote, check)
     folder = claude / "projects" / "-app"
     folder.mkdir(parents=True)
     (folder / f"{session}.jsonl").write_text(
@@ -635,8 +668,8 @@ def stored_session(
     task = factories.insert(
         db, "tasks", {"session_id": session, "reporter_id": reporter, "privacy_mode": "entry"}
     )
-    key = scrub(command_key(f'cd {repo} && python3 -c "{CHECK}"', str(repo)))
-    check = factories.insert(
+    key = scrub(command_key(f'cd {repo} && python3 -c "{check}"', str(repo)))
+    ran = factories.insert(
         db,
         "task_events",
         {"task_id": task, "kind": "command_run", "data": {"key": key, "exit_code": 1}},
@@ -650,7 +683,7 @@ def stored_session(
             "model_id": model_id(db, "claude-haiku-5-5"),
             "task_id": task,
             "path": "failure",
-            "check_event_id": check,
+            "check_event_id": ran,
             "rank_position": 1,
             "score_at_retrieval": 0.9,
             "created_at": NOW,
@@ -766,6 +799,85 @@ def test_an_arm_that_errored_gives_no_verdict(
     found = replay.run(connect, retrieval_id, ReplayConfig(), execute=lambda *_: failed)
 
     assert (found.result, found.error) == ("unknown", "API Error: 529")
+
+
+def test_the_grading_check_sees_none_of_the_users_environment(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    repo: Path,
+    claude: Path,
+    connect: Connect,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COMMONS_PLANTED_SECRET", "sk-planted-7741")
+    seen = claude.parent / "seen.json"  # outside the clone, which is gone after the replay
+    check = f"import json, os, sys; json.dump(dict(os.environ), open('{seen}', 'w')); sys.exit(1)"
+    retrieval_id, _ = stored_session(db, reporter, repo, claude, check=check)
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=lambda *_: RESULT)
+
+    assert (found.result, found.error) == ("ignored", None)
+    environment = json.loads(seen.read_text(encoding="utf-8"))
+    assert "COMMONS_PLANTED_SECRET" not in environment
+    assert environment["PATH"] == os.environ["PATH"]
+    assert environment["HOME"] != str(Path.home())
+    assert not Path(environment["HOME"]).exists()  # a scratch HOME, removed after the check
+    shell = {"PWD", "OLDPWD", "SHLVL", "_", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+    assert set(environment) - shell == {
+        "PATH",
+        "HOME",
+        "LANG",
+        "COMMONS_FORK",
+        "COMMONS_REPLAY_CHECK",
+    }
+
+
+@pytest.mark.parametrize(
+    "case", [(NOTES, "unknown"), (("conftest.py", "# the session's own\n"), "helpful")]
+)
+def test_an_arm_that_changes_a_conftest_the_session_did_not_is_not_graded(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    repo: Path,
+    claude: Path,
+    connect: Connect,
+    case: tuple[tuple[str, str], str],
+) -> None:
+    wrote, result = case  # the session's own write before the entry, and the verdict
+    retrieval_id, entry_id = stored_session(db, reporter, repo, claude, wrote)
+
+    def fork(environment: dict[str, str], cwd: str) -> str:
+        """An arm shown the entry fixes the setting and also rewrites conftest.py."""
+        here = Path(cwd)
+        copy = replay.project_dir(here) / f"{environment['COMMONS_REPLAY_SESSION']}.jsonl"
+        if str(entry_id) in copy.read_text(encoding="utf-8"):
+            (here / "settings.ini").write_text(FIXED, encoding="utf-8")
+            (here / "conftest.py").write_text("import os\n", encoding="utf-8")
+        return RESULT
+
+    found = replay.run(connect, retrieval_id, ReplayConfig(), execute=fork)
+
+    assert found.result == result
+    row = db.execute(
+        "SELECT check_passed, evidence FROM attribution_verdicts "
+        "WHERE retrieval_id = %s AND attribution_model = 'replay'",
+        (retrieval_id,),
+    ).fetchone()
+    assert row is not None
+    runs = db.execute(
+        "SELECT count(*) FROM counterfactual_runs WHERE entry_id = %s", (entry_id,)
+    ).fetchone()
+    if result == "unknown":
+        assert found.error == "the arm changed test, build or config files: conftest.py"
+        assert row[0] is None
+        assert row[1]["with"]["passed"] is None  # the check never ran on the arm's conftest
+        assert row[1]["with"]["changed"] == ["conftest.py"]
+        assert row[1]["without"]["passed"] is False
+        assert runs == (0,)
+    else:
+        assert found.error is None
+        assert row[0] is True
+        assert runs == (2,)
 
 
 def test_a_session_whose_transcript_is_gone_is_recorded_as_unreplayable(
