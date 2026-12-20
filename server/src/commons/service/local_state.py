@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import secrets
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -61,6 +62,7 @@ def prune_spools(now: float | None = None) -> int:
         *directory.glob("*.jsonl"),
         *directory.glob("*.store.json"),
         *directory.glob("*.libraries.json"),
+        *directory.glob("*.salt"),
     ]:
         if path.stat().st_mtime < cutoff:
             path.unlink()
@@ -116,6 +118,25 @@ def save_libraries(session_id: str, libraries: dict[str, str]) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
         json.dump(libraries, file)
+
+
+def session_salt(session_id: str) -> bytes:
+    """Return the session's random key for hashing its descriptions' words (MIT-946).
+
+    It never leaves the machine, so whoever stores the hashes can't look the words up, and
+    two sessions' hashes of one word differ.
+    """
+    name = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    path = state_dir() / "sessions" / f"{name}.salt"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:  # made by an earlier hook of the session
+        return path.read_bytes()
+    salt = secrets.token_bytes(32)
+    with os.fdopen(descriptor, "wb") as file:
+        file.write(salt)
+    return salt
 
 
 def count_skipped_injection(path: str) -> None:

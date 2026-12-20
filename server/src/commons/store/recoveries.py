@@ -30,8 +30,9 @@ def save_recoveries(
         conn.execute(
             "INSERT INTO recoveries (task_id, check_kind, check_key_hash, matched_by, attempts, "
             "first_failed_at, passed_at, error_signature_hashes, file_path_hashes, "
-            "command_length, flaky, searched, subagent, capture_status, excluded) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "command_length, flaky, searched, subagent, capture_status, excluded, "
+            "matcher_version) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
             "ON CONFLICT (task_id, check_key_hash, passed_at) DO NOTHING",
             (
                 task_id,
@@ -49,6 +50,7 @@ def save_recoveries(
                 found.subagent,
                 status,
                 excluded,
+                found.matcher_version,
             ),
         )
 

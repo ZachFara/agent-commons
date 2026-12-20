@@ -27,6 +27,7 @@ from commons.domain.errors import (
 )
 from commons.domain.injection import Cue
 from commons.domain.lockfiles import is_lockfile, parse_lockfile
+from commons.domain.matcher import description_words
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -72,6 +73,7 @@ from commons.service.local_state import (
     read_spool,
     save_frequencies,
     save_libraries,
+    session_salt,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -291,9 +293,7 @@ class RemoteBackend:
                 doc_lookup = replace(doc_lookup, query=None)
             body["doc_lookup"] = asdict(doc_lookup)
         if command_run is not None:  # servers from before MIT-942 never read the key
-            if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
-                command_run = {k: v for k, v in command_run.items() if k != "description"}
-            body["command_run"] = command_run
+            body.update(_command_run_fields(session_id, command_run))
         if agent is not None:
             body["agent_id"] = agent
         self._post("tool-use", body)
@@ -448,6 +448,23 @@ class RemoteBackend:
         return frequencies
 
 
+def _command_run_fields(session_id: str, command_run: dict[str, object]) -> dict[str, object]:
+    """Return a command run's body fields: its description only toward full_trace (0016).
+
+    Older servers check command_run's keys exactly, so the description's word hashes go
+    beside it (MIT-946).
+    """
+    drop = {"description_words"}
+    if bound_privacy_mode(session_id) != "full_trace":  # the description stays here
+        drop.add("description")
+    fields: dict[str, object] = {
+        "command_run": {k: v for k, v in command_run.items() if k not in drop}
+    }
+    if "description_words" in command_run:
+        fields["description_words"] = command_run["description_words"]
+    return fields
+
+
 def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
     return None if record is None else {k: v for k, v in record.items() if k != "agent_id"}
 
@@ -549,6 +566,9 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     if use.description:
         command_run["description_sha256"] = _sha256(use.description)
         command_run["description"] = scrub(use.description[:MAX_COMMAND_LENGTH])
+        # keyed word hashes, in every mode: the matcher's description overlap (MIT-946)
+        words = description_words(use.description, session_salt(use.session_id))
+        command_run["description_words"] = words
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
     return test_run, command_run

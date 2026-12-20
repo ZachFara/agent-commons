@@ -3,10 +3,12 @@
 A recovery is the hooks' own evidence that the agent solved something non-trivial, so it can
 trigger capture without the agent deciding to propose. Over a task's events, in order:
 
-- A *check* is what failed and later passed, matched three ways (design note section 8):
+- A *check* is what failed and later passed, matched four ways (design note section 8):
   the same test id; the same command key (`domain/commands.py`); the same error signature,
-  across commands with different keys. A command is a check only if it runs a program that
-  doesn't fail with nothing wrong (`grep`, `ls` and plumbing are not checks).
+  across commands with different keys; and, for a command whose key no failing check has,
+  the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats a failing command. A
+  command is a check only if it runs a program that doesn't fail with nothing wrong (`grep`,
+  `ls` and plumbing are not checks).
 - A failure is a new *attempt* only if a file changed since the check's previous failure:
   rerunning without an edit adds nothing.
 - The check passes: with at least `min_failures` attempts and a change since the last
@@ -22,10 +24,12 @@ from datetime import datetime, timedelta
 from typing import Literal, get_args
 
 from commons.domain.errors import InvalidInputError
+from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check
 from commons.domain.retries import parse_command
 
 CheckKind = Literal["test", "command"]  # mirrors recovery_check_kind
-MatchKind = Literal["test_id", "command_key", "error_signature"]  # mirrors recovery_match
+# mirrors recovery_match
+MatchKind = Literal["test_id", "command_key", "error_signature", "classifier"]
 CaptureStatus = Literal["pending", "skipped", "forked", "captured", "declined", "failed"]
 _PREFERENCE: tuple[MatchKind, ...] = get_args(MatchKind)  # most reliable first
 Check = tuple[MatchKind, str]
@@ -89,6 +93,7 @@ class Recovery:
     error_signatures: frozenset[str]  # hashes seen on its failures
     files: frozenset[str]  # path hashes changed while it was failing
     command_length: int  # of the passing command's key
+    matcher_version: int | None = None  # domain/matcher.py's, when matched by the classifier
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,14 @@ class _Run:
     failed_tests: frozenset[str]
     passed_tests: frozenset[str]
     signature: str | None
+    description_words: frozenset[str] = frozenset()
+
+    def attempt(self) -> Attempt:
+        """Return the run as the learned matcher reads it."""
+        tests = self.failed_tests | self.passed_tests
+        return Attempt(
+            self.key, self.at, self.description_words, self.signature, tests, self.is_test
+        )
 
 
 @dataclass(frozen=True)
@@ -139,6 +152,7 @@ class _Episode:
     signatures: set[str] = field(default_factory=set)
     keys: set[str] = field(default_factory=set)  # command keys that failed in it
     failed_runs: set[datetime] = field(default_factory=set)
+    last: _Run | None = None  # its latest failure, which the matcher compares a new run with
 
 
 def detect_recoveries(
@@ -194,6 +208,7 @@ def _run(event: TaskEvent, test: Mapping[str, object]) -> _Run:
         failed_tests=_ids(test.get("failed_tests")),
         passed_tests=_ids(test.get("passed_tests")),
         signature=found if isinstance(found, str) else None,
+        description_words=_ids(event.data.get("description_words")),
     )
 
 
@@ -225,11 +240,14 @@ def _stream_recoveries(
 def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
     """Count the run's failures into their episodes; return the episodes its passes close."""
     closed: list[_Episode] = []
-    for check, failed in _results(run):
+    for check, failed in _results(run, failing):
         if failed:
             _fail(failing, check, run)
         elif check in failing:
-            closed.append(failing.pop(check))
+            episode = failing.pop(check)
+            if check[0] == "command_key" and check[1] != run.key:
+                episode.matched_by = "classifier"  # the learned matcher matched the pass
+            closed.append(episode)
     # A signature's or command's episode passes when a check that failed in the same runs
     # passes: the same failures were fixed (a narrower test command before the full one).
     # A signature's episode also passes when one of its commands does.
@@ -241,15 +259,40 @@ def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
     return closed
 
 
-def _results(run: _Run) -> list[tuple[Check, bool]]:
+def _results(run: _Run, failing: dict[Check, _Episode]) -> list[tuple[Check, bool]]:
     """Each check the run failed (True) or passed (False)."""
     results: list[tuple[Check, bool]] = [(("test_id", t), True) for t in run.failed_tests]
     results += [(("test_id", test), False) for test in run.passed_tests]
     if run.exit_code is not None and _is_check(run.key):
-        results.append((("command_key", run.key), run.exit_code != 0))
+        results.append((_command_check(run, failing), run.exit_code != 0))
         if run.exit_code != 0 and run.signature:
             results.append((("error_signature", run.signature), True))
     return results
+
+
+def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
+    """Return the run's command check: its own key's, or a failing command's it repeats.
+
+    A command whose key no failing check has goes to the failing command the learned matcher
+    scores highest, if any clears its threshold, and later runs of its key join that episode
+    without asking again. If such a run passes, the episode is matched by the classifier.
+    """
+    own: Check = ("command_key", run.key)
+    commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
+    if own in commands:
+        return own
+    if joined := [check for check, episode in commands.items() if run.key in episode.keys]:
+        return joined[0]
+    scored = [
+        (found, check)
+        for check, episode in commands.items()
+        if episode.last is not None
+        and (
+            found := same_check(episode.last.attempt(), run.attempt(), code_changed=episode.changed)
+        )
+        is not None
+    ]
+    return max(scored)[1] if scored else own
 
 
 def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
@@ -262,6 +305,7 @@ def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
         episode.changed = False
     episode.keys.add(run.key)
     episode.failed_runs.add(run.at)
+    episode.last = run
     if run.signature:
         episode.signatures.add(run.signature)
 
@@ -296,4 +340,5 @@ def _recovery(
         error_signatures=frozenset().union(*(e.signatures for e in closed)),
         files=frozenset().union(*(e.files for e in same)),
         command_length=len(run.key),
+        matcher_version=MATCHER_VERSION if _PREFERENCE[best] == "classifier" else None,
     )
