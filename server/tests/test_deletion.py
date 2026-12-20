@@ -149,6 +149,30 @@ def test_a_deleted_entry_leaves_the_queue_ranking_and_trust(
     assert (history.approved, history.proposed) == (0, 2)
 
 
+def test_failing_outcomes_do_not_reopen_a_deleted_entry(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = factories.entry(db, reporter, symptom=f"{WORD} third", human_reviewed=True)
+    others = [upsert_reporter(db, f"obs-{uuid.uuid4().hex[:6]}", "entry") for _ in range(2)]
+    for result, by in [("tests_failed", 0), ("error_persisted", 1), ("tests_failed", 0)]:
+        outcome_id = factories.outcome(db, entry_id, others[by], result)
+        db.execute(
+            'UPDATE outcomes SET evidence = \'{"outcome_source": "hook"}\' WHERE id = %s',
+            (outcome_id,),
+        )
+
+    with acting_as(reporter):
+        assert deletions.delete_mine(db, entry_id) == 1
+    ranking.rank(db)
+
+    row = db.execute("SELECT status::text FROM entries WHERE id = %s", (entry_id,)).fetchone()
+    assert row == ("approved",)
+    reopened = db.execute(
+        "SELECT count(*) FROM reviews WHERE entry_id = %s AND decision = 'reopen'", (entry_id,)
+    ).fetchone()
+    assert reopened == (0,)
+
+
 def test_you_can_delete_only_your_own_entries(db: psycopg.Connection, reporter: uuid.UUID) -> None:
     stranger = upsert_reporter(db, f"stranger-{uuid.uuid4().hex[:6]}", "entry")
     theirs = plant(db, stranger)

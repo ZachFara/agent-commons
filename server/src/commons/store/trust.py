@@ -124,7 +124,8 @@ def reviewed_evidence(conn: Connection) -> list[tuple[UUID, int, int, int]]:
     """
     query = sql.SQL(
         "SELECT e.id, evidence.failures, evidence.successes, evidence.failing_reporters "
-        "FROM entries e {evidence} WHERE e.status = 'approved' AND e.human_reviewed"
+        "FROM entries e {evidence} WHERE e.status = 'approved' AND e.human_reviewed "
+        "AND e.deleted_at IS NULL"
     ).format(evidence=FAILURE_EVIDENCE)
     rows = conn.execute(query, FAILURE_PARAMS)
     return [(row[0], row[1], row[2], row[3]) for row in rows]
@@ -134,7 +135,7 @@ def provisional_entries_of(conn: Connection, reporter_id: UUID) -> list[UUID]:
     """Return the reporter's provisional entries no human has reviewed."""
     rows = conn.execute(
         "SELECT id FROM entries WHERE created_by = %s AND provisional AND NOT human_reviewed "
-        "AND status = 'approved'",
+        "AND status = 'approved' AND deleted_at IS NULL",
         (reporter_id,),
     )
     return [entry_id for (entry_id,) in rows]
@@ -154,7 +155,7 @@ def provisional_evidence(conn: Connection) -> list[tuple[UUID, int, int, int]]:
         "FROM entries e JOIN counted_retrievals r ON r.entry_id = e.id "
         "JOIN counted_outcomes o ON o.retrieval_id = r.id "
         "WHERE e.provisional AND NOT e.human_reviewed AND e.confirmed_at IS NULL "
-        "AND e.status = 'approved' AND r.reporter_id <> e.created_by "
+        "AND e.status = 'approved' AND e.deleted_at IS NULL AND r.reporter_id <> e.created_by "
         "AND o.used IN ('yes', 'partial') AND o.evidence->>'outcome_source' = 'hook' "
         "GROUP BY e.id"
     )
