@@ -9,7 +9,7 @@ as unverified outside info. Each error signature is looked up once and cached in
 After enough helpful credited verdicts from enough reporters the entry joins the review queue.
 
 What may leave the machine follows the session's privacy mode (MIT-992): nothing in local
-mode, and in entry mode only the error line's plain words and public names, about a package
+mode, and in entry mode only the error line's common words and public names, about a package
 on the public list.
 A hosted server keeps each reporter's lookups apart and looks them up again after EXPIRE, so
 one client's error text never plants an entry that other tenants are shown.
@@ -236,7 +236,7 @@ def look_up(miss: Miss, fallback: Fallback) -> tuple[Summary, str] | None:
         if not findings:
             return None
         answer = summarize(http, fallback.anthropic_key, summarizer_request(miss.terms, findings))
-    summary = parse_summary(answer, findings) if answer else None
+    summary = parse_summary(answer, findings, miss.package) if answer else None
     version = miss.package.installed or found.latest
     return None if summary is None or version is None else (summary, version)
 
