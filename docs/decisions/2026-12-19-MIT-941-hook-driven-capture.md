@@ -55,7 +55,7 @@ Results (MIT-947, 2026-12-20): step 3 is built (`service/capture.py`, off by def
 detached `commons capture run <recovery id>`, which resumes the session with
 `--fork-session` and the capture prompt (`agent_text.CAPTURE_PROMPT`, prompt kind `capture`,
 recorded as `recoveries.capture_prompt_version_id`). The copy proposes under its own task id;
-its entries get `trigger_type = fork` (migration 0027), its cost and the recovery's
+its entries get `trigger_type = fork` (migration 0054), its cost and the recovery's
 difficulty, and the recovery becomes `captured`, `declined` or `failed`. Only a local store
 forks; hosted recoveries stay `pending`. Measured so far:
 - Cache: `--disallowedTools` changes the tool list and missed the parent's cache entirely

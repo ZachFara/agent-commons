@@ -4,8 +4,8 @@
 --   `fork` a capture fork's; `stop_hook`, `extractor` and `manual` are reserved for those
 --   capture routes (design note section 17). Code sets it from `source` on insert.
 -- capture_cost: what the fork spent, from its `claude -p --output-format json` result: tokens
---   in, out, cache reads and cache creation, cost and duration. On the recovery too, since most
---   forks propose nothing and the cache question needs their numbers as well.
+--   in, out, cache reads and cache creation, turns and duration. On the recovery too, since
+--   most forks propose nothing and the cache question needs their numbers as well.
 -- recoveries.capture_prompt_version_id: the `capture` text the fork read (docs/text-surfaces.md).
 CREATE TYPE entry_trigger AS ENUM (
     'agent', 'fork', 'stop_hook', 'extractor', 'fallback', 'manual', 'seed', 'import'
@@ -15,21 +15,14 @@ ALTER TABLE entries
     ADD COLUMN trigger_type entry_trigger NOT NULL DEFAULT 'agent',
     ADD COLUMN capture_cost jsonb CHECK (jsonb_typeof(capture_cost) = 'object');
 
-UPDATE entries SET trigger_type = 'import' WHERE imported_from IS NOT NULL;
-UPDATE entries e SET trigger_type = 'seed'
-FROM reporters r WHERE r.id = e.created_by AND r.pseudonym = 'agent-commons-seed';
--- A database that already has fallback entries (0045 ran before this file) marks them too; on
--- a fresh database `entries.source` doesn't exist yet and the fallback code sets it.
-DO $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'entries' AND column_name = 'source'
-    ) THEN
-        EXECUTE 'UPDATE entries SET trigger_type = ''fallback'' '
-            'WHERE source::text IN (''docs'', ''github_issue'', ''changelog'')';
-    END IF;
-END $$;
+-- Backfill from provenance (`source`, migration 0029): seeds, imports, fallback, else agent.
+UPDATE entries SET trigger_type = CASE source
+    WHEN 'seed' THEN 'seed'
+    WHEN 'import' THEN 'import'
+    WHEN 'captured' THEN 'agent'
+    ELSE 'fallback'
+END::entry_trigger
+WHERE source <> 'captured';
 
 ALTER TABLE recoveries
     ADD COLUMN capture_cost jsonb CHECK (jsonb_typeof(capture_cost) = 'object'),
