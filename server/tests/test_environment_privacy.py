@@ -22,6 +22,7 @@ from commons.privacy.environment import (
     family_version,
     fix_library,
     generalize_environment,
+    public_names,
     shared_libraries,
     shown_environment,
 )
@@ -470,3 +471,9 @@ def test_outside_full_trace_a_cue_keeps_only_public_names() -> None:
     libraries = {"Requests": ">=2", "acme_billing": "==1.4", 7: "1"}
     assert shared_libraries(libraries, {"requests"}) == {"Requests": ">=2"}
     assert shared_libraries(libraries, None) == {"Requests": ">=2", "acme_billing": "==1.4"}
+
+
+def test_public_names_keep_only_short_normalized_names() -> None:
+    names = ["requests", "@types/node", "Requests", "a" * 215, 7, "x/../y", "acme billing"]
+    assert public_names(names) == frozenset({"requests", "@types/node"})
+    assert public_names({"names": ["requests"]}) is None
