@@ -12,7 +12,9 @@ working branch. Push paths ship on (the prompt path off; the SessionStart index 
 stores) with a 15% holdout. Capture by fork, replay and the fallback's Context7 source are
 off. Of the new attribution models only the event rule is credited, and ranking scores are
 unchanged: they still come from the diff check. Migrations 0022 to 0059 (with gaps).
-Decision records `docs/decisions/2026-12-19-*` and `2026-12-20-*`, all Proposed.
+Decision records `docs/decisions/2026-12-19-*` and `2026-12-20-*`: Accepted are `MIT-940`
+(Cairn), `MIT-944`, `MIT-946`, `MIT-957`, `MIT-959`, `MIT-960`, `MIT-961` and `MIT-962`; the rest
+are Proposed and wait on Zach.
 
 ### Workflow and design (`MIT-940`, `MIT-941`, `MIT-981`, `MIT-990`)
 
