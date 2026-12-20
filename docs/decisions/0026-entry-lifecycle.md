@@ -76,3 +76,8 @@ Amendment (owner, 2026-11-08): human-approved entries that keep failing are reop
   more failures would reopen each human-approved one.
 - This rule is about failures only. Whether an entry approved with unreviewed findings should
   be reopened is an open question, not decided here.
+
+Implementation notes (MIT-965, 2026-12-20): the Phase 3 decay and absorption flags (stale,
+absorbed, dormant) now feed "candidates to retire or revise" on the Entries page, and the
+interim rules of step 5 are gone. Each stale or absorbed flag names the using model version
+where the change appeared. Flags stay advice: nothing retires an entry on its own.

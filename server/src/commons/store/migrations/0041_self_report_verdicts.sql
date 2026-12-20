@@ -54,4 +54,4 @@ CREATE TRIGGER outcomes_write_self_report_check
     ON outcomes FOR EACH ROW EXECUTE FUNCTION outcomes_write_self_report_check();
 
 -- Attribution model G, the LLM judge: its prompt is a text surface, versioned like the others.
-ALTER TYPE prompt_kind ADD VALUE 'judge';
+-- The `judge` prompt_kind value comes from 0046_prompt_kinds.sql (MIT-967), not from here.
