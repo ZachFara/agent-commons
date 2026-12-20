@@ -22,6 +22,7 @@ from commons.privacy.environment import (
     family_version,
     fix_library,
     generalize_environment,
+    public_names,
     shared_libraries,
     shown_environment,
 )
@@ -428,7 +429,7 @@ def test_refresh_packages_stores_both_lists_at_most_daily(
         ),
         environments.NPM_TOP: "export const top = [\n  'semver',\n  '@types/node',\n]\n",
     }
-    monkeypatch.setattr(environments, "fetch_text", lists.__getitem__)
+    monkeypatch.setattr(environments, "fetch_text", lambda url, _timeout=60: lists[url])
     assert main(["admin", "refresh-packages", "--force"]) == 0
     assert "stored 4" in capsys.readouterr().out
     rows = sorted(db.execute("SELECT name, source FROM public_packages").fetchall())
@@ -470,3 +471,9 @@ def test_outside_full_trace_a_cue_keeps_only_public_names() -> None:
     libraries = {"Requests": ">=2", "acme_billing": "==1.4", 7: "1"}
     assert shared_libraries(libraries, {"requests"}) == {"Requests": ">=2"}
     assert shared_libraries(libraries, None) == {"Requests": ">=2", "acme_billing": "==1.4"}
+
+
+def test_public_names_keep_only_short_normalized_names() -> None:
+    names = ["requests", "@types/node", "Requests", "a" * 215, 7, "x/../y", "acme billing"]
+    assert public_names(names) == frozenset({"requests", "@types/node"})
+    assert public_names({"names": ["requests"]}) is None

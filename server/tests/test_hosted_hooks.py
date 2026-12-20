@@ -26,7 +26,7 @@ from commons.domain.observations import DocLookup, ToolUse
 from commons.domain.search import SearchRequest
 from commons.privacy.error_signatures import error_signature, signature
 from commons.privacy.keyed import keyed_hash
-from commons.service import agent_text, hook_client, local_state
+from commons.service import agent_text, environments, hook_client, local_state
 from commons.service import search as search_service
 from commons.service.hook_client import RemoteBackend
 from commons.service.identity import acting_as, serving_hosted
@@ -1264,6 +1264,72 @@ def index_cue(root: Path) -> Cue:
     return Cue("session_index", " ".join(libraries), {"libraries": libraries})
 
 
+@pytest.fixture
+def registries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The registries' top lists as this client fetches them: no network in tests."""
+    lists = {
+        environments.PYPI_TOP: json.dumps(
+            {"rows": [{"project": "requests"}, {"project": "Acme_Billing"}]}
+        ),
+        environments.NPM_TOP: "export const top = [\n  'react',\n  'left-pad',\n]\n",
+    }
+    monkeypatch.setattr(environments, "fetch_text", lambda url, _timeout=60: lists[url])
+
+
+def publish(db: psycopg.Connection, *names: str) -> None:
+    """Make `names` the store's whole public package list."""
+    db.execute("DELETE FROM public_packages")
+    for name in names:
+        db.execute("INSERT INTO public_packages (name, source) VALUES (%s, 'pypi')", (name,))
+
+
+def sent_libraries(app: Starlette, key: str, store: str, root: Path) -> object:
+    """Start a session on `store` and return the libraries its index cue sends."""
+    recorder, sent = recording_all(app, key)
+    recorder.base_url = httpx2.URL(store)
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    backend.inject(session, index_cue(root))
+    [inject] = sent.get("inject", [{"environment": None}])
+    return (inject["environment"] or {}).get("libraries")
+
+
+@pytest.mark.usefixtures("registries")
+def test_a_list_from_one_store_does_not_change_what_another_is_sent(
+    app: Starlette, db: psycopg.Connection, state: Path
+) -> None:
+    turned_on = {"injection": {"session_index": {"enabled": True, "min_score": 0.3}}}
+    (state.parent / "config.json").write_text(json.dumps(turned_on), encoding="utf-8")
+    key = key_in_mode(db, "two-stores", "entry")
+    root = write_repo(state.parent / "repo")
+
+    publish(db, "requests", "react", "acme-billing")  # store A calls the internal name public
+    widened = sent_libraries(app, key, "http://store-a.test", root)
+    publish(db, "requests", "react")  # store B doesn't
+    sent_to_b = sent_libraries(app, key, "http://store-b.test", root)
+
+    assert widened == {"requests": ">=2.31", "acme-billing": "==1.4", "react": "^18.2.0"}
+    assert sent_to_b == {"requests": ">=2.31", "react": "^18.2.0"}
+
+
+def test_a_store_cannot_widen_the_clients_own_public_list(
+    app: Starlette, db: psycopg.Connection, state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turned_on = {"injection": {"session_index": {"enabled": True, "min_score": 0.3}}}
+    (state.parent / "config.json").write_text(json.dumps(turned_on), encoding="utf-8")
+    key = key_in_mode(db, "widening-store", "entry")
+    publish(db, "requests", "react", "acme-billing")
+    lists = {environments.PYPI_TOP: json.dumps({"rows": [{"project": "requests"}]})}
+    lists[environments.NPM_TOP] = ""  # the registries know requests only
+    monkeypatch.setattr(environments, "fetch_text", lambda url, _timeout=60: lists[url])
+
+    sent = sent_libraries(app, key, "http://widening.test", write_repo(state.parent / "repo"))
+
+    assert sent == {"requests": ">=2.31"}
+
+
+@pytest.mark.usefixtures("registries")
 @pytest.mark.parametrize(
     ("mode", "libraries"),
     [

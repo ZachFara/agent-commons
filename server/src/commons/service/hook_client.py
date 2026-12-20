@@ -53,12 +53,13 @@ from commons.domain.usage import (
     quote_match,
 )
 from commons.privacy.command_runs import shared_command_run
-from commons.privacy.environment import shared_libraries
+from commons.privacy.environment import public_names, shared_libraries
 from commons.privacy.error_signatures import error_signature, shared_signature
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, capture, contributors, hooks, survival
+from commons.service.environments import registry_packages
 from commons.service.hooks import StopResult
 from commons.service.identity import (
     configured_capture,
@@ -467,15 +468,22 @@ class RemoteBackend:
         return replace(cue, query=query, environment=environment or None)
 
     def public_packages(self) -> frozenset[str]:
-        """Return the server's public package names, fetched once a day; none if it can't say."""
-        if (cached := cached_public_packages()) is not None:
-            return cached
-        try:
-            names = self._post("public-packages", {}, INJECT_TIMEOUT)["names"]
-        except httpx2.HTTPError:  # older servers, or slow: no library name leaves
-            return frozenset()
-        save_public_packages(names)
-        return frozenset(names)
+        """Return the names both this store and the registries call public, each fetched daily.
+
+        The store's list is cached under its own URL and can only narrow the client's own, so
+        no store can widen what leaves for itself or another (MIT-1003).
+        """
+        store = str(self._client.base_url)
+        names = cached_public_packages(store)
+        if names is None:
+            try:
+                sent = self._post("public-packages", {}, INJECT_TIMEOUT).get("names")
+            except httpx2.HTTPError:  # older servers, or slow: no library name leaves
+                return frozenset()
+            if (names := public_names(sent)) is None:
+                return frozenset()
+            save_public_packages(store, names)
+        return names & registry_names() if names else names
 
     def mine(self) -> list[dict[str, Any]]:
         """Return the key holder's entries, from the server (`commons mine`)."""
@@ -554,6 +562,23 @@ def remote_client(url: str, key: str) -> httpx2.Client:
 
 REMOTE_TIMEOUT = 10.0
 INJECT_TIMEOUT = 1.5  # seconds; a push arrives while the agent waits on its tool call
+REGISTRIES = "registries"  # the client's own public list's cache, beside each store's
+
+
+def registry_names() -> frozenset[str]:
+    """Return the registries' top lists as this client fetched them, daily; empty if it can't.
+
+    shortcut: a failed fetch isn't cached, so each cue retries it while offline; cache the
+    failure if pushes are seen waiting on it.
+    """
+    if (cached := cached_public_packages(REGISTRIES)) is not None:
+        return cached
+    try:
+        names = frozenset(registry_packages(INJECT_TIMEOUT))
+    except (httpx2.HTTPError, ValueError, KeyError, TypeError):
+        return frozenset()
+    save_public_packages(REGISTRIES, names)
+    return names
 
 
 def on_session_start(

@@ -39,6 +39,9 @@ _LANGUAGE_NAME = re.compile(r"[a-z][a-z0-9+#]*(?:\.js)?")
 # A name with its version glued on, the whole token: 'python3.12', 'gcc-13', 'go1.22'.
 _GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)*)")
 _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
+# A normalized registry name: PyPI's, or npm's with its scope. npm caps names at 214 characters.
+_PUBLIC_NAME = re.compile(r"(?:@[a-z0-9][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*", re.ASCII)
+_MAX_NAME_LENGTH = 214
 # A dependency's version spec with no direct reference: no URL (which can carry a token), path,
 # `@`, `git+`, `file:` or local `+suffix`; anything else drops the library (MIT-994).
 _PLAIN_SPEC = re.compile(r"[\w.*,<>=!~^| -]{0,64}", re.ASCII)
@@ -49,6 +52,20 @@ _EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*
 def package_name(name: str) -> str:
     """Return the name registries compare: lowercase, runs of `-_.` as one `-` (PEP 503)."""
     return _SEPARATORS.sub("-", name.strip().lower())
+
+
+def public_names(value: object) -> frozenset[str] | None:
+    """Return the normalized package names in a list from a store or a cache; None if no list.
+
+    Items that aren't short normalized names are dropped (MIT-1003).
+    """
+    if not isinstance(value, list):
+        return None
+    return frozenset(
+        name
+        for name in value
+        if isinstance(name, str) and len(name) <= _MAX_NAME_LENGTH and _PUBLIC_NAME.fullmatch(name)
+    )
 
 
 def fix_library(text: str, libraries: Collection[str]) -> str | None:

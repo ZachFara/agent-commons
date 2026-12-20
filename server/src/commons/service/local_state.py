@@ -10,6 +10,7 @@ from pathlib import Path
 
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
 from commons.domain.usage import ArtifactFrequencies
+from commons.privacy.environment import public_names
 
 
 def state_dir() -> Path:
@@ -127,23 +128,32 @@ def save_frequencies(frequencies: ArtifactFrequencies) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def cached_public_packages(now: float | None = None) -> frozenset[str] | None:
-    """Return the hosted server's public package names fetched in the last day, if any."""
-    path = state_dir() / "public-packages.json"
+def _public_packages_path(source: str) -> Path:
+    name = hashlib.sha256(source.encode("utf-8")).hexdigest()[:32]
+    return state_dir() / f"public-packages-{name}.json"
+
+
+def cached_public_packages(source: str, now: float | None = None) -> frozenset[str] | None:
+    """Return the public package names `source` gave in the last day, if any.
+
+    `source` is a store's URL or REGISTRIES: one cache each, so no store's list can stand in
+    for another's (MIT-1003).
+    """
+    path = _public_packages_path(source)
     try:
         if (now if now is not None else time.time()) - path.stat().st_mtime > FREQUENCIES_MAX_AGE:
             return None
         names = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return frozenset(str(name) for name in names) if isinstance(names, list) else None
+    return public_names(names)
 
 
-def save_public_packages(names: list[str]) -> None:
-    """Cache the public package names for a day (MIT-994)."""
-    path = state_dir() / "public-packages.json"
+def save_public_packages(source: str, names: frozenset[str]) -> None:
+    """Cache the public package names `source` gave, for a day (MIT-994)."""
+    path = _public_packages_path(source)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.write_text(json.dumps(names), encoding="utf-8")
+    path.write_text(json.dumps(sorted(names)), encoding="utf-8")
 
 
 def _libraries_path(session_id: str) -> Path:
