@@ -141,6 +141,21 @@ in the `capture` object of the same config:
 `window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
 `commons status` and the dashboard's Overview show the counts.
 
+With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
+copy of the session is resumed in the background (`claude -p --resume <session>
+--fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
+proposes it if so. It can't edit files or run commands, and it goes through review like any
+proposal. It costs a session turn per fork, mostly cached. Turn it on in the same object:
+
+```json
+"capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
+```
+
+`max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
+fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
+own, which keeps its prompt cache). `commons capture run <recovery id>` runs one fork by hand
+from the session's directory.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

@@ -36,6 +36,7 @@ from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
 from commons.service import (
     anchors,
+    capture,
     contributors,
     corrections,
     decay,
@@ -67,6 +68,7 @@ from commons.service.hook_install import (
 from commons.service.identity import (
     acting_as,
     active_store,
+    configured_capture,
     configured_injection,
     hosted_server_or_none,
     init_reporter,
@@ -912,6 +914,21 @@ def _judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _capture_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="capture_action", required=True)
+    run = actions.add_parser(
+        "run", help="Fork a recovery's session here and let the copy decide whether to propose."
+    )
+    run.add_argument("recovery_id", type=UUID)
+
+
+def _capture(args: argparse.Namespace) -> int:
+    model = configured_capture().model
+    status = capture.run(connect, args.recovery_id, str(Path.cwd()), model=model)
+    sys.stdout.write(f"capture {status}\n")
+    return 0
+
+
 def _no_arguments(_parser: argparse.ArgumentParser) -> None:
     pass
 
@@ -972,6 +989,11 @@ COMMANDS: dict[str, Command] = {
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
         _judge,
         _judge_arguments,
+    ),
+    "capture": Command(
+        "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
+        _capture,
+        _capture_arguments,
     ),
     "rank": Command("Write ranking snapshots (runs daily on its own).", _rank),
     "queue-check": Command(

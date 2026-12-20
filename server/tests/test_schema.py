@@ -76,6 +76,8 @@ TABLES = {
         "time_to_fix_seconds",
         "command_length",
         "source",
+        "trigger_type",
+        "capture_cost",
     },
     "deletions": {"requested_by", "entry_ids"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
@@ -303,10 +305,10 @@ def test_new_entry_defaults(db: psycopg.Connection) -> None:
     entry_id = insert_entry(db)
     row = db.execute(
         "SELECT status, human_reviewed, privacy_mode, source, anchors, failed_approaches, "
-        "error_signature_hash, attempts FROM entries WHERE id = %s",
+        "error_signature_hash, attempts, trigger_type, capture_cost FROM entries WHERE id = %s",
         (entry_id,),
     ).fetchone()
-    assert row == ("pending", False, "entry", "captured", [], [], None, None)
+    assert row == ("pending", False, "entry", "captured", [], [], None, None, "agent", None)
 
 
 def test_search_vector_matches_symptom_cause_fix_and_domains(db: psycopg.Connection) -> None:
@@ -327,6 +329,7 @@ def test_search_vector_matches_symptom_cause_fix_and_domains(db: psycopg.Connect
         ("environment", Jsonb(["python"])),
         ("anchors", Jsonb({"kind": "file"})),
         ("attempts", -1),
+        ("capture_cost", Jsonb([1])),
     ],
 )
 def test_entry_constraints_reject_bad_values(
