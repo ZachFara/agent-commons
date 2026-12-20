@@ -216,7 +216,11 @@ def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
     env.run("post-tool-use-failure", bash_failed(session_id, "ls", "Interrupted", interrupted=True))
 
     intent_sha = hashlib.sha256(INTENT.encode()).hexdigest()
-    assert command_runs(database_url, task_id) == [
+    runs = command_runs(database_url, task_id)
+    words = [run.pop("description_words", None) for run in runs]  # keyed hashes (MIT-946)
+    assert words[0] == words[1]
+    assert (len(words[0]), words[2]) == (6, None)
+    assert runs == [
         {
             "key": "pytest tests/a.py",
             "key_version": 1,

@@ -301,8 +301,9 @@ def _push(
         tokens = round(len(line) / CHARS_PER_TOKEN)
         if pushed.tokens + tokens > config.session_token_budget:
             return None
-        injected = not held_out(cue.task_id, entry_id)
-        log_pushes(conn, cue, [Push(hit=hit, tokens=tokens, injected=injected)])
+        rate = config.holdout_rate  # a summary, never a warning: the holdout always draws
+        injected = not held_out(cue.task_id, entry_id, rate)
+        log_pushes(conn, cue, [Push(hit=hit, tokens=tokens, injected=injected, holdout_rate=rate)])
     return Injection(text=line, entry_ids=(entry_id,)) if injected else None
 
 

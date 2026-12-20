@@ -33,6 +33,7 @@ class StoreStatus:
     top_entries: list[TopEntry]
     recoveries_30d: RecoveryCounts
     decaying: tuple[DecayFlag, ...] = ()
+    pushes_without_holdout_30d: int = 0  # pushes drawn with the holdout turned off (MIT-958)
 
     def decay_counts(self) -> dict[DecayKind, int]:
         """How many entries carry each decay flag."""

@@ -118,6 +118,9 @@ class UseObservation:
     used: Usage | None
     matched_at: datetime | None = None
     quote_match: float | None = None  # share of a claimed quote found (model E); None: unchecked
+    # when the agent first touched the entry's anchors (model A); unchecked by older hooks
+    anchors_at: datetime | None = None
+    anchors_checked: bool = False
 
 
 NO_FREQUENCIES = ArtifactFrequencies()
