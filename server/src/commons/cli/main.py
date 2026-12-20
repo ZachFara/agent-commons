@@ -36,6 +36,7 @@ from commons.domain.trust import ROLES
 from commons.service import (
     contributors,
     corrections,
+    decay,
     doctor,
     environments,
     keys,
@@ -156,7 +157,26 @@ def _status(_args: argparse.Namespace) -> int:
         f"  {top.success_rate():.0%} of {top.used_outcomes}  {top.entry_id}  {top.symptom[:60]}"
         for top in result.top_entries
     ]
+    flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
+    lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
     sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def _report(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        flags = decay.decay_flags(conn)
+    sys.stdout.write(
+        "entries flagged as decaying (advice only; retire from the dashboard):\n"
+        if flags
+        else "entries flagged as decaying: none\n"
+    )
+    for flag in flags:
+        sys.stdout.write(
+            f"  {flag.kind:<8}  {flag.entry_id}  {flag.symptom[:60]}"
+            f"{f'  ({flag.model})' if flag.model else ''}\n"
+            f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
+        )
     return 0
 
 
@@ -664,6 +684,7 @@ COMMANDS: dict[str, Command] = {
     "pending": Command("List entries awaiting human review.", _pending),
     "review": Command("Approve or reject an entry as a human.", _review, _review_arguments),
     "status": Command("Show store statistics.", _status),
+    "report": Command("List entries flagged as stale, absorbed or dormant.", _report),
     "join": Command(
         "Join a hosted server: check the key, save it, install hooks.",
         onboarding.join,

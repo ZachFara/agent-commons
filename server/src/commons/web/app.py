@@ -34,6 +34,7 @@ from commons.domain.trust import REOPEN_WINDOW_DAYS, failures_to_reopen
 from commons.service import (
     contributors,
     corrections,
+    decay,
     duplicates,
     environments,
     events,
@@ -99,7 +100,7 @@ class Dashboard:
                 "entries": _with_costs(
                     conn, insights.entries(conn, status=status, query=query, order=order)
                 ),
-                "stale": insights.stale_candidates(conn),
+                "decaying": decay.decay_flags(conn),
                 "failing": _failing(conn),
                 "failing_days": REOPEN_WINDOW_DAYS,
                 "query": query,
