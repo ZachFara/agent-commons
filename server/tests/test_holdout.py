@@ -21,11 +21,12 @@ from commons.domain.usage import UseObservation
 from commons.service import holdout, injection, search
 from commons.service.hooks import finish_turn
 from commons.service.identity import acting_as
-from commons.store import decay
+from commons.store import contributors, decay, insights, trust
 from commons.store.connection import Connection
 from commons.store.models import model_id
 from commons.store.outcome_stats import OUTCOME_STATS, OUTCOME_STATS_PARAMS
 from commons.store.outcomes import save_holdout_check, task_retrieval
+from commons.store.reporters import upsert_reporter
 from commons.store.tasks import start_task
 from commons.web import app as web
 
@@ -148,16 +149,32 @@ def test_the_cli_preview_ignores_the_holdout(
 
 
 def pushed_and_stopped(
-    db: psycopg.Connection, reporter: uuid.UUID, config: InjectionConfig
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    config: InjectionConfig,
+    *,
+    codes: tuple[int, ...] = (1, 1, 0),
+    author: uuid.UUID | None = None,
+    human_reviewed: bool = False,
 ) -> tuple[uuid.UUID, uuid.UUID, list[uuid.UUID]]:
-    """Push one entry in a new session, fail then pass the tests, and run Stop."""
+    """Push one entry in a new session, run the tests, and run Stop.
+
+    The test runs exit with `codes`: by default they fail, then pass. With an `author`, the
+    entry is theirs and provisional.
+    """
     query = word()
-    entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
+    entry_id = factories.entry(
+        db,
+        author or reporter,
+        symptom=f"{query} broke the build",
+        provisional=author is not None,
+        human_reviewed=human_reviewed,
+    )
     session = f"holdout-{uuid.uuid4().hex[:8]}"
     task_id = start_task(db, session, reporter, None)
     assert task_id is not None
     injection.decide_injection(db, task_id, Cue("failure", query), config)
-    for code in (1, 1, 0):
+    for code in codes:
         db.execute(
             "INSERT INTO task_events (task_id, kind, data, created_at) "
             "VALUES (%s, 'test_run', %s, clock_timestamp())",
@@ -219,6 +236,48 @@ def test_a_held_out_push_is_no_track_record(db: psycopg.Connection, reporter: uu
     assert judged(db, held)["outcome"] == ("yes", "tests_passed")
     assert track_record(db, held_entry) == (None, 0)
     assert track_record(db, shown_entry) == ((1, 1), 1)
+
+
+def test_a_held_out_push_is_left_out_of_the_entry_and_contributor_figures(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    _, held_entry, _ = pushed_and_stopped(db, reporter, ALWAYS)
+    _, shown_entry, _ = pushed_and_stopped(db, reporter, NEVER)
+    db.execute(
+        "UPDATE outcomes o SET tokens_in = 100, tokens_out = 10 FROM retrievals r "
+        "WHERE r.id = o.retrieval_id AND r.entry_id = ANY(%s)",
+        ([held_entry, shown_entry],),
+    )
+
+    costs = insights.entry_costs(db, [held_entry, shown_entry])
+    mine = {row["id"]: row for row in contributors.entries_of(db, reporter)}
+    assert held_entry not in costs
+    assert costs[shown_entry]["costed"] == 1
+    assert insights.entry_funnel(db, held_entry)["retrieved"] == 0
+    assert insights.entry_funnel(db, shown_entry)["worked"] == 1
+    for entry_id, n in ((held_entry, 0), (shown_entry, 1)):
+        assert (mine[entry_id]["retrievals_30d"], mine[entry_id]["worked"]) == (n, n)
+
+
+def test_a_held_out_push_neither_confirms_nor_reopens_an_entry(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    author = upsert_reporter(db, f"author-{uuid.uuid4().hex[:8]}", "entry")
+    held_win = pushed_and_stopped(db, reporter, ALWAYS, author=author)[1]
+    shown_win = pushed_and_stopped(db, reporter, NEVER, author=author)[1]
+    held_loss, shown_loss = (
+        pushed_and_stopped(
+            db, reporter, config, codes=(1, 1, 1), author=author, human_reviewed=True
+        )[1]
+        for config in (ALWAYS, NEVER)
+    )
+
+    provisional = {row[0]: row[1:] for row in trust.provisional_evidence(db)}
+    failing = {row[0]: row[1:] for row in trust.reviewed_evidence(db)}
+    assert held_win not in provisional
+    assert provisional[shown_win] == (1, 0, 1)
+    assert held_loss not in failing
+    assert failing[shown_loss] == (1, 0, 1)
 
 
 # ---------------------------------------------------------------- the estimate
