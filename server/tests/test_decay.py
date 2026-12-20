@@ -1,0 +1,196 @@
+"""Decay and absorption flags (MIT-965): the trend rules on synthetic series, then the flags."""
+
+import re
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+from fastmcp import FastMCP
+from starlette.testclient import TestClient
+
+import factories
+from commons.cli.main import main
+from commons.domain.decay import DecayFlag, ModelUse, VersionOutcome
+from commons.ranking.decay import absorbed, share_trend, slope, success_fell, version_drop
+from commons.service.decay import decay_flags
+from commons.store.connection import Connection
+from commons.store.models import model_id
+from commons.web import app as web
+from mcp_client import call
+
+LONG_AGO = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+def test_slope_is_the_least_squares_rise_per_step() -> None:
+    assert slope([1, 2, 3, 4]) == pytest.approx(1.0)
+    assert slope([4, 4, 4]) == 0.0
+    assert slope([7]) == 0.0
+
+
+def test_share_trend_falls_when_retrievals_fall_against_steady_searches() -> None:
+    assert share_trend([8, 6, 4, 2], [100, 100, 100, 100]) == pytest.approx(-2.0)
+    # Retrievals falling with the search volume keep their share: no trend.
+    assert share_trend([8, 4, 2], [100, 50, 25]) == pytest.approx(0.0)
+    assert share_trend([0, 0], [0, 0]) == 0.0
+
+
+def outcomes(library: str, version: str, successes: int, failures: int) -> list[VersionOutcome]:
+    return [VersionOutcome(library, version, success=True)] * successes + [
+        VersionOutcome(library, version, success=False)
+    ] * failures
+
+
+def test_version_drop_finds_the_first_version_where_the_helpful_rate_fell() -> None:
+    series = outcomes("Jinja2", "2.11.3", 3, 0) + outcomes("jinja2", "3.0", 1, 2)
+    series += outcomes("jinja2", "3.1", 0, 2)
+    drop = version_drop(series)
+    assert drop is not None
+    assert drop[:3] == ("jinja2", "3.0", 1.0)
+    assert drop[3] == pytest.approx(0.2)
+
+
+def test_version_drop_needs_samples_on_both_sides_and_a_real_fall() -> None:
+    assert version_drop(outcomes("x", "1.0", 3, 0) + outcomes("x", "2.0", 0, 2)) is None
+    assert version_drop(outcomes("x", "1.0", 3, 1) + outcomes("x", "2.0", 2, 1)) is None
+    assert version_drop(outcomes("x", "main", 3, 0) + outcomes("x", "dev", 0, 3)) is None
+
+
+def test_success_fell_needs_use_to_hold() -> None:
+    falling = [(0.9, 0.9), (0.9, 0.8), (0.8, 0.5)]
+    assert success_fell(falling) == (0.9, 0.5)
+    assert success_fell([*falling[:2], (0.3, 0.5)]) is None  # no longer used: not stale
+    assert success_fell([(0.9, 0.9), (0.9, 0.7)]) is None
+    assert success_fell([(0.9, None), (None, None)]) is None
+    assert success_fell([]) is None
+
+
+def use(model: str, days_ago: int, searches: int, retrievals: int) -> ModelUse:
+    return ModelUse(model, LONG_AGO + timedelta(days=1000 - days_ago), searches, retrievals)
+
+
+def test_absorbed_when_a_newer_model_stops_hitting_what_an_older_one_still_does() -> None:
+    older, newer = use("old", 400, 10, 4), use("new", 30, 40, 1)
+    assert absorbed([newer, older]) == ("old", "new")
+    assert absorbed([older, use("new", 30, 19, 0)]) is None  # too few searches to tell
+    assert absorbed([older, use("new", 30, 40, 10)]) is None  # still hits it
+    assert absorbed([use("old", 400, 10, 2), use("new", 30, 40, 0)]) is None
+    # The older model is the one that stopped: that is not absorption into newer models.
+    assert absorbed([use("old", 400, 40, 0), use("new", 30, 10, 4)]) is None
+
+
+def mine(db: psycopg.Connection, entry_id: uuid.UUID, kind: str | None = None) -> list[DecayFlag]:
+    """This entry's flags; other tests' models can add an absorbed flag, so filter by kind."""
+    return [f for f in decay_flags(db) if f.entry_id == entry_id and kind in {None, f.kind}]
+
+
+def test_an_entry_failing_after_a_library_release_is_stale_with_a_fixed_in(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = factories.entry(
+        db, reporter, environment={"language": "python", "libraries": {"jinja2": "2.11"}}
+    )
+    for version, result in [("2.11", "tests_passed")] * 3 + [("3.1.2", "tests_failed")] * 3:
+        task, when = uuid.uuid4(), datetime.now(UTC)
+        factories.search(
+            db,
+            reporter,
+            task,
+            privacy_mode="full_trace",
+            environment={"libraries": {"Jinja2": version}},
+            created_at=when,
+        )
+        outcome: dict[str, object] = {"used": "yes", "outcome": result}
+        factories.retrieval(db, entry_id, reporter, task, outcome, created_at=when)
+
+    [flag] = mine(db, entry_id, "stale")
+    assert (flag.kind, flag.fixed_in) == ("stale", {"library": "jinja2", "version": "3.1"})
+    assert "fell from 100% to 0% at jinja2 3.1" in flag.reason
+
+
+def test_an_entry_still_used_but_working_less_is_stale_from_its_snapshots(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = factories.entry(db, reporter)
+    for days_ago, used, success in [(40, 0.9, 0.9), (20, 0.9, 0.7), (1, 0.8, 0.4)]:
+        db.execute(
+            "INSERT INTO ranking_snapshots (entry_id, computed_at, score, retrieval_count_30d, "
+            "used_rate, success_rate) "
+            "VALUES (%s, now() - make_interval(days => %s), 0.5, 1, %s, %s)",
+            (entry_id, days_ago, used, success),
+        )
+    factories.retrieval(db, entry_id, reporter, uuid.uuid4())  # not dormant
+
+    [flag] = mine(db, entry_id, "stale")
+    assert (flag.kind, flag.fixed_in) == ("stale", None)
+    assert flag.reason == "still used, but success rate fell from 90% to 40%"
+
+
+def test_an_entry_newer_models_stopped_hitting_is_absorbed(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = factories.entry(db, reporter)
+    old, new = (model_id(db, f"decay-{name}-{uuid.uuid4()}") for name in ("old", "new"))
+    db.execute("UPDATE models SET created_at = now() - interval '1 year' WHERE id = %s", (old,))
+    for model, searches, hits in [(old, 10, 4), (new, 20, 0)]:
+        for n in range(searches):
+            task = uuid.uuid4()
+            factories.search(db, reporter, task, model_id=model)
+            if n < hits:
+                factories.retrieval(db, entry_id, reporter, task, model_id=model)
+
+    # Other tests' models can be newer too and also never hit it, so only the older is fixed.
+    [flag] = mine(db, entry_id)
+    assert flag.kind == "absorbed"
+    assert re.fullmatch(r"\S+ rarely hits it while decay-old-\S+ still does", flag.reason)
+
+
+def test_an_entry_nobody_retrieved_in_60_days_is_dormant(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    never = factories.entry(db, reporter, created_at=LONG_AGO)
+    lapsed = factories.entry(db, reporter, created_at=LONG_AGO)
+    factories.retrieval(
+        db, lapsed, reporter, uuid.uuid4(), created_at=datetime(2026, 1, 2, tzinfo=UTC)
+    )
+    recent = factories.entry(db, reporter, created_at=LONG_AGO)
+    factories.retrieval(db, recent, reporter, uuid.uuid4())
+    young = factories.entry(db, reporter)
+    retired = factories.entry(db, reporter, created_at=LONG_AGO, status="retired")
+
+    assert [(f.kind, f.reason) for f in mine(db, never)] == [
+        ("dormant", "not retrieved in 60 days (never retrieved)")
+    ]
+    assert [f.reason for f in mine(db, lapsed)] == ["not retrieved in 60 days (last 2026-01-02)"]
+    assert mine(db, recent) == mine(db, young) == mine(db, retired) == []
+
+
+def test_status_counts_flags_and_report_and_entries_page_list_them(
+    server: FastMCP,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = call(server, "status", {})["decaying"]
+    entry_id = factories.entry(db, reporter, created_at=LONG_AGO, symptom="decay-dormant-symptom")
+    after = call(server, "status", {})["decaying"]
+    assert after["dormant"] - before["dormant"] == 1
+    assert set(after) == {"stale", "absorbed", "dormant"}
+
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
+    monkeypatch.setattr("commons.cli.main.connect", test_connection)
+    assert main(["report"]) == 0
+    assert f"dormant   {entry_id}  decay-dormant-symptom" in capsys.readouterr().out
+    assert main(["status"]) == 0
+    assert "entries flagged as decaying: " in capsys.readouterr().out
+
+    client = TestClient(web.build_app(test_connection), base_url="http://127.0.0.1:8765")
+    page = client.get("/entries").text
+    assert "Decay flags" in page
+    assert "decay-dormant-symptom" in page

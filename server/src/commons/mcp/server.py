@@ -320,6 +320,7 @@ def _status_json(result: StoreStatus) -> dict[str, Any]:
             }
             for top in result.top_entries
         ],
+        "decaying": result.decay_counts(),
     }
 
 
