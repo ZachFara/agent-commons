@@ -61,6 +61,7 @@ from commons.store.fallback import (
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.retrievals import Push, pushed_in_task
 from commons.store.search import entry_hits, find_entries
+from commons.store.searches import privacy_mode
 from commons.store.task_events import task_for_session
 
 SUMMARIZER_MODEL = "claude-haiku-5-5"
@@ -139,7 +140,12 @@ def fallback_injection(
     conn: Connection, task_id: UUID, cue: Cue, config: InjectionConfig, fallback: Fallback
 ) -> Injection | None:
     """Look the miss up outside (or in the cache) and inject the summary, logging it."""
-    on = cue.path in FALLBACK_PATHS and config.paths[cue.path].enabled
+    on = (
+        cue.path in FALLBACK_PATHS
+        and config.paths[cue.path].enabled
+        # local mode: nothing leaves the machine (DESIGN.md section 6)
+        and privacy_mode(conn, current_reporter(conn), task_id) != "local"
+    )
     miss = classify(cue) if on else None
     if miss is None or (miss.kind == "api" and not fallback.config.context7):
         return None

@@ -516,6 +516,24 @@ def test_a_session_gets_the_fallback_when_its_store_has_nothing(
     assert fallback.fallback_for_session(db, f"s-{uuid.uuid4().hex}", numpy_cue(), DEFAULT) is None
 
 
+def test_a_local_mode_task_sends_nothing_outside(
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local mode means nothing leaves the machine, so the fallback never calls out."""
+    session_id = f"s-{uuid.uuid4().hex}"
+    task_id = start_task(db, session_id, reporter, None)
+    assert task_id is not None
+    db.execute("UPDATE tasks SET privacy_mode = 'local' WHERE id = %s", (task_id,))
+    offline = setup(httpx2.MockTransport(no_network))
+    monkeypatch.setattr(fallback, "configured", lambda: offline)
+
+    assert fallback.fallback_injection(db, task_id, numpy_cue(), DEFAULT, offline) is None
+    assert fallback.fallback_for_session(db, session_id, numpy_cue(), DEFAULT) is None
+    # A task the hooks never recorded takes the reporter's default.
+    db.execute("UPDATE reporters SET privacy_default = 'local' WHERE id = %s", (reporter,))
+    assert fallback.fallback_injection(db, uuid.uuid4(), numpy_cue(), DEFAULT, offline) is None
+
+
 def test_the_fallback_is_off_without_a_summarizer_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fallback.configured() is None
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
