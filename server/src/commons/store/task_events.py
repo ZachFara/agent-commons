@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from commons.domain.anchors import Anchor
 from commons.domain.observations import TaskEventKind
 from commons.domain.outcomes import ObservedRun
 from commons.store.connection import Connection
@@ -65,6 +66,10 @@ class TaskRetrieval:
     holdout_rate: float | None = None  # the holdout drew it at this rate; None if no draw
     # only the SessionStart index or the Stop pointer named it: the agent never saw the entry
     pointer_only: bool = False
+    anchors: list[Anchor] = field(default_factory=list)  # what the fix points to (model A)
+    # the entry's first retrieval actually shown (injected, not a pointer); the event rule
+    # judges from it (model A). None: never shown
+    shown_at: datetime | None = None
 
 
 def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
@@ -80,7 +85,9 @@ def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
             "o.evidence->'applied'->>'quoted_change' AS quoted_change, r.injected, "
             "r.holdout_rate, "
             "bool_and(r.path IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
-            "AS pointer_only "
+            "AS pointer_only, e.anchors, min(r.created_at) FILTER (WHERE r.injected "
+            "AND r.path NOT IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
+            "AS shown_at "
             "FROM retrievals r JOIN tasks t ON t.id = r.task_id AND t.reporter_id = r.reporter_id "
             "JOIN entries e ON e.id = r.entry_id "
             "LEFT JOIN outcomes o ON o.retrieval_id = r.id "

@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from commons.cli import onboarding
@@ -216,6 +216,7 @@ def _report(args: argparse.Namespace) -> int:
     with connect() as conn:
         paths = insights.path_report(conn)
         flags = decay.decay_flags(conn)
+        agreement = insights.event_rule_agreement(conn)
     if args.json:  # read by cost-lens; the shape is in docs/decisions/*-MIT-955-*.md
         sys.stdout.write(json.dumps({"window_days": 30, "paths": paths}, indent=1) + "\n")
         return 0
@@ -231,6 +232,7 @@ def _report(args: argparse.Namespace) -> int:
             + f"{net:>16}"
         )
     sys.stdout.write("\n")
+    _write_agreement(agreement)
     sys.stdout.write(
         "entries flagged as decaying (advice only; retire from the dashboard):\n"
         if flags
@@ -243,6 +245,22 @@ def _report(args: argparse.Namespace) -> int:
             f"            {flag.reason}; retrievals per 100 searches {flag.trend:+.2f} a week\n"
         )
     return 0
+
+
+def _write_agreement(rows: list[dict[str, Any]]) -> None:
+    """Print the event rule's verdicts against the diff check's `used` (MIT-959)."""
+    if not rows:
+        sys.stdout.write("event rule against the diff check, last 30 days: no verdicts\n")
+        return
+    sys.stdout.write("event rule against the diff check's used, last 30 days (retrievals):\n")
+    for row in rows:
+        disagree = (row["event_rule"] in {"helpful", "harmful"} and row["used"] == "no") or (
+            row["event_rule"] == "ignored" and row["used"] in {"yes", "partial"}
+        )
+        mark = "  disagree" if disagree else ""
+        sys.stdout.write(
+            f"  {row['event_rule']:<8} used {row['used']:<8}{row['retrievals']:>8}{mark}\n"
+        )
 
 
 def _admin_arguments(parser: argparse.ArgumentParser) -> None:

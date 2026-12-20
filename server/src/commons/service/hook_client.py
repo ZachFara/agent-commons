@@ -25,6 +25,7 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
+from commons.domain.event_rule import anchors_touched_at
 from commons.domain.injection import Cue
 from commons.domain.lockfiles import is_lockfile, parse_lockfile
 from commons.domain.observations import (
@@ -313,6 +314,8 @@ class RemoteBackend:
                 retrieved_at=datetime.fromisoformat(item["retrieved_at"]),
                 reported=item["reported"],
                 quoted_change=item.get("quoted_change"),  # absent from servers before MIT-962
+                anchors=item.get("anchors", []),  # absent from servers before MIT-959
+                shown_at=datetime.fromisoformat(item["shown_at"]) if item.get("shown_at") else None,
             )
             for item in items
         ]
@@ -344,6 +347,11 @@ class RemoteBackend:
                 str(retrieval): seen.quote_match
                 for retrieval, seen in used.items()
                 if seen.quote_match is not None
+            },
+            "anchors_at": {
+                str(retrieval): seen.anchors_at.isoformat() if seen.anchors_at else None
+                for retrieval, seen in used.items()
+                if seen.anchors_checked
             },
             "cost": {
                 str(retrieval): {
@@ -743,9 +751,18 @@ TURN_END = "turn_end"
 def _observe(
     item: TaskRetrieval, records: list[dict[str, object]], frequencies: ArtifactFrequencies
 ) -> UseObservation:
-    """Whether the entry's fix was used and, if the agent quoted a change, whether it was made."""
+    """Observe what the agent did with the entry after it was retrieved.
+
+    Whether its fix was used, when its anchors were first touched after it was shown (model A)
+    and, if the agent quoted a change, whether it was made.
+    """
     evidence = _evidence(records, item.retrieved_at)
-    seen = observe_use(item.fix, evidence, frequencies)
+    shown = _evidence(records, item.shown_at) if item.shown_at else []
+    seen = replace(
+        observe_use(item.fix, evidence, frequencies),
+        anchors_at=anchors_touched_at(item.anchors, shown),
+        anchors_checked=True,
+    )
     if item.quoted_change is None:
         return seen
     return replace(seen, quote_match=quote_match(item.quoted_change, evidence))
