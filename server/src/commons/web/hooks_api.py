@@ -245,7 +245,9 @@ def _error_signature(value: object) -> ErrorSignature:
         isinstance(value, dict)
         and set(value) == _SIGNATURE_KEYS
         and _short_text(value["error_type"], MAX_TYPE_LENGTH)
-        and _short_text(value["message_template"], MAX_TEMPLATE_LENGTH)
+        # A bare raise or assert has an empty template, so this field alone may be empty.
+        and isinstance(value["message_template"], str)
+        and len(value["message_template"]) <= MAX_TEMPLATE_LENGTH
         and (value["library"] is None or _short_text(value["library"], MAX_LIBRARY_LENGTH))
         and isinstance(value["hash"], str)
         and _SIGNATURE_HASH.fullmatch(value["hash"])
@@ -254,7 +256,8 @@ def _error_signature(value: object) -> ErrorSignature:
     ):
         msg = (
             "test_run_error_signature must be {error_type, message_template, library, hash, "
-            "version}: short strings (library may be null), 16 hex digits, a positive integer."
+            "version}: short strings (library may be null, message_template may be empty), "
+            "16 hex digits, a positive integer."
         )
         raise InvalidInputError(msg)
     library = value["library"]

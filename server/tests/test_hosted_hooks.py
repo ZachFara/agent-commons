@@ -229,6 +229,29 @@ def test_a_failed_runs_signature_travels_beside_it_and_is_rehashed(
 
 
 @pytest.mark.usefixtures("state")
+def test_a_bare_exceptions_empty_template_is_accepted(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    http = client(app, create_key(db, "bare-raise-dev", admin=False))
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(RemoteBackend(http), session, None, HOOK_VERSION)
+    corpus = Path(__file__).parent / "fixtures" / "errors" / "unittest_bare_raise.txt"
+    failed = replace(
+        bash(session, "python -m unittest", 1), output=corpus.read_text(encoding="utf-8")
+    )
+
+    hook_client.on_tool_use(RemoteBackend(http), failed)
+
+    ((stored,),) = db.execute(
+        "SELECT data FROM task_events WHERE task_id = %s AND kind = 'test_run'", (task_id,)
+    ).fetchall()
+    assert stored["exit_code"] == 1
+    found = stored["error_signature"]
+    assert (found["error_type"], found["message_template"]) == ("NotImplementedError", "")
+    assert found["hash"] == signature("NotImplementedError", "", None, 1).hash
+
+
+@pytest.mark.usefixtures("state")
 def test_a_retried_ci_check_crosses_as_one_flag_and_the_server_nudges(
     app: Starlette, db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
