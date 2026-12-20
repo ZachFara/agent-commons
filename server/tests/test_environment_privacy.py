@@ -101,7 +101,13 @@ def test_language_and_tool_names_parse_leniently() -> None:
     assert family_version("node.js 20.x") == "node 20"
     assert family_version("gcc-13") == "gcc 13"
     assert family_version("/home/jdoe/bin/python3.12") is None
-    assert family_version("acme-lang 1.0") is None
+    assert family_version("pre-commit 3.7.0") == "pre-commit 3.7"
+    assert family_version("pip_tools v7.4") == "pip-tools 7.4"
+    # The version must follow the name: these 18 and 20 are node's, not the language's.
+    assert family_version("javascript (node 18)") is None
+    assert family_version("TypeScript (Node 20)") is None
+    # A hyphenated name parses; whether a tool is public is _common_tool's call.
+    assert generalize_environment({"tool": "acme-lang 1.0"}, PUBLIC) == {}
 
 
 def test_an_uncommon_tool_is_dropped_even_alone() -> None:
@@ -224,6 +230,18 @@ def test_a_hosted_propose_keeps_something_versioned(
     key = create_key(db, "gen-versioned", admin=False)
     result = call_http(hosted, key, "propose", proposal(env))
     assert stored_env(db, result["entry_id"]) == stored
+
+
+def test_a_hosted_propose_keeps_a_public_hyphenated_tool(
+    hosted: FastMCP, db: psycopg.Connection
+) -> None:
+    db.execute(
+        "INSERT INTO public_packages (name, source) VALUES ('pre-commit', 'pypi')"
+        " ON CONFLICT DO NOTHING"
+    )
+    key = create_key(db, "gen-hyphen", admin=False)
+    result = call_http(hosted, key, "propose", proposal({"tool": "pre-commit 3.7.0"}))
+    assert stored_env(db, result["entry_id"]) == {"tool": "pre-commit 3.7"}
 
 
 @pytest.mark.parametrize(

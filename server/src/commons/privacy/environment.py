@@ -24,7 +24,7 @@ _OS_FAMILIES = (
     ("linux", ("linux", "ubuntu", "debian", "fedora", "alpine", "centos", "rhel")),
 )
 _SEPARATORS = re.compile(r"[-_.]+")
-_NAME = re.compile(r"[a-z][a-z0-9+#.]*")
+_NAME = re.compile(r"[a-z][a-z0-9+#._-]*")
 # A name with its version glued on: 'python3.12', 'gcc-13', 'go1.22'.
 _GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)?)")
 _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
@@ -112,20 +112,22 @@ def _libraries(
 def family_version(value: object) -> str | None:
     """Return the family and major.minor: 'Python 3.12.4 (CPython)' -> 'python 3.12'.
 
-    Also 'Node.js 20.x' -> 'node 20' and 'python3.12' -> 'python 3.12'; None without a plain
-    name and a version.
+    Also 'Node.js 20.x' -> 'node 20', 'pre-commit 3.7.0' -> 'pre-commit 3.7' and 'python3.12'
+    -> 'python 3.12'; None unless a plain name is followed by its version.
     """
     if not isinstance(value, str):
         return None
     text = value.strip().lower()
     name, _, rest = text.partition(" ")
-    version = _major_minor(rest)
+    # Only the token right after the name: in 'javascript (node 18)' the 18 is node's.
+    token = rest.split(maxsplit=1)[0].removeprefix("v") if rest.strip() else ""
+    version = _major_minor(token) if _MAJOR_MINOR.match(token) else None
     if not (_NAME.fullmatch(name) and version):
         glued = _GLUED.match(text)
         if glued is None:
             return None
         name, version = glued[1], _major_minor(glued[2])
-    return f"{name.split('.')[0]} {version}"
+    return f"{package_name(name.split('.')[0])} {version}"
 
 
 def _major_minor(version: str) -> str | None:
