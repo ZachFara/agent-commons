@@ -86,6 +86,20 @@ def test_doctor_warns_about_hooks_without_the_query_docs_matcher(home: Path) -> 
     assert check.status == "ok"
 
 
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+def test_doctor_warns_about_hooks_installed_before_a_newer_event(home: Path, event: str) -> None:
+    settings = home / "claude" / "settings.json"
+    install_hooks(settings)
+    written = json.loads(settings.read_text(encoding="utf-8"))
+    del written["hooks"][event]
+    settings.write_text(json.dumps(written), encoding="utf-8")
+
+    (check,) = [c for c in doctor.run_checks(unreachable, no_server) if c.name == "hooks"]
+    assert check.status == "warn"
+    assert f"no {event} hook" in check.detail
+    assert "commons install-hooks" in check.detail
+
+
 def test_doctor_counts_recent_hook_errors(home: Path) -> None:
     log = home / "state" / "hooks.log"
     log.parent.mkdir(parents=True)

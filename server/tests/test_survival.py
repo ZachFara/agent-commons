@@ -1,6 +1,7 @@
 """Attribution model H (survival): did a used fix's work land and stay, judged in real repos."""
 
 import json
+import os
 import subprocess
 import uuid
 from collections.abc import Iterator
@@ -336,3 +337,30 @@ def test_the_cli_reports_what_it_sent(state: Path, capsys: pytest.CaptureFixture
     assert state.name == "state"
     assert main(["survival", "check"]) == 0
     assert capsys.readouterr().out == "sent 0 survival verdicts: 0 landed, 0 reverted\n"
+
+
+def test_the_repos_own_config_runs_nothing(session: Session, repo: Path, tmp_path: Path) -> None:
+    """A hostile checkout's textconv driver and external diff never run (MIT-985)."""
+    marker = tmp_path / "marker"
+    git(repo, "config", "diff.evil.textconv", f"touch {marker}; cat")
+    git(repo, "config", "diff.external", f"touch {marker}; true")
+    (repo / ".git" / "info" / "attributes").write_text("* diff=evil\n", encoding="utf-8")
+    session.fix(repo)
+    git(repo, "switch", "--quiet", "main")
+    git(repo, "merge", "--quiet", "--ff-only", "fix")
+
+    assert session.check(datetime.now(UTC) + LATER) == [KEPT]
+    assert not marker.exists()
+
+
+def test_a_repo_owned_by_someone_else_is_skipped(
+    session: Session, repo: Path, state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.fix(repo)
+    git(repo, "switch", "--quiet", "main")
+    git(repo, "merge", "--quiet", "--ff-only", "fix")
+    monkeypatch.setattr(os, "getuid", lambda: repo.stat().st_uid + 1)
+
+    assert session.check(datetime.now(UTC) + LATER) == []
+    assert records(state) == []
+    assert session.verdict() is None

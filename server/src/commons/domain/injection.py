@@ -11,6 +11,9 @@ PushPath = Literal[
     "failure", "test_output", "install", "edit", "prompt", "session_index", "stop", "compaction"
 ]
 PUSH_PATHS: tuple[PushPath, ...] = get_args(PushPath)
+# Where an agent asked: the `search` tool, `commons_get`, or either from the commons-researcher
+# subagent, which marks its calls (MIT-954).
+PullPath = Literal["search", "mcp_get", "subagent"]
 RiskyMode = Literal["warn", "skip"]
 
 DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
@@ -18,6 +21,8 @@ PROMPT_MIN_SCORE = 0.5  # a prompt is a weak cue, so only confident matches
 # The holdout (MIT-958) withholds this share of pushes; 0 turns it off, else 10% to 20%.
 HOLDOUT_RATE = 0.15
 HOLDOUT_RANGE = (0.10, 0.20)
+# Before an install or edit nothing has gone wrong yet, so these push less than on a failure.
+ACTION_MIN_SCORE = 0.4
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,7 @@ def _default_paths() -> dict[str, PathConfig]:
         path: PathConfig(enabled=True, min_score=DEFAULT_MIN_SCORE) for path in PUSH_PATHS
     }
     paths["prompt"] = PathConfig(enabled=False, min_score=PROMPT_MIN_SCORE)
+    paths["install"] = paths["edit"] = PathConfig(enabled=True, min_score=ACTION_MIN_SCORE)
     return paths
 
 
@@ -47,6 +53,7 @@ class InjectionConfig:
     once_per_entry_per_session: bool = True
     risky: RiskyMode = "skip"
     holdout_rate: float = HOLDOUT_RATE
+    session_index_size: int = 3  # titles in the SessionStart index; 0 turns it off
 
 
 _SETTINGS = frozenset(
@@ -56,6 +63,7 @@ _SETTINGS = frozenset(
         "once_per_entry_per_session",
         "risky",
         "holdout_rate",
+        "session_index_size",
     }
 )
 
@@ -94,6 +102,33 @@ def injection_config(raw: object) -> InjectionConfig:
         ),
         risky=cast("RiskyMode", risky),
         holdout_rate=_holdout_rate(raw.get("holdout_rate", default.holdout_rate)),
+        session_index_size=_count(raw, "session_index_size", default.session_index_size, 0),
+    )
+
+
+def stricter(client: InjectionConfig, server: InjectionConfig) -> InjectionConfig:
+    """Each setting at whichever of the two bounds injection more (MIT-982).
+
+    A hosted client may tighten the server's settings but never loosen them.
+    """
+    return InjectionConfig(
+        paths={
+            path: PathConfig(
+                enabled=limit.enabled and client.paths[path].enabled,
+                min_score=max(limit.min_score, client.paths[path].min_score),
+            )
+            for path, limit in server.paths.items()
+        },
+        session_token_budget=min(client.session_token_budget, server.session_token_budget),
+        max_entries_per_injection=min(
+            client.max_entries_per_injection, server.max_entries_per_injection
+        ),
+        once_per_entry_per_session=(
+            client.once_per_entry_per_session or server.once_per_entry_per_session
+        ),
+        risky="skip" if "skip" in {client.risky, server.risky} else "warn",
+        session_index_size=min(client.session_index_size, server.session_index_size),
+        holdout_rate=max(client.holdout_rate, server.holdout_rate),  # more withheld, less pushed
     )
 
 
@@ -139,11 +174,16 @@ class Cue:
     """What a push path saw that might call for an entry: its text and the environment.
 
     `query` is matched the way `search` matches (error text, a package name, a prompt).
+    `signature` is a failure's error signature hash: entries with that signature go first,
+    and a session is pushed entries for it once, however often it fails (MIT-951).
+    `check` is the command key of the failing check that cued it, if one did.
     """
 
     path: PushPath
     query: str
     environment: dict[str, object] | None = None
+    signature: str | None = None
+    check: str | None = None
 
 
 def push_path(value: object) -> PushPath:

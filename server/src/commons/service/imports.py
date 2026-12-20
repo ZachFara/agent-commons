@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
 from uuid import UUID
 
 from commons.domain.entries import Proposal
@@ -18,7 +19,7 @@ def import_entry(
 
     The original model is credited, and `imported_from` says where and when it came from.
     """
-    result = propose(conn, proposal, model)
+    result = propose(conn, replace(proposal, source="import"), model)
     set_imported_from(conn, result.entry_id, dict(origin))
     return result
 

@@ -79,7 +79,14 @@ def test_join_saves_the_server_and_installs_hooks(
 
     assert json.loads((machine / "config.json").read_text()) == {"server": SERVER, "key": key}
     settings = json.loads((machine / "claude" / "settings.json").read_text())
-    assert set(settings["hooks"]) == {"SessionStart", "PostToolUse", "PostToolUseFailure", "Stop"}
+    assert set(settings["hooks"]) == {
+        "SessionStart",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "UserPromptSubmit",
+        "Stop",
+    }
     out = capsys.readouterr().out
     assert f"joined {SERVER}" in out
     assert onboarding.mcp_add_command(SERVER, key) in out

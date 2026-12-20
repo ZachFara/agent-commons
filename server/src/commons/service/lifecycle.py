@@ -4,6 +4,7 @@ Every edit is a new revision that goes through the same validation and redaction
 `propose`. Retirement and restoring are human reviews, so they are reversible and recorded.
 """
 
+from dataclasses import replace
 from uuid import UUID
 
 from commons.domain.entries import Proposal, validate_proposal
@@ -13,6 +14,7 @@ from commons.domain.reviews import ReviewDecision, ReviewRequest, review_state
 from commons.privacy.redaction import redact_proposal, scrub
 from commons.privacy.risks import scan_proposal
 from commons.service import rescan
+from commons.service.anchors import store_derived
 from commons.service.identity import current_pseudonym, current_reporter
 from commons.store import lifecycle as store
 from commons.store.connection import Connection
@@ -24,14 +26,17 @@ def edit_entry(conn: Connection, entry_id: UUID, content: Proposal, reason: str)
     """Store edited text as the entry's next revision; return its number."""
     why = scrub(require_reason(reason))
     validate_proposal(content)
-    redacted, report = redact_proposal(content)
-    redacted, risks = scan_proposal(redacted)
     with conn.transaction():
         entry = store.locked_entry(conn, entry_id)
+        # The editor leaves failed approaches as they were; the risk report still covers them.
+        kept = replace(content, failed_approaches=tuple(entry["failed_approaches"]))
+        redacted, report = redact_proposal(kept)
+        redacted, risks = scan_proposal(redacted)
         revision = int(entry["revision"]) + 1
         edit = ("human", current_pseudonym(conn), why)
         store.add_revision(conn, entry_id, revision, (redacted, report), edit)
         set_risk_report(conn, entry_id, risks)
+        store_derived(conn, entry_id, redacted.symptom, redacted.fix, redacted.environment)
     return revision
 
 

@@ -7,9 +7,25 @@ from commons.domain.errors import InvalidInputError
 
 # Mirrors the Postgres enum entry_status.
 EntryStatus = Literal["pending", "approved", "rejected", "retired"]
+# Mirrors the Postgres enum entry_source: captured, or the fallback source it came from.
+EntrySource = Literal["captured", "docs", "github_issue", "changelog", "seed", "import"]
+# Mirrors the Postgres enum entry_trigger (MIT-947): what started the write.
+TriggerType = Literal[
+    "agent", "fork", "stop_hook", "extractor", "fallback", "manual", "seed", "import"
+]
+# Set on insert from the source; a capture fork's entries become `fork` once it finishes.
+TRIGGER_OF_SOURCE: dict[EntrySource, TriggerType] = {
+    "captured": "agent",
+    "docs": "fallback",
+    "github_issue": "fallback",
+    "changelog": "fallback",
+    "seed": "seed",
+    "import": "import",
+}
 
 MAX_DOMAINS = 16  # cq's limit (decision 0008)
 MAX_DOMAIN_LENGTH = 64
+MAX_FAILED_APPROACHES = 10
 # Environment keys agents fill in; at least one is required, each with versions.
 ENVIRONMENT_KEYS = ("language", "libraries", "tool")
 _VERSIONED_KEYS = ("language", "tool")
@@ -27,6 +43,8 @@ class Proposal:
     domains: tuple[str, ...]
     repro: str | None
     task_id: UUID
+    failed_approaches: tuple[str, ...] = ()  # what was tried and didn't work
+    source: EntrySource = "captured"  # set by the code that writes it, never by the agent
 
 
 def validate_proposal(proposal: Proposal) -> None:
@@ -36,6 +54,11 @@ def validate_proposal(proposal: Proposal) -> None:
             msg = f"{name} must not be empty."
             raise InvalidInputError(msg)
     _validate_domains(proposal.domains)
+    if len(proposal.failed_approaches) > MAX_FAILED_APPROACHES or not all(
+        a.strip() for a in proposal.failed_approaches
+    ):
+        msg = f"failed_approaches must have at most {MAX_FAILED_APPROACHES} non-empty items."
+        raise InvalidInputError(msg)
     _validate_environment(proposal.environment)
 
 

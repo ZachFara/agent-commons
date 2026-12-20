@@ -11,6 +11,18 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|Edit|Write|MultiEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"commons\" hook pre-tool-use",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "^(Bash|Edit|Write|MultiEdit|mcp__.*__query-docs)$",
@@ -30,6 +42,17 @@
           {
             "type": "command",
             "command": "\"commons\" hook post-tool-use-failure",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"commons\" hook user-prompt-submit",
             "timeout": 30
           }
         ]

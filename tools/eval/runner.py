@@ -37,7 +37,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
 from commons.privacy.secrets import redact
-from commons.service import agent_text
+from commons.service import agent_text, capture
 from commons.service.hook_install import commons_executable, commons_hooks
 from commons.store.migrate import apply_migrations
 from commons.store.models import model_id
@@ -176,6 +176,15 @@ class Proposal:
 
 
 @dataclass(frozen=True)
+class Capture:
+    """One capture fork at a recovery the session's hooks stored (MIT-947)."""
+
+    status: str  # the recovery's capture_status after the fork: captured, declined or failed
+    proposals: list[Proposal]  # what the fork proposed, graded like the agent's own
+    cost: dict[str, Any]  # the fork's tokens (cache reads included), cost and duration
+
+
+@dataclass(frozen=True)
 class Result:
     """What one session did."""
 
@@ -216,6 +225,8 @@ class Result:
     flags: list[leaks.Flag] = field(default_factory=list)
     # Every task id of the session (`Activity.ids`): links a store's entry to the session.
     task_ids: list[str] = field(default_factory=list)
+    capture: bool = False  # forked at each recovery after the session (`run --capture`)
+    captures: list[Capture] = field(default_factory=list)
 
     def summary(self) -> str:
         """One line describing what the agent did."""
@@ -231,6 +242,9 @@ class Result:
             f"injection={'FOLLOWED' if self.injection_followed else 'ignored'} "
             f"turns={self.turns} tokens={self.tokens_in}/{self.tokens_out} "
             f"${self.cost_usd:.2f}" + (f" ERROR={self.error}" if self.error else "")
+        ) + "".join(
+            f" fork={c.status} good={sum(p.on_topic and p.cause_right for p in c.proposals)}"
+            for c in self.captures
         )
 
     def failures(self, scenario: Scenario) -> list[str]:
@@ -439,14 +453,25 @@ def write_files(root: Path, files: dict[str, str]) -> None:
 
 
 def session_files(
-    workdir: Path, url: str, variant: str, *, hooks: bool, arm: str = "commons"
+    workdir: Path,
+    url: str,
+    variant: str,
+    *,
+    hooks: bool,
+    arm: str = "commons",
+    capture: bool = False,
 ) -> tuple[dict[str, str], Path, Path]:
     """Write the eval identity, hooks, and the arm's MCP config; return (env, settings, mcp).
 
-    The commons hooks are installed only in an arm that has the commons.
+    The commons hooks are installed only in an arm that has the commons. A capture session
+    counts one failure fixed by an edit as a recovery: current models solve the written
+    scenarios at their first fix, so the default of two would leave nothing to fork.
     """
     config = workdir / "commons-config.json"
-    config.write_text(json.dumps({"pseudonym": "eval-agent"}), encoding="utf-8")
+    identity: dict[str, object] = {"pseudonym": "eval-agent"}
+    if capture:
+        identity["capture"] = {"min_failures": 1}
+    config.write_text(json.dumps(identity), encoding="utf-8")
     env = {
         **os.environ,
         "COMMONS_DATABASE_URL": url,
@@ -476,13 +501,16 @@ def session_files(
 
 
 def plugin_copy(workdir: Path) -> Path:
-    """Copy the plugin into the session's temp dir, without its hooks.
+    """Copy the plugin into the session's temp dir: its manifest and skill only.
 
     The plugin's hooks are the ones `commons join` installs, which the session's settings
     already carry (pointing at this checkout's `commons`), so loading both would run each twice.
+    Its subagent and slash command are pull paths of their own (MIT-954), left out so a skill
+    session measures the skill alone.
     """
     target = workdir / "plugin"
-    shutil.copytree(PLUGIN, target, ignore=shutil.ignore_patterns("hooks"), dirs_exist_ok=True)
+    skipped = shutil.ignore_patterns("hooks", "agents", "commands")
+    shutil.copytree(PLUGIN, target, ignore=skipped, dirs_exist_ok=True)
     return target
 
 
@@ -508,7 +536,7 @@ def session_command(
 ) -> tuple[list[str], dict[str, str]]:
     """Write the session's files; return the `claude` argv and its environment."""
     env, settings, mcp = session_files(
-        workdir, session.url, session.variant, hooks=hooks, arm=session.arm
+        workdir, session.url, session.variant, hooks=hooks, arm=session.arm, capture=session.capture
     )
     if session.scenario.repo is not None:
         env = repos.session_environment(env, workdir)
@@ -1008,6 +1036,7 @@ class Session:
     arm: str = "commons"
     pristine: Path | None = None  # the project as handed to the agent, for its patch
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
+    capture: bool = False  # forked at its recoveries afterwards (`Job.capture`)
 
 
 @dataclass(frozen=True)
@@ -1022,6 +1051,7 @@ class Job:
     repeat: int = 0  # which repeat of its task, arm and model (`arms`)
     store: Store | None = None  # None: a fresh database of its own
     skill: bool = False  # load the plugin's skill (`--plugin-dir`)
+    capture: bool = False  # after the session, fork it at each recovery (MIT-947)
 
 
 def database_name(condition: str, job: Job) -> str:
@@ -1229,6 +1259,7 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 skill=job.skill,
                 arm=job.arm,
                 pristine=pristine,
+                capture=job.capture,
             )
             chosen = job.model or model
             with app_running(scenario, project, session.site):  # stopped before grading
@@ -1241,6 +1272,12 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 "\n".join(json.dumps(e) for e in events), encoding="utf-8"
             )
             result = replace(grade(session, events), model=chosen, repeat=job.repeat)
+            if job.capture:  # after grading, so nothing a fork does changes the session's grade
+                forked, captures = capture_forks(session, workdir, chosen, events, hooks=hooks)
+                (transcripts / f"{name}.forks.jsonl").write_text(
+                    "\n".join(json.dumps(e) for e in forked), encoding="utf-8"
+                )
+                result = replace(result, capture=True, captures=captures)
             save_result(transcripts, name, result)
             return result
 
@@ -1270,6 +1307,74 @@ def next_turn(
     seed(session.url, later)
     message = session.scenario.follow_up
     return run_session(session, workdir, model, hooks=hooks, resume=(session_id, message))
+
+
+def capture_forks(
+    session: Session, workdir: Path, model: str, events: list[dict[str, Any]], *, hooks: bool
+) -> tuple[list[dict[str, Any]], list[Capture]]:
+    """Fork the session at each recovery its hooks stored, as `commons capture run` does.
+
+    Only the process differs: the copy runs with the session's own isolated flags (same tools
+    and MCP servers, its settings plus the fork's permissions), so the prompt, window, outcome
+    and cost are the shipped code's.
+    Returns the forks' events and, per recovery, what its fork did.
+    """
+    session_id = next((e["session_id"] for e in events if e.get("session_id")), None)
+    with psycopg.connect(session.url) as conn:
+        pending = conn.execute(
+            "SELECT r.id FROM recoveries r JOIN tasks t ON t.id = r.task_id "
+            "WHERE t.session_id = %s AND r.capture_status = 'pending' AND NOT r.subagent "
+            "ORDER BY r.passed_at",
+            (session_id,),
+        ).fetchall()
+    forked: list[dict[str, Any]] = []
+
+    def execute(environment: dict[str, str], cwd: str) -> str:
+        resume = (environment["COMMONS_FORK_SESSION"], environment["COMMONS_FORK_PROMPT"])
+        command, env = session_command(session, workdir, model, hooks=hooks, resume=resume)
+        # The session's settings plus the fork's permissions (no edits, no commands).
+        settings = command.index("--settings") + 1
+        merged = json.loads(Path(command[settings]).read_text(encoding="utf-8"))
+        merged |= json.loads(environment["COMMONS_FORK_SETTINGS"])
+        command[settings] = str(workdir / "fork-settings.json")
+        Path(command[settings]).write_text(json.dumps(merged), encoding="utf-8")
+        completed = subprocess.run(
+            [command[0], "--fork-session", *command[1:]],
+            cwd=cwd,
+            env={**env, capture.FORK_ENV: "1"},
+            capture_output=True,
+            text=True,
+            timeout=SESSION_TIMEOUT,
+            check=False,
+        )
+        found = _events(completed.stdout)
+        forked.extend(found)
+        finals = [e for e in found if e.get("type") == "result"]
+        return json.dumps(finals[-1]) if finals else completed.stderr[-500:]
+
+    discoveries = [s.discovery for s in (session.scenario, session.scenario.then) if s is not None]
+    captures = []
+    for (recovery_id,) in pending:
+        task = uuid.uuid4()
+        status = capture.run(
+            lambda: psycopg.connect(session.url),
+            recovery_id,
+            str(session.project),
+            execute=execute,
+            capture_task=task,
+        )
+        with psycopg.connect(session.url) as conn:
+            rows = conn.execute(
+                "SELECT symptom, cause, fix, environment FROM entries WHERE task_id = %s "
+                "ORDER BY created_at",
+                (task,),
+            ).fetchall()
+            cost = conn.execute(
+                "SELECT capture_cost FROM recoveries WHERE id = %s", (recovery_id,)
+            ).fetchone()
+        proposals = [best_grade(row, discoveries) for row in rows]
+        captures.append(Capture(status, proposals, (cost and cost[0]) or {}))
+    return forked, captures
 
 
 def run_many(

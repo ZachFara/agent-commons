@@ -8,16 +8,21 @@ import json
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import PurePosixPath
 from typing import Any, Literal, TextIO
 from uuid import UUID
 
+from commons.domain.commands import planned_install
 from commons.domain.errors import NotInitializedError
+from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
 from commons.domain.survival import SurvivalVerdict
-from commons.service import agent_text, hook_client, survival
+from commons.privacy.redaction import scrub
+from commons.service import agent_text, capture, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
-from commons.service.identity import hosted_server, store_label
+from commons.service.identity import configured_injection, hosted_server, store_label
 from commons.service.local_state import bind_store, bound_store, state_dir
 from commons.store.connection import connect
 
@@ -26,6 +31,7 @@ logger = logging.getLogger("commons.hooks")
 Payload = dict[str, Any]
 HookOutput = dict[str, Any] | None
 OUTPUT_TAIL = 4000  # characters; summaries sit at the end
+EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit"})
 KEEPS_MCP_SERVER = frozenset({"compact", "clear"})  # SessionStart sources in the same process
 
 
@@ -49,11 +55,82 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
     if feedback := backend.feedback():  # off unless the store turns it on (decision 0035)
         context = f"{context} {feedback}"
+    if (cue := _start_cue(payload)) and (pushed := _inject(backend, session_id, cue)):
+        context = f"{context}\n{pushed}"
     try:
         survival.check_daily(send_survival)  # model H, for earlier sessions
     except Exception:
         logger.exception("survival check failed")
     return context_output("SessionStart", context)
+
+
+def _start_cue(payload: Payload) -> Cue | None:
+    """After a compaction, re-inject what it erased; otherwise index the repo's dependencies."""
+    if payload.get("source") == "compact":
+        return Cue("compaction", "")
+    libraries = hook_client.repo_libraries(_text(payload.get("cwd")))
+    return (
+        Cue("session_index", " ".join(libraries), {"libraries": libraries}) if libraries else None
+    )
+
+
+def _inject(backend: HookBackend, session_id: str, cue: Cue) -> str | None:
+    """Return what the push path shows for the cue; None if it is off, finds nothing or fails.
+
+    A path that is off sends nothing anywhere, so its cue (a prompt) never leaves the machine.
+    A failure is logged and never costs the hook the rest of its output.
+    """
+    try:
+        if not configured_injection().paths[cue.path].enabled:
+            return None
+        return backend.inject(session_id, cue)
+    except Exception:
+        logger.exception("%s injection failed", cue.path)
+        return None
+
+
+def _user_prompt_submit(payload: Payload) -> HookOutput:
+    """Mark a task segment (the prompt's hash only); push a confident match, if that is on."""
+    session_id, prompt = str(payload["session_id"]), str(payload.get("prompt") or "")
+    backend = backend_for(session_id)
+    hook_client.on_prompt(backend, session_id, prompt)
+    libraries = hook_client.repo_libraries(_text(payload.get("cwd")))
+    cue = Cue("prompt", scrub(prompt), {"libraries": libraries} if libraries else None)
+    return context_output("UserPromptSubmit", _inject(backend, session_id, cue))
+
+
+def _pre_tool_use(payload: Payload) -> HookOutput:
+    """Push gotchas before an install, a build or an edit to an anchored file (MIT-952).
+
+    Context only: Commons never returns a permission decision, so it never blocks a tool.
+    """
+    cue = _action_cue(payload)
+    if cue is None:
+        return None
+    session_id = str(payload["session_id"])
+    return context_output("PreToolUse", _inject(backend_for(session_id), session_id, cue))
+
+
+def _action_cue(payload: Payload) -> Cue | None:
+    """Return an install or build's command key, or an edited file's repo path, as a cue."""
+    tool, tool_input = payload.get("tool_name"), payload.get("tool_input") or {}
+    project = _text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd"))
+    cue = None
+    if tool == "Bash":
+        planned = planned_install(str(tool_input.get("command", "")), project)
+        cue = None if planned is None else Cue("install", scrub(planned.key))
+    elif tool in EDIT_TOOLS and (path := _text(tool_input.get("file_path"))):
+        cue = Cue("edit", scrub(_repo_path(path, project)))
+    libraries = hook_client.repo_libraries(project) if cue else None
+    return replace(cue, environment={"libraries": libraries}) if cue and libraries else cue
+
+
+def _repo_path(path: str, project: str | None) -> str:
+    """Return the file relative to the project; outside it only its name: no home path leaves."""
+    file = PurePosixPath(path)
+    if project and file.is_relative_to(project):
+        return str(file.relative_to(project))
+    return str(file) if not file.is_absolute() else file.name
 
 
 # Claude Code drops a hook's additionalContext past this many characters.
@@ -78,17 +155,19 @@ def context_output(event: ContextEvent, text: str | None) -> HookOutput:
 
 
 def _post_tool_use(payload: Payload) -> HookOutput:
-    _observe(_tool_use(payload, failed=False))
-    return None
+    return _observe(_tool_use(payload, failed=False), "PostToolUse")
 
 
 def _post_tool_use_failure(payload: Payload) -> HookOutput:
-    _observe(_tool_use(payload, failed=True))
-    return None
+    return _observe(_tool_use(payload, failed=True), "PostToolUseFailure")
 
 
-def _observe(use: ToolUse) -> None:
-    hook_client.on_tool_use(backend_for(use.session_id), use)
+def _observe(use: ToolUse, event: Literal["PostToolUse", "PostToolUseFailure"]) -> HookOutput:
+    """Record the call; if a command or its tests failed, push fixes for the error (MIT-951)."""
+    backend = backend_for(use.session_id)
+    hook_client.on_tool_use(backend, use)
+    cue = hook_client.failure_cue(use, failed=event == "PostToolUseFailure")
+    return None if cue is None else context_output(event, _inject(backend, use.session_id, cue))
 
 
 def _session_store(session_id: str) -> str:
@@ -152,6 +231,7 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         doc_lookup=None if failed else doc_lookup(name, tool_input),
         description=_text(tool_input.get("description")) if is_bash else None,
         project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
+        agent_id=_text(payload.get("agent_id")),
     )
 
 
@@ -202,15 +282,18 @@ def _stop(payload: Payload) -> HookOutput:
     transcript = payload.get("transcript_path")
     session_id = str(payload["session_id"])
     cwd = payload.get("cwd")
+    backend = backend_for(session_id)
     result = hook_client.on_stop(
-        backend_for(session_id),
+        backend,
         session_id,
         str(transcript) if transcript else None,
         cwd if isinstance(cwd, str) else None,
     )
-    if result is None or payload.get("stop_hook_active"):
+    if result is None or payload.get("stop_hook_active"):  # never block twice in a row
         return None
-    return context_output("Stop", _stop_reason(result))
+    pointer = _inject(backend, session_id, Cue("stop", ""))  # the store finds what still fails
+    reason = "\n".join(text for text in (_stop_reason(result), pointer) if text)
+    return context_output("Stop", reason)
 
 
 def _stop_reason(result: StopResult) -> str | None:
@@ -228,14 +311,18 @@ def _stop_reason(result: StopResult) -> str | None:
 
 HANDLERS: dict[str, Callable[[Payload], HookOutput]] = {
     "session-start": _session_start,
+    "pre-tool-use": _pre_tool_use,
     "post-tool-use": _post_tool_use,
     "post-tool-use-failure": _post_tool_use_failure,
+    "user-prompt-submit": _user_prompt_submit,
     "stop": _stop,
 }
 
 
 def run_hook(event: str, stdin: TextIO, stdout: TextIO) -> int:
-    """Handle one hook event from stdin. Always returns 0."""
+    """Handle one hook event from stdin. Always returns 0; in a capture fork, does nothing."""
+    if capture.in_fork():  # the fork must not record, inject or fork again (MIT-947)
+        return 0
     _log_to_state_dir()
     try:
         output = HANDLERS[event](_read_payload(stdin))

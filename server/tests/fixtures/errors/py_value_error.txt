@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    x = int('12abc')
+ValueError: invalid literal for int() with base 10: '12abc'

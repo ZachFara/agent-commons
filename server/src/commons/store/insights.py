@@ -6,6 +6,7 @@ from uuid import UUID
 from psycopg import sql
 from psycopg.rows import dict_row
 
+from commons.domain.injection import PUSH_PATHS
 from commons.domain.outcomes import SUCCESS_OUTCOMES
 from commons.store.connection import Connection
 from commons.store.entries import WRITTEN_HERE
@@ -26,7 +27,11 @@ SELECT d.day,
           AND o.outcome = ANY(%(success)s::outcome_kind[])) AS successes,
        (SELECT count(*) FROM counted_outcomes o WHERE o.created_at::date = d.day
           AND o.outcome IN ('tests_failed', 'error_persisted', 'user_rejected')) AS failures,
-       (SELECT count(*) FROM entries e WHERE e.created_at::date = d.day) AS proposals
+       (SELECT count(*) FROM entries e WHERE e.created_at::date = d.day) AS proposals,
+       (SELECT count(*) FROM counted_recoveries v WHERE v.passed_at::date = d.day
+          AND NOT v.flaky) AS recoveries,
+       (SELECT count(*) FROM counted_recoveries v WHERE v.passed_at::date = d.day
+          AND v.flaky) AS flaky
 FROM days d ORDER BY d.day
 """
 
@@ -284,7 +289,7 @@ GROUP BY m.name ORDER BY approved DESC, m.name
 
 
 def daily_activity(conn: Connection, days: int) -> list[Row]:
-    """Per day for the last `days` days: retrievals, successes, failures, proposals."""
+    """Per day for the last `days` days: retrievals, outcomes, proposals and recoveries."""
     return _rows(conn, _DAILY, {"days": days, **_SUCCESS})
 
 
@@ -739,6 +744,53 @@ def hook_prompt_versions(conn: Connection) -> list[Row]:
     return _rows(conn, _HOOK_PROMPT_VERSIONS, {})
 
 
+# Every value of the retrievals `path` check (migration 0030), in the report's order.
+QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
+
+# Per querying path over 30 days (MIT-955). A firing is one task's rows written in one
+# transaction (one search, or one push). Verdicts count only credited attribution models.
+# Net tokens saved: the mean task cost after a held-out retrieval minus the mean after an
+# injected one, times the injected retrievals with a cost; NULL until both sides have one.
+# The task cost already includes the injected text, so this is net of tokens_injected.
+_PATH_REPORT = """
+WITH r AS (
+    SELECT * FROM counted_retrievals WHERE created_at > now() - interval '30 days'
+), fired AS (
+    SELECT path, count(DISTINCT (task_id, created_at)) AS fired,
+           count(*) FILTER (WHERE injected) AS injected,
+           count(*) FILTER (WHERE NOT injected) AS held_out,
+           coalesce(sum(tokens_injected) FILTER (WHERE injected), 0) AS tokens_injected
+    FROM r GROUP BY path
+), verdicts AS (
+    SELECT r.path, count(*) FILTER (WHERE v.result = 'helpful') AS helpful,
+           count(*) FILTER (WHERE v.result = 'harmful') AS harmful,
+           count(*) FILTER (WHERE v.result = 'ignored') AS ignored
+    FROM r JOIN counted_attribution_verdicts v ON v.retrieval_id = r.id
+    WHERE v.used_for_credit GROUP BY r.path
+), costs AS (
+    SELECT r.path, round(
+        (avg(o.tokens_in + o.tokens_out) FILTER (WHERE NOT r.injected)
+         - avg(o.tokens_in + o.tokens_out) FILTER (WHERE r.injected))
+        * count(*) FILTER (WHERE r.injected)
+    )::bigint AS net_tokens
+    FROM r JOIN counted_outcomes o ON o.retrieval_id = r.id
+    WHERE o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL GROUP BY r.path
+)
+SELECT p.path, coalesce(f.fired, 0) AS fired, coalesce(f.injected, 0) AS injected,
+       coalesce(f.held_out, 0) AS held_out, coalesce(f.tokens_injected, 0) AS tokens_injected,
+       coalesce(v.helpful, 0) AS helpful, coalesce(v.harmful, 0) AS harmful,
+       coalesce(v.ignored, 0) AS ignored, c.net_tokens
+FROM unnest(%(paths)s::text[]) WITH ORDINALITY AS p (path, n)
+LEFT JOIN fired f USING (path) LEFT JOIN verdicts v USING (path) LEFT JOIN costs c USING (path)
+ORDER BY p.n
+"""
+
+
+def path_report(conn: Connection) -> list[Row]:
+    """Per querying path over 30 days: fired, injected, held out, tokens, verdicts, net tokens."""
+    return _rows(conn, _PATH_REPORT, {"paths": list(QUERYING_PATHS)})
+
+
 def _rows(conn: Connection, query: str | sql.Composed, params: dict[str, Any]) -> list[Row]:
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(query, params)
@@ -776,7 +828,7 @@ def failure_rates(conn: Connection, limit: int = 20) -> list[Row]:
         "SELECT e.id, e.symptom, e.human_reviewed, evidence.failures, evidence.successes, "
         "evidence.failures::float / (evidence.failures + evidence.successes) AS failure_rate, "
         "evidence.failing_reporters, evidence.last_failure "
-        "FROM entries e {evidence} WHERE e.status = 'approved' "
+        "FROM entries e {evidence} WHERE e.status = 'approved' AND e.deleted_at IS NULL "
         "ORDER BY failure_rate DESC, evidence.failures DESC, evidence.last_failure DESC "
         "LIMIT %(limit)s"
     ).format(evidence=FAILURE_EVIDENCE)
@@ -792,7 +844,8 @@ def duplicate_flags(conn: Connection) -> dict[UUID, list[Row]]:
         "o.fix, o.status::text AS status, (o.id = e.duplicate_of) AS linked "
         "FROM entries e, jsonb_array_elements(e.duplicate_candidates) c "
         "JOIN entries o ON o.id = (c->>'entry_id')::uuid "
-        "WHERE NOT e.human_reviewed ORDER BY score DESC",
+        "WHERE NOT e.human_reviewed AND e.deleted_at IS NULL AND o.deleted_at IS NULL "
+        "ORDER BY score DESC",
         {},
     )
     flags: dict[UUID, list[Row]] = {}
@@ -809,6 +862,6 @@ def distinct_entries(conn: Connection, entry_id: UUID) -> list[Row]:
         "FROM distinct_pairs p "
         "JOIN entries e ON e.id = CASE WHEN p.entry_a = %(id)s THEN p.entry_b ELSE p.entry_a END "
         + _LATEST_SNAPSHOT
-        + "WHERE %(id)s IN (p.entry_a, p.entry_b) ORDER BY p.created_at",
+        + "WHERE %(id)s IN (p.entry_a, p.entry_b) AND e.deleted_at IS NULL ORDER BY p.created_at",
         {"id": entry_id},
     )

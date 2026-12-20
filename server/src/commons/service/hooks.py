@@ -12,6 +12,7 @@ from commons.domain.holdout import holdout_check
 from commons.domain.observations import DocLookup, TaskCost
 from commons.domain.outcomes import ObservedRun, merge_observation
 from commons.domain.prompts import PromptVersion
+from commons.domain.recoveries import CaptureConfig, detect_recoveries
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import ArtifactFrequencies, UseObservation, count_artifacts
 from commons.privacy.doc_lookup_log import doc_lookup_record
@@ -33,6 +34,7 @@ from commons.store.outcomes import (
     set_used,
 )
 from commons.store.prompt_versions import prompt_version_id
+from commons.store.recoveries import save_recoveries, task_history
 from commons.store.searches import privacy_mode
 from commons.store.task_events import (
     TaskRetrieval,
@@ -106,6 +108,17 @@ def record_tool_use(
             add_task_event(conn, task_id, "command_run", command_run)
 
 
+def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
+    """Record a submitted prompt (its hash and time) as a task-segment boundary (MIT-953).
+
+    The prompt's text never reaches a task event, in any privacy mode.
+    """
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is not None:
+            add_task_event(conn, task_id, "prompt", prompt)
+
+
 def retrievals_to_judge(conn: Connection, session_id: str) -> list[TaskRetrieval]:
     """Return the entries retrieved in this session's task, for the client to judge `used`."""
     task_id = task_for_session(conn, session_id, current_reporter(conn))
@@ -173,12 +186,13 @@ class TurnSeen:
     turns are recorded unpaired, as before. `cost` is what the task cost after each
     retrieval; a retrieval it leaves out keeps the cost it had (hooks that don't send it).
     `fixed_failing_command`: a command failed and later worked in this turn (MIT-652); only
-    the `commands` turn nudge reads it.
+    the `commands` turn nudge reads it. `capture` is the client's capture config (MIT-945).
     """
 
     paired: bool = True
     cost: dict[UUID, TaskCost] = field(default_factory=dict)
     fixed_failing_command: bool = False
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
 
 
 def finish_turn(
@@ -188,7 +202,7 @@ def finish_turn(
     used: dict[UUID, UseObservation],
     seen: TurnSeen | None = None,
 ) -> StopResult | None:
-    """Record the observed model, `used` per retrieval, and observed outcomes (decision 0016).
+    """Record the model, `used`, observed outcomes (decision 0016) and recoveries (MIT-945).
 
     Held-out pushes are judged exactly like shown ones, and every push the holdout drew for
     also gets its holdout check (MIT-958). Only shown entries are asked about.
@@ -214,9 +228,13 @@ def finish_turn(
                 save_holdout_check(conn, item.retrieval_id, check)
         shown = [item for item in retrieved if item.injected]
         nudge = _turn_nudge(conn, task_id, runs, fixed_failing_command=turn.fixed_failing_command)
+        if turn.capture.enabled:
+            found = detect_recoveries(task_history(conn, task_id), turn.capture)
+            save_recoveries(conn, task_id, found, excluded=test_traffic())
     return StopResult(
         task_id,
-        [item.entry_id for item in shown if not item.reported],
+        # an entry only pointed at was never seen, so there is nothing to report on it
+        [item.entry_id for item in shown if not item.reported and not item.pointer_only],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
         searched=bool(shown),

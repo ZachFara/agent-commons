@@ -40,6 +40,15 @@ Decision:
 Consequences: Zach's tickets and the agents' tickets sit side by side, so the guard, not
 project boundaries, keeps agents off his statuses and labels. The guard matches names and ids
 of Commons (13), By AI (4) and In Progress (3) from this workspace; a renamed or recreated
-label or status needs the constants in `tools/agent_hooks/` updated. The guard sees only MCP
-calls: Cairn's `taskapp` CLI run through Bash is not checked, so role files point agents at
-the MCP tools. Revisit if agents need the CLI.
+label or status needs the constants in `tools/agent_hooks/` updated.
+
+Update (MIT-981): `bash_guard` now sends `taskapp` commands to `cairn_guard.check_taskapp`.
+Reads pass; `issue update`, `comment add`, `label add` and `relation add|remove` get the
+matching MCP tool's check (an update only on agent-created issues); every other taskapp write,
+any write with `--db` (the ownership checks read only the default database), and any form
+the guard can't read, is denied. Claims and new issues still go
+through the MCP tools, the only calls `record_issue` sees, and it now takes their keys from
+Cairn's response. Relations with one of Zach's tickets are limited to `related`, and
+`part_of` from an agent issue; removing one needs agent issues at both ends. A `parent_id`,
+and a claim, must name a Commons ticket labelled For AI (5) or an agent's issue, asked of
+Cairn through `taskapp --json`, so the hooks need `taskapp` on PATH and fail closed without it.

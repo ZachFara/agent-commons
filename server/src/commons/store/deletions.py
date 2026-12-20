@@ -6,11 +6,13 @@ from commons.store.connection import Connection
 # One logged deletion: (id, created_at, requested_by, entry_ids).
 LoggedDeletion = tuple[UUID, datetime, str, list[UUID]]
 
-# Every text field goes. The environment keeps only the language, cut to "name major.minor"
-# (no libraries, no tool), so per-language figures still add up.
+# Every text field goes, with what code derived from it (anchors, signature). The environment
+# keeps only the language, cut to "name major.minor" (no libraries, no tool), so per-language
+# figures still add up.
 _ERASE_ENTRIES = """
 UPDATE entries SET deleted_at = coalesce(deleted_at, now()),
     symptom = '', cause = '', fix = '', repro = NULL, aliases = '{}',
+    failed_approaches = '{}', anchors = '[]', error_signature_hash = NULL,
     environment = jsonb_strip_nulls(jsonb_build_object('language',
         substring(environment->>'language' from '^\\S+ \\d+(?:\\.\\d+)?')))
 WHERE id = ANY(%(ids)s)
@@ -28,19 +30,24 @@ UPDATE reviews SET reason = NULL
 WHERE entry_id = ANY(%(ids)s) AND reason IS NOT NULL AND reason NOT LIKE 'duplicate of %%'
 """
 # A merge copies the duplicate's symptom into the canonical entry's aliases, which search
-# indexes; take back every wording the deleted entry ever had. Grouped per canonical entry, as
-# UPDATE ... FROM applies only one source row to each target.
+# indexes, and records it in alias_sources (MIT-989). Take back only the wording a deleted
+# entry supplied, unless a source not being deleted supplies it too, and drop the source rows
+# (they hold the text). The main statement sees alias_sources as it was before the DELETE.
 _ERASE_ALIAS_COPIES = """
-UPDATE entries c SET aliases = ARRAY(SELECT a FROM unnest(c.aliases) a WHERE a <> ALL(gone.texts))
-FROM (
-    SELECT coalesce(d.superseded_by, d.duplicate_of) AS target, array_agg(t.symptom) AS texts
-    FROM entries d CROSS JOIN LATERAL (
-        SELECT d.symptom UNION SELECT r.symptom FROM entry_revisions r WHERE r.entry_id = d.id
-    ) t
-    WHERE d.id = ANY(%(ids)s) AND coalesce(d.superseded_by, d.duplicate_of) IS NOT NULL
-    GROUP BY 1
-) gone
-WHERE c.id = gone.target
+WITH gone AS (
+    DELETE FROM alias_sources
+    WHERE source_entry_id = ANY(%(ids)s) OR canonical_id = ANY(%(ids)s)
+    RETURNING canonical_id, alias
+)
+UPDATE entries c SET aliases = ARRAY(
+    SELECT a FROM unnest(c.aliases) a
+    WHERE a <> ALL(g.texts) OR EXISTS (
+        SELECT 1 FROM alias_sources s
+        WHERE s.canonical_id = c.id AND s.alias = a AND s.source_entry_id <> ALL(%(ids)s)
+    )
+)
+FROM (SELECT canonical_id, array_agg(alias) AS texts FROM gone GROUP BY 1) g
+WHERE c.id = g.canonical_id
 """
 _ERASE_TRACES = """
 UPDATE traces SET content = '' WHERE entry_id = ANY(%(ids)s)
@@ -60,7 +67,6 @@ def live_entries_of(conn: Connection, reporter_id: UUID, entry_id: UUID | None) 
 
 def erase(conn: Connection, entry_ids: list[UUID]) -> None:
     """Empty every text the entries have, in every table, and mark them deleted."""
-    # The alias copies go first: they are found by the symptoms the later statements blank.
     for statement in (
         _ERASE_ALIAS_COPIES,
         _ERASE_TRACES,

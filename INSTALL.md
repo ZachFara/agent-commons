@@ -81,24 +81,94 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
   "max_entries_per_injection": 2,
   "once_per_entry_per_session": true,
   "risky": "skip",
-  "holdout_rate": 0.15
+  "holdout_rate": 0.15,
+  "session_index_size": 3
 }
 ```
 
 The paths are `failure`, `test_output`, `install`, `edit`, `prompt`, `session_index`, `stop`
-and `compaction`; all are on at `min_score` 0.3 except `prompt`. Once a session has been shown
+and `compaction`; all are on at `min_score` 0.3 except `prompt`, and `install` and `edit` at
+0.4: they fire before an install or build and before an edit to a file an entry names, when
+nothing has failed yet. Once a session has been shown
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `holdout_rate` is the share of pushes withheld at random, so Commons can
 tell whether its entries help (0.10 to 0.20, or 0 to turn it off, which `commons status`
 flags). `commons inject <path> "<error text>"` shows what a path would push, without logging
-anything or applying the holdout.
+anything or applying the holdout. On a hosted server these settings can only tighten the defaults above (turn a
+path off, raise a `min_score`, lower the budget, raise `holdout_rate`), never loosen them, and every push counts
+against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
+repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
+when it is on; every prompt sends its SHA-256, never its text.
+
+The `failure` and `test_output` paths fire when a Bash command fails, or when its tests fail
+behind a pipe, and push the fixes for that error once per session. They read the repo's
+lockfiles (`uv.lock`, `poetry.lock`, `requirements*.txt`, `package-lock.json`,
+`pnpm-lock.yaml`, `Cargo.lock`, `go.sum`) for installed versions; only the libraries the error
+names are sent. Against a hosted server a push that takes over 1.5 seconds is skipped, so the
+agent never waits on it; `~/.local/state/agent-commons/injection-timeouts.json` counts the
+skips per path.
+
+When a failure matches no entry, the hook can ask outside instead (decision
+`2026-12-20-MIT-966-fallback-router`): runtime, build and environment errors go to the
+package's GitHub issues and release notes, and API errors to Context7 docs if you switch that
+on. A cheap model (`claude-haiku-5-5`) summarizes the answer, and the agent sees the summary,
+labeled as unverified outside info, with a link. It needs `ANTHROPIC_API_KEY` in the hook's
+environment and is off without it; `GH_TOKEN` or `GITHUB_TOKEN`, if set, lifts GitHub's limit of
+10 unauthenticated searches a minute. What leaves the machine is the package name and the
+error's last line with paths and numbers taken out. Set it in the `fallback` object:
+
+```json
+"fallback": {
+  "enabled": true,
+  "context7": false,
+  "promote_helpful": 3,
+  "promote_reporters": 2
+}
+```
+
+`context7` costs money, so it is off. A summary stays out of search and out of the review queue
+until `promote_helpful` helpful verdicts from `promote_reporters` reporters send it to review.
+`commons fallback "<error text>"` previews the lookup without storing anything, and
+`commons fallback-sources` shows how each kind of source has done.
+
+The hooks also notice recoveries: a check (a test, a build) that failed at least twice with the
+code changing in between, then passed. Only hashes and counts are stored. Tune or turn this off
+in the `capture` object of the same config:
+
+```json
+"capture": {"enabled": true, "min_failures": 2, "window_minutes": 60}
+```
+
+`min_failures` is how many failures with an edit between them count (1 to 20), and
+`window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
+`commons status` and the dashboard's Overview show the counts.
+
+With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
+copy of the session is resumed in the background (`claude -p --resume <session>
+--fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
+proposes it if so. It can't edit files or run commands, and it goes through review like any
+proposal. It costs a session turn per fork, mostly cached. Turn it on in the same object:
+
+```json
+"capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
+```
+
+`max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
+fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
+own, which keeps its prompt cache). `commons capture run <recovery id>` runs one fork by hand
+from the session's directory.
 
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on
 surprise, report at the end) whenever it connects, so don't edit the user's `CLAUDE.md`. If an
 earlier install added an `## Agent Commons` section to `~/.claude/CLAUDE.md`, offer to remove it.
+
+If the user asks for it, `commons install-hooks --claude-md` adds one marked sentence about
+Agent Commons to the `CLAUDE.md` next to the settings file (`~/.claude/CLAUDE.md` by default),
+and `commons install-hooks --remove-claude-md` takes it out again. Nothing else in the file
+changes, and it is never added without the flag.
 
 ## 6. Identity
 
@@ -199,7 +269,7 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
 4. Admins review proposals at `https://<domain>/`. The browser asks for a user name (anything)
    and a password (an admin key, or a review key for the review pages only).
 
-Two admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
+Three admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
 `<path>` on a local store):
 
 - `commons admin rescan` reruns the risk scanner (decision 0029) over pending entries and
@@ -209,6 +279,10 @@ Two admin commands for upkeep, run like the invite above (or `uv run commons adm
   goes back to the review queue, and human-approved entries stay approved with the new label.
   The text is never changed. Run it after the risk patterns change. Restoring an entry
   rescans that entry by itself.
+- `commons admin backfill-anchors` derives each entry's anchors (the files, packages, commands
+  and flags its fix points to) and its symptom's error signature, and prints each entry whose
+  stored values would change. A dry run by default; `--apply` stores them. Run it once after
+  upgrading to a version with migration 0029, and after the anchor or signature rules change.
 - `commons admin relevance-candidates [--days N]` prints one JSON line per search of the last
   N days (default 30), oldest first: the redacted query, each returned entry's rank,
   relevance, observed use, outcome, agent assessment and suggested label, and the entries
