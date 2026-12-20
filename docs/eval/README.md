@@ -891,8 +891,9 @@ searching) and `task id` (hooks off). About 229k tokens in, 2k out. The full run
 `propose`. After each session (and its second turn, in a multi-turn scenario) is graded, every
 recovery its hooks stored is forked as `commons capture run` would: the same capture prompt,
 recovery window, outcome and cost recording, through `capture.run`. Only the process differs:
-the copy is `claude --fork-session --resume <session> -p <capture prompt>` with the session's
-own isolated flags, and its settings add the fork's permissions (no edits, no commands). Its
+the copy is `claude --fork-session --resume <session> -p <capture prompt>` with the shipped
+fork's flags and permissions (`capture.FORK_FLAGS`: no tool but `search`, `propose` and
+`report`), the session's settings and the session's commons server. Its
 hooks see `COMMONS_FORK=1` and do nothing. The copy proposes under a task id of its own, so
 its proposals are graded apart from the agent's, against the same discoveries
 (`best_grade`, `cause_words`). The forks' events go to `<stem>.forks.jsonl` beside the
