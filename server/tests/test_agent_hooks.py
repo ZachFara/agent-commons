@@ -1421,7 +1421,8 @@ DENIED_TASKAPP = [
     "taskapp relation add MIT-601 blocks MIT-1",
     "taskapp relation add MIT-1 duplicate MIT-601",
     "taskapp relation remove MIT-601 related MIT-1",
-    "taskapp --db /tmp/other.db comment add MIT-1 hi",
+    "taskapp --db /tmp/other.db comment add MIT-601 hi",
+    "taskapp issue update MIT-601 --db=/tmp/other.db --status Done",
     # Claims and new issues go through the MCP tools, which record_issue sees.
     "taskapp issue update MIT-1 --status 'In Progress'",
     "taskapp issue create 'x' --project Commons --label 'By AI'",

@@ -45,7 +45,8 @@ label or status needs the constants in `tools/agent_hooks/` updated.
 Update (MIT-981): `bash_guard` now sends `taskapp` commands to `cairn_guard.check_taskapp`.
 Reads pass; `issue update`, `comment add`, `label add` and `relation add|remove` get the
 matching MCP tool's check (an update only on agent-created issues); every other taskapp write,
-and any form the guard can't read, is denied, `--db` or not. Claims and new issues still go
+any write with `--db` (the ownership checks read only the default database), and any form
+the guard can't read, is denied. Claims and new issues still go
 through the MCP tools, the only calls `record_issue` sees, and it now takes their keys from
 Cairn's response. Relations with one of Zach's tickets are limited to `related`, and
 `part_of` from an agent issue; removing one needs agent issues at both ends. A `parent_id`,

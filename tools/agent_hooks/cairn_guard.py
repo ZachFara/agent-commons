@@ -247,7 +247,6 @@ TASKAPP_WRITES = {
 # `taskapp issue update` options as update_issue patch fields; None changes nothing.
 UPDATE_FIELDS: dict[str, str | None] = {
     "--json": None,
-    "--db": None,
     "--agent": None,
     "--status": "status_id",
     "--project": "project_id",
@@ -333,11 +332,13 @@ def taskapp_event(words: list[str], options: dict[str, str]) -> dict[str, object
 def check_taskapp(args: list[str], agent_type: str) -> str | None:
     """Return why a `taskapp` command (its words after `taskapp`) is denied, or None.
 
-    `--db` changes nothing: a write to another database is checked like any other.
+    A write with `--db` is denied: the guard's ownership checks describe the default database.
     """
     words, options, helps = taskapp_parts(args)
     if helps or is_taskapp_read(words):
         return None
+    if "--db" in options:
+        return "taskapp --db: the guard allows only reads from another database"
     event = taskapp_event(words, options)
     return event if isinstance(event, str) else reason_to_deny({**event, "agent_type": agent_type})
 
