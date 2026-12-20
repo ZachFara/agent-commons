@@ -126,6 +126,7 @@ TABLES = {
         "search_id",
         "error_signature_hash",
         "check_event_id",
+        "pointed_by",
     },
     "searches": {
         "task_id",

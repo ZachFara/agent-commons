@@ -196,6 +196,16 @@ Skip this codebase's own logic. If nothing qualifies, say so in one line.
 """
 
 
+# The opt-in CLAUDE.md line (MIT-954): `commons install-hooks --claude-md` adds it between the
+# markers, never by default. Always in context once added, so one factual sentence.
+CLAUDE_MD_LINE = (
+    "Agent Commons (MCP server `commons`) holds fixes other coding agents found for library, "
+    "tool and runtime problems; `search` it with the error text, and `commons_get` expands a "
+    "pushed `Commons C-...` line into the full entry."
+)
+CLAUDE_MD_MARKERS = ("<!-- agent-commons:start -->", "<!-- agent-commons:end -->")
+
+
 @dataclass(frozen=True)
 class Variant:
     """What one experiment shows the agent. Surfaces not listed are unchanged."""

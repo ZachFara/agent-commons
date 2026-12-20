@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from commons.domain.injection import PUSH_PATHS, PushPath
+from commons.domain.injection import PUSH_PATHS, PullPath, PushPath
 from commons.domain.search import SearchHit, SearchRequest
 from commons.store.connection import Connection
 from commons.store.search import _SEARCHABLE
@@ -11,8 +11,8 @@ _INSERT = (
     "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
     "rank_position, score_at_retrieval, relevance, version_factor, outcome_score, "
     "excluded, revision, prompt_version_id, search_id, path, injected, template_version_id, "
-    "tokens_injected, error_signature_hash, check_event_id) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "tokens_injected, error_signature_hash, check_event_id, pointed_by) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 
@@ -42,6 +42,7 @@ def record_retrievals(
     hits: list[SearchHit],
     searcher: Searcher,
     search_id: UUID,
+    path: PullPath = "search",
 ) -> None:
     """Log one retrievals row per returned entry, with its rank, score and score factors."""
     with conn.cursor() as cursor:
@@ -51,8 +52,9 @@ def record_retrievals(
                 (
                     *_row(hit, rank, request.task_id, request.query, searcher),
                     search_id,
-                    "search",
+                    path,
                     True,
+                    None,
                     None,
                     None,
                     None,
@@ -110,6 +112,7 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
                     push.tokens,
                     log.signature,
                     push.check_event_id,
+                    None,
                 )
                 for rank, push in enumerate(pushes, start=1)
             ],
@@ -153,3 +156,43 @@ def still_failing_pushes(conn: Connection, task_id: UUID) -> list[tuple[UUID, UU
     """Entries pushed in this task whose check still fails, with that check, first pushed first."""
     rows = conn.execute(_STILL_FAILING, {"task": task_id}).fetchall()
     return [(entry, check) for entry, check, _ in sorted(rows, key=lambda row: row[2])]
+
+
+def pointing_push(
+    conn: Connection, task_id: UUID, entry_id: UUID, reporter_id: UUID
+) -> UUID | None:
+    """Return the latest push that showed this entry in the task, if one did."""
+    row = conn.execute(
+        "SELECT id FROM retrievals WHERE task_id = %s AND entry_id = %s AND reporter_id = %s "
+        "AND path = ANY(%s) AND injected ORDER BY created_at DESC LIMIT 1",
+        (task_id, entry_id, reporter_id, list(PUSH_PATHS)),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+@dataclass(frozen=True)
+class Get:
+    """One entry an agent expanded with `commons_get`, and the push that pointed to it."""
+
+    task_id: UUID
+    hit: SearchHit
+    path: PullPath
+    pointed_by: UUID | None
+
+
+def record_get(conn: Connection, get: Get, searcher: Searcher) -> None:
+    """Log the retrievals row of a `commons_get` call: the whole entry entered the context."""
+    conn.execute(
+        _INSERT,
+        (
+            *_row(get.hit, 1, get.task_id, None, searcher),
+            None,
+            get.path,
+            True,
+            None,
+            get.hit.approx_tokens(),
+            None,
+            None,
+            get.pointed_by,
+        ),
+    )

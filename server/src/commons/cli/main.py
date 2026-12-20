@@ -58,7 +58,11 @@ from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend, remote_client
-from commons.service.hook_install import default_settings_path, install_hooks
+from commons.service.hook_install import (
+    default_settings_path,
+    install_hooks,
+    set_claude_md_block,
+)
 from commons.service.identity import (
     acting_as,
     active_store,
@@ -793,6 +797,15 @@ def _install_hooks_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--settings", type=Path, default=None, help="Claude Code settings.json to update."
     )
+    claude_md = parser.add_mutually_exclusive_group()
+    claude_md.add_argument(
+        "--claude-md",
+        action="store_true",
+        help="Also add a marked one-line Agent Commons block to the CLAUDE.md next to settings.",
+    )
+    claude_md.add_argument(
+        "--remove-claude-md", action="store_true", help="Remove that block from CLAUDE.md."
+    )
 
 
 def _install_hooks(args: argparse.Namespace) -> int:
@@ -800,10 +813,15 @@ def _install_hooks(args: argparse.Namespace) -> int:
     result = install_hooks(path)
     if not result.changed:
         sys.stdout.write(f"hooks already installed in {path}\n")
-        return 0
-    sys.stdout.write(f"hooks installed in {path}\n")
+    else:
+        sys.stdout.write(f"hooks installed in {path}\n")
     if result.backup_path:
         sys.stdout.write(f"previous settings saved to {result.backup_path}\n")
+    if args.claude_md or args.remove_claude_md:
+        claude_md = path.with_name("CLAUDE.md")
+        changed = set_claude_md_block(claude_md, present=args.claude_md)
+        done = "added to" if args.claude_md else "removed from"
+        sys.stdout.write(f"Agent Commons block {done if changed else 'unchanged in'} {claude_md}\n")
     return 0
 
 
