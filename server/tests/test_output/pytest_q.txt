@@ -1,0 +1,23 @@
+.F..sE                                                                   [100%]
+==================================== ERRORS ====================================
+_______________________ ERROR at setup of test_needs_db ________________________
+
+    @pytest.fixture
+    def broken():
+>       raise RuntimeError("no db")
+E       RuntimeError: no db
+
+tests/test_calc.py:19: RuntimeError
+=================================== FAILURES ===================================
+_________________________________ test_divides _________________________________
+
+    def test_divides():
+>       assert 1 / 2 == 1
+E       assert (1 / 2) == 1
+
+tests/test_calc.py:7: AssertionError
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_calc.py:13: slow
+ERROR tests/test_calc.py::test_needs_db - RuntimeError: no db
+FAILED tests/test_calc.py::test_divides - assert (1 / 2) == 1
+1 failed, 3 passed, 1 skipped, 1 error in 0.07s

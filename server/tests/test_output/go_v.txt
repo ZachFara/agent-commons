@@ -1,0 +1,19 @@
+=== RUN   TestAdd
+--- PASS: TestAdd (0.00s)
+=== RUN   TestDiscount
+=== RUN   TestDiscount/zero
+=== RUN   TestDiscount/half
+    calc_test.go:13: got 40, want 50
+--- FAIL: TestDiscount (0.00s)
+    --- PASS: TestDiscount/zero (0.00s)
+    --- FAIL: TestDiscount/half (0.00s)
+=== RUN   TestSkip
+    calc_test.go:16: later
+--- SKIP: TestSkip (0.00s)
+FAIL
+FAIL	example.com/shop/calc	0.373s
+=== RUN   TestTrim
+--- PASS: TestTrim (0.00s)
+PASS
+ok  	example.com/shop/util	0.194s
+FAIL
