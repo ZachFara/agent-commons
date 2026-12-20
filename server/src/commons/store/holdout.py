@@ -15,11 +15,17 @@ WHERE v.attribution_model = 'holdout' AND v.model_version = %(version)s
   AND (%(entry)s::uuid IS NULL OR r.entry_id = %(entry)s::uuid)
 GROUP BY r.path, r.injected
 """
+_ENTRY_ARMS = _ARMS.replace("r.path", "r.entry_id::text")  # the same arms, per entry
 
 
 def holdout_arms(conn: Connection, entry_id: UUID | None) -> list[tuple[str, bool, int, int]]:
     """Return (path, shown, pushes, passed) for every arm, for one entry or all of them."""
     return conn.execute(_ARMS, {"version": HOLDOUT_VERSION, "entry": entry_id}).fetchall()
+
+
+def entry_arms(conn: Connection) -> list[tuple[str, bool, int, int]]:
+    """Return (entry id, shown, pushes, passed) for every entry's arms."""
+    return conn.execute(_ENTRY_ARMS, {"version": HOLDOUT_VERSION, "entry": None}).fetchall()
 
 
 def pushes_without_holdout(conn: Connection) -> int:
