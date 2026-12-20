@@ -1,3 +1,4 @@
+import hashlib
 import json
 import stat
 import uuid
@@ -54,18 +55,26 @@ def bash_failed(
     }
 
 
-def events(database_url: str, task_id: str) -> list[tuple[str, dict[str, Any]]]:
+def events(
+    database_url: str, task_id: str, kinds: tuple[str, ...] = ("test_run", "file_change")
+) -> list[tuple[str, dict[str, Any]]]:
+    """The task's events of these kinds; every Bash call's command_run is left out by default."""
     with psycopg.connect(database_url) as conn:
         rows = conn.execute(
-            "SELECT kind::text, data FROM task_events WHERE task_id = %s ORDER BY created_at",
-            (task_id,),
+            "SELECT kind::text, data FROM task_events WHERE task_id = %s "
+            "AND kind::text = ANY(%s) ORDER BY created_at",
+            (task_id, list(kinds)),
         ).fetchall()
     return [(kind, untimed(kind, data)) for kind, data in rows]
 
 
+def command_runs(database_url: str, task_id: str) -> list[dict[str, Any]]:
+    return [data for _, data in events(database_url, task_id, ("command_run",))]
+
+
 def untimed(kind: str, data: dict[str, Any]) -> dict[str, Any]:
-    """The event without the hook's time of a test run, which every run must carry."""
-    if kind == "test_run":
+    """The event without the hook's time of a run, which every run must carry."""
+    if kind in {"test_run", "command_run"}:
         assert datetime.fromisoformat(data.pop("at")).tzinfo is not None
     return data
 
@@ -167,6 +176,83 @@ def test_configured_test_runners_count(
     session_id, task_id = session
     env.run("post-tool-use", bash(session_id, "./check.sh"))
     assert [kind for kind, _ in events(database_url, task_id)] == ["test_run"]
+
+
+# Every Bash call as a command run with a normalized key (MIT-942).
+
+PROJECT = "/Users/jdoe/app"
+INTENT = "Run the auth tests for jdoe"
+PASSING = f"cd {PROJECT} && API_TOKEN={TOKEN} uv run pytest {PROJECT}/tests/a.py -q 2>&1 | tail -5"
+FAILING = f"cd {PROJECT} && npm run build --color=always > /tmp/build-1a2b3c4.log"
+
+
+def described(payload: dict[str, Any], description: str = INTENT) -> dict[str, Any]:
+    """The payload with the agent's description of the command and the session's cwd."""
+    tool_input = {**payload["tool_input"], "description": description}
+    return {**payload, "tool_input": tool_input, "cwd": PROJECT}
+
+
+def started(env: HookEnv) -> tuple[str, str]:
+    session_id = str(uuid.uuid4())
+    output = env.run("session-start", {"session_id": session_id, "source": "startup"})
+    assert output is not None
+    return session_id, output["hookSpecificOutput"]["additionalContext"].split("session: ")[1][:36]
+
+
+def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
+    env: HookEnv, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    session_id, task_id = started(env)
+    env.run("post-tool-use", described(bash(session_id, PASSING, "1 passed in 0.1s")))
+    env.run("post-tool-use-failure", described(bash_failed(session_id, FAILING, "Exit code 1")))
+    env.run("post-tool-use-failure", bash_failed(session_id, "ls", "Interrupted", interrupted=True))
+
+    intent_sha = hashlib.sha256(INTENT.encode()).hexdigest()
+    assert command_runs(database_url, task_id) == [
+        {
+            "key": "pytest tests/a.py",
+            "key_version": 1,
+            "exit_code": 0,
+            "is_test": True,
+            "description_sha256": intent_sha,
+        },
+        {
+            "key": "npm run build",
+            "key_version": 1,
+            "exit_code": 1,
+            "is_test": False,
+            "description_sha256": intent_sha,
+        },
+        {"key": "ls", "key_version": 1, "exit_code": None, "is_test": False},
+    ]
+    with psycopg.connect(database_url) as conn:
+        rows = json.dumps(
+            conn.execute(
+                "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'",
+                (task_id,),
+            ).fetchall()
+        )
+    for private in ("jdoe", "auth tests", TOKEN, "API_TOKEN", "tail", "build-1a2b"):
+        assert private not in rows
+    records = [r for r in spool(session_id) if "command" in r]
+    assert [r.get("description") for r in records] == [INTENT, INTENT, None]
+    assert records[1]["command"] == FAILING.replace("jdoe", "<user>")  # scrubbed, but whole
+    assert "failed" not in env.log()
+
+
+def test_full_trace_keeps_the_redacted_description(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = HookEnv(database_url, tmp_path, monkeypatch)
+    env.init(privacy="full_trace")
+    session_id, task_id = started(env)
+
+    env.run("post-tool-use", described(bash(session_id, "make lint"), f"lint with {TOKEN}"))
+
+    (run,) = command_runs(database_url, task_id)
+    assert run["description"] == "lint with [REDACTED:github_token]"
+    assert run["key"] == "make lint"
 
 
 def test_tool_use_outside_a_known_session_reaches_no_task(env: HookEnv, database_url: str) -> None:

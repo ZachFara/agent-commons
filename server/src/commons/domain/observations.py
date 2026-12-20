@@ -9,7 +9,7 @@ from uuid import UUID
 from commons.domain.reporters import PrivacyDefault
 
 # Mirrors the Postgres enum task_event_kind.
-TaskEventKind = Literal["test_run", "file_change"]
+TaskEventKind = Literal["test_run", "file_change", "command_run"]
 
 # A runner must stand alone as a word at a command position: `cat pytest.ini` doesn't count.
 _START = r"(?:^|[\s(/])"
@@ -123,6 +123,8 @@ class ToolUse:
     old_text: str | None = None  # text an edit replaced: evidence of acting on a fix too
     output: str | None = None  # Bash only; read for the runner's summary, never stored
     doc_lookup: DocLookup | None = None  # Context7 query-docs only
+    description: str | None = None  # Bash only: what the agent said the command does
+    project_dir: str | None = None  # paths under it stay in a command's key, made relative
 
 
 # The outcomes token columns are int4. Cache reads re-read the context on every call, so a long

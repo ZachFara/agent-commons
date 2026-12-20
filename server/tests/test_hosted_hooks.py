@@ -1,5 +1,6 @@
 """Hooks against a hosted server (decision 0018): only derived data crosses the wire."""
 
+import hashlib
 import io
 import json
 import time
@@ -37,6 +38,13 @@ from commons.web.app import build_app
 FIX = "Pin `markupsafe<2.1` and run `pip check`."
 HOOK_VERSION = agent_text.hook_version(agent_text.VARIANTS["baseline"])
 HOOK_SHORT = HOOK_VERSION.hash[:12]
+RUN = {
+    "key": "pytest",
+    "key_version": 1,
+    "exit_code": 0,
+    "is_test": True,
+    "at": "2026-12-19T10:00:00Z",
+}
 
 
 @pytest.fixture
@@ -181,7 +189,8 @@ def test_a_retried_ci_check_crosses_as_one_flag_and_the_server_nudges(
     result = hook_client.on_stop(backend, session, None)
 
     assert sent[-1]["fixed_failing_command"] is True
-    assert "gh pr checks" not in json.dumps(sent)
+    # Since MIT-942 each call's normalized key crosses too; the flag adds no command text.
+    assert "gh pr checks" not in json.dumps([dict(body, command_run=None) for body in sent])
     assert result is not None
     assert result.nudge == agent_text.COMMAND_NUDGE.format(task_id=task_id)
 
@@ -310,6 +319,16 @@ def test_local_privacy_reporters_are_refused(app: Starlette, db: psycopg.Connect
         {"session_id": "s", "doc_lookup": {"library_id": "/a/b", "version": "1/2", "query": None}},
         {"session_id": "s", "doc_lookup": {"library_id": "/a/b", "version": "", "query": 5}},
         {"session_id": "s", "doc_lookup": "/a/b"},
+        {"session_id": "s", "command_run": "pytest"},
+        {"session_id": "s", "command_run": {**RUN, "command": "pytest /Users/jdoe/a.py"}},
+        {"session_id": "s", "command_run": {k: v for k, v in RUN.items() if k != "at"}},
+        {"session_id": "s", "command_run": {**RUN, "key": 5}},
+        {"session_id": "s", "command_run": {**RUN, "key_version": "1"}},
+        {"session_id": "s", "command_run": {**RUN, "exit_code": "1"}},
+        {"session_id": "s", "command_run": {**RUN, "is_test": 1}},
+        {"session_id": "s", "command_run": {**RUN, "at": "yesterday"}},
+        {"session_id": "s", "command_run": {**RUN, "description_sha256": "x"}},
+        {"session_id": "s", "command_run": {**RUN, "description": 5}},
         {"session_id": 5},
         {},
     ],
@@ -589,6 +608,67 @@ def test_the_hook_cli_sends_a_query_docs_lookup_to_the_server(
     assert main(["hook", "post-tool-use"]) == 0
 
     assert doc_lookups(db, task_id) == [("/vercel/next.js", "v16.2.9", None, "entry", False)]
+
+
+def command_runs(db: psycopg.Connection, task_id: object) -> list[dict[str, Any]]:
+    rows = db.execute(
+        "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run' "
+        "ORDER BY created_at, (data->>'at')",
+        (task_id,),
+    ).fetchall()
+    return [{k: v for k, v in data.items() if k != "at"} for (data,) in rows]
+
+
+INTENT = "Rebuild the frontend for jdoe"
+
+
+@pytest.mark.usefixtures("state")
+@pytest.mark.parametrize("mode", ["entry", "full_trace"])
+def test_failing_and_passing_bash_runs_cross_as_command_runs(
+    app: Starlette, db: psycopg.Connection, mode: str
+) -> None:
+    """Only the key, exit code and a hash of the description cross, outside full_trace."""
+    recorder, sent = recording(app, key_in_mode(db, f"runs-{mode}", mode))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    failing = "cd /Users/jdoe/app && NODE_ENV=test npm run build 2>&1 | tail -50"
+    for code in (1, 0):
+        use = replace(
+            bash(session, failing, code), description=INTENT, project_dir="/Users/jdoe/app"
+        )
+        hook_client.on_tool_use(backend, use)
+
+    digest = hashlib.sha256(INTENT.encode()).hexdigest()
+    run = {"key": "npm run build", "key_version": 1, "is_test": False, "description_sha256": digest}
+    if mode == "full_trace":
+        run["description"] = INTENT
+    assert command_runs(db, task_id) == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
+    rows = json.dumps(
+        db.execute(
+            "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'", (task_id,)
+        ).fetchall()
+    )
+    assert "tail" not in rows
+    assert "/Users" not in rows
+    assert ("Rebuild" in json.dumps(sent)) == (mode == "full_trace")
+
+
+def test_the_server_drops_a_description_outside_full_trace(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    """A client that sends the description anyway still doesn't get it stored."""
+    key = create_key(db, "chatty-client", admin=False)
+    session = str(uuid.uuid4())
+    task_id = post(app, key, "session-start", {"session_id": session}).json()["task_id"]
+    run = {**RUN, "key": "pytest /Users/jdoe/x.py", "description": "run jdoe's tests"}
+
+    response = post(app, key, "tool-use", {"session_id": session, "command_run": run})
+
+    assert response.status_code == 200
+    assert command_runs(db, task_id) == [
+        {"key": "pytest /Users/<user>/x.py", "key_version": 1, "exit_code": 0, "is_test": True}
+    ]
 
 
 @pytest.mark.usefixtures("state")

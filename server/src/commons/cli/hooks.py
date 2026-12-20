@@ -6,6 +6,7 @@ directory and the hook exits 0 with no output.
 
 import json
 import logging
+import os
 from collections.abc import Callable
 from typing import Any, TextIO
 
@@ -115,7 +116,13 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
         output=_output(payload) if is_bash and not failed else None,
         doc_lookup=None if failed else doc_lookup(name, tool_input),
+        description=_text(tool_input.get("description")) if is_bash else None,
+        project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
     )
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _output(payload: Payload) -> str:
