@@ -35,6 +35,7 @@ from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewReque
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
 from commons.service import (
+    anchors,
     contributors,
     corrections,
     decay,
@@ -207,6 +208,10 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     revoke.add_argument("--restore", action="store_true", help="Reverse their latest purge.")
     revoke.add_argument("--reason", help="Why (required with --purge).")
     revoke.add_argument("--by", help="Who is acting (your pseudonym; needed for --purge).")
+    backfill = actions.add_parser(
+        "backfill-anchors", help="Derive anchors and error signatures for stored entries."
+    )
+    backfill.add_argument("--apply", action="store_true", help="Store them (default: dry run).")
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
     rescans.add_argument(
         "--apply", action="store_true", help="Store the new reports and reopen what needs it."
@@ -281,6 +286,7 @@ def _admin(args: argparse.Namespace) -> int:
         "revoke": _revoke,
         "role": _role,
         "rescan": _rescan,
+        "backfill-anchors": _backfill_anchors,
         "relevance-candidates": _relevance_candidates,
         "refresh-packages": _refresh_packages,
         "delete-reporter": _delete_reporter,
@@ -350,6 +356,20 @@ def _role(args: argparse.Namespace) -> int:
     with connect() as conn:
         role = trust.set_role(conn, args.pseudonym, args.role)
     sys.stdout.write(f"{args.pseudonym} is now a {role}\n")
+    return 0
+
+
+def _backfill_anchors(args: argparse.Namespace) -> int:
+    apply: bool = args.apply
+    with connect() as conn:
+        changed = anchors.backfill(conn, apply=apply)
+    for found in changed:
+        sys.stdout.write(
+            f"{found.entry_id}  signature {found.before.signature} -> {found.after.signature}  "
+            f"anchors {len(found.before.anchors)} -> {len(found.after.anchors)}\n"
+        )
+    done = "backfilled" if apply else "would change; nothing written (use --apply)"
+    sys.stdout.write(f"{len(changed)} entr(ies) {done}\n")
     return 0
 
 

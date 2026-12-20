@@ -196,7 +196,7 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
 4. Admins review proposals at `https://<domain>/`. The browser asks for a user name (anything)
    and a password (an admin key, or a review key for the review pages only).
 
-Two admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
+Three admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
 `<path>` on a local store):
 
 - `commons admin rescan` reruns the risk scanner (decision 0029) over pending entries and
@@ -206,6 +206,10 @@ Two admin commands for upkeep, run like the invite above (or `uv run commons adm
   goes back to the review queue, and human-approved entries stay approved with the new label.
   The text is never changed. Run it after the risk patterns change. Restoring an entry
   rescans that entry by itself.
+- `commons admin backfill-anchors` derives each entry's anchors (the files, packages, commands
+  and flags its fix points to) and its symptom's error signature, and prints each entry whose
+  stored values would change. A dry run by default; `--apply` stores them. Run it once after
+  upgrading to a version with migration 0029, and after the anchor or signature rules change.
 - `commons admin relevance-candidates [--days N]` prints one JSON line per search of the last
   N days (default 30), oldest first: the redacted query, each returned entry's rank,
   relevance, observed use, outcome, agent assessment and suggested label, and the entries
