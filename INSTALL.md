@@ -127,6 +127,18 @@ until `promote_helpful` helpful verdicts from `promote_reporters` reporters send
 `commons fallback "<error text>"` previews the lookup without storing anything, and
 `commons fallback-sources` shows how each kind of source has done.
 
+The hooks also notice recoveries: a check (a test, a build) that failed at least twice with the
+code changing in between, then passed. Only hashes and counts are stored. Tune or turn this off
+in the `capture` object of the same config:
+
+```json
+"capture": {"enabled": true, "min_failures": 2, "window_minutes": 60}
+```
+
+`min_failures` is how many failures with an edit between them count (1 to 20), and
+`window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
+`commons status` and the dashboard's Overview show the counts.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

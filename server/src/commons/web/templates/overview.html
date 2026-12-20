@@ -28,6 +28,9 @@
       <span class="stats">worked {{ pct(e.success_rate) }} when used · {{ e.retrieval_count_30d }} retrievals</span>
     </li>{% endfor %}</ul>{% else %}<div class="empty">No entries with outcomes yet.</div>{% endif %}</section>
 </div>
+<section class="card" style="margin-top: 16px"><h2>Recoveries per day <span class="hint">a check failed at least twice with the code changing, then passed</span></h2>
+  <div class="note" data-recoveries>{{ recovered.recoveries }} recoveries, {{ pct(recovered.searched_share()) }} searched Commons first · {{ recovered.flaky }} flaky checks, {{ pct(recovered.flaky_share()) }} of checks that failed then passed</div>
+  {{ bars(recoveries) }}</section>
 <section class="card" style="margin-top: 16px"><h2>Proposal funnel <span class="hint">entries proposed in the last 30 days, by what became of them (DESIGN §11)</span></h2><div class="table-wrap"><table>
   <thead><tr><th>Model</th><th class="num">Proposed</th><th class="num" title="Approved by a human">Human-approved</th><th class="num" title="Approved on the proposer's trust, no human yet (decision 0028)">Auto-approved</th><th class="num" title="Approved by an agent review only (decision 0005)">Agent-approved</th><th class="num" title="Rejected by a human">Rejected</th><th class="num" title="Merged into another entry (decision 0027)">Merged duplicate</th><th class="num" title="Waiting for a human, with likely duplicates (decision 0027)">Flagged duplicate</th><th class="num" title="Waiting for a human">Pending</th><th class="num" title="Retired, or superseded by a better entry without a merge (decision 0026)">Retired</th><th class="num" title="Proposed by a reporter who is now suspended (decision 0029)">Suspended reporters</th></tr></thead><tbody>
   {% for f in funnel %}<tr data-funnel="{{ f.model }}"><td class="mono">{{ f.model }}</td><td class="num" data-bucket="proposals">{{ f.proposals }}</td>

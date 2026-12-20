@@ -49,6 +49,7 @@ from commons.service import (
 from commons.service.identity import current_key, current_pseudonym, serving_hosted
 from commons.store import insights
 from commons.store.connection import Connection, connect
+from commons.store.recoveries import recovery_counts
 from commons.store.search import entry_hits
 from commons.web import charts
 from commons.web.admin_auth import Endpoint, admin_only
@@ -297,7 +298,7 @@ class Dashboard:
         return await self._act(request, run)
 
     async def exclude_task(self, request: Request) -> Response:
-        """Exclude a whole task's retrievals, searches and doc lookups."""
+        """Exclude a whole task's retrievals, searches, doc lookups and recoveries."""
         if not _same_origin(request, hosted=self._hosted):
             return PlainTextResponse("Cross-origin request refused.", status_code=403)
         reason = str((await request.form()).get("reason") or "")
@@ -482,6 +483,15 @@ def _overview_data(conn: Connection) -> dict[str, Any]:
         "funnel": insights.proposal_funnel(conn),
         "buckets": insights.FUNNEL_BUCKETS,
         "approved_use": insights.approved_use(conn),
+        "recovered": recovery_counts(conn, ACTIVITY_DAYS),
+        "recoveries": charts.stacked_bars(
+            days,
+            {
+                "Recoveries": [row["recoveries"] for row in daily],
+                "Flaky": [row["flaky"] for row in daily],
+            },
+            classes=("good-fill", "s1-tint"),
+        ),
     }
 
 

@@ -193,6 +193,7 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         doc_lookup=None if failed else doc_lookup(name, tool_input),
         description=_text(tool_input.get("description")) if is_bash else None,
         project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
+        agent_id=_text(payload.get("agent_id")),
     )
 
 

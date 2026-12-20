@@ -170,10 +170,20 @@ def _status(_args: argparse.Namespace) -> int:
         f"  {top.success_rate():.0%} of {top.used_outcomes}  {top.entry_id}  {top.symptom[:60]}"
         for top in result.top_entries
     ]
+    found = result.recoveries_30d
+    lines.append(
+        f"recoveries in the last 30 days: {found.recoveries} ({_share(found.searched_share())} "
+        f"searched Commons first), plus {found.flaky} flaky checks "
+        f"({_share(found.flaky_share())} of checks that failed and then passed)"
+    )
     flagged = ", ".join(f"{count} {kind}" for kind, count in result.decay_counts().items())
     lines.append(f"entries flagged as decaying: {flagged} (`commons report` lists them)")
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
+
+
+def _share(share: float | None) -> str:
+    return "n/a" if share is None else f"{share:.0%}"
 
 
 def _report_arguments(parser: argparse.ArgumentParser) -> None:
@@ -286,7 +296,7 @@ def _correct_arguments(parser: argparse.ArgumentParser) -> None:
     change.add_argument("field", choices=CORRECTION_FIELDS)
     change.add_argument("value", help="used: yes|partial|no|unknown; excluded: true|false")
     task = actions.add_parser(
-        "exclude-task", help="Exclude a task's retrievals, searches and lookups."
+        "exclude-task", help="Exclude a task's retrievals, searches, lookups and recoveries."
     )
     task.add_argument("task_id", type=UUID)
     undo = actions.add_parser("undo", help="Undo a correction (and the rest of its batch).")

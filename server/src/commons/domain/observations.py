@@ -126,6 +126,7 @@ class ToolUse:
     doc_lookup: DocLookup | None = None  # Context7 query-docs only
     description: str | None = None  # Bash only: what the agent said the command does
     project_dir: str | None = None  # paths under it stay in a command's key, made relative
+    agent_id: str | None = None  # the subagent that made the call; None for the main agent
 
 
 # The outcomes token columns are int4. Cache reads re-read the context on every call, so a long

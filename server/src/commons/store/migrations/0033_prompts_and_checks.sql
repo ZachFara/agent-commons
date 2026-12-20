@@ -2,7 +2,7 @@
 
 -- A prompt the user submitted: the task-segment boundary the recovery detector splits episodes
 -- on. data is {prompt_sha256, at}: the prompt's text never reaches a task event (decision 0024).
-ALTER TYPE task_event_kind ADD VALUE 'prompt';
+ALTER TYPE task_event_kind ADD VALUE IF NOT EXISTS 'prompt';
 
 -- The failing check that cued a push: the command_run event of its last failed run. After a
 -- compaction, entries are re-injected only while the latest run of that command still fails.

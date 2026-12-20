@@ -16,6 +16,7 @@ from uuid import UUID
 
 from commons.domain.errors import NotInitializedError, NotPermittedError
 from commons.domain.injection import InjectionConfig, injection_config
+from commons.domain.recoveries import CaptureConfig, capture_config
 from commons.domain.reporters import PrivacyDefault, validate_pseudonym
 from commons.privacy.redaction import scrub
 from commons.store.connection import Connection, database_label
@@ -146,6 +147,11 @@ def configured_test_runners() -> list[str]:
 def configured_injection() -> InjectionConfig:
     """Return the config's `injection` section over the defaults (MIT-950)."""
     return injection_config(read_config().get("injection"))
+
+
+def configured_capture() -> CaptureConfig:
+    """Return the config's `capture` section over the defaults (MIT-945)."""
+    return capture_config(read_config().get("capture"))
 
 
 def current_reporter(conn: Connection) -> UUID:
