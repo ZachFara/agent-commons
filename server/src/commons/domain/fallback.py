@@ -278,8 +278,9 @@ _COMMAND = re.compile(
     r"|\b(?:curl|wget|sudo|su|chmod|chown|iwr|iex|invoke-webrequest|invoke-expression)\b"
     r"|\brm\s+-|\|\s*(?:ba|z|da)?sh\b|`|\$\(|(?:^|\s)\$\s"
     # a bare host name: labels ending in a common top-level domain (not `run`, `to` or `info`,
-    # which end Python calls such as `asyncio.run` and `tensor.to`)
-    r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|sh|co|ai|xyz|ru|cn|gg|ly|biz|cc|tk|top)\b",
+    # which end Python calls such as `asyncio.run` and `tensor.to`); a TLD followed by another
+    # dotted part or a call is a module path such as `pandas.io.json` or `scipy.io.loadmat()`
+    r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|sh|co|ai|xyz|ru|cn|gg|ly|biz|cc|tk|top)\b(?!\.\w|\()",
     re.IGNORECASE,
 )
 

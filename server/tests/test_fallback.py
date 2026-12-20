@@ -394,6 +394,19 @@ def test_a_summary_that_names_a_python_call_is_not_mistaken_for_a_host() -> None
     assert parse_summary(answer, [finding("unrelated")]) is not None
 
 
+@pytest.mark.parametrize(
+    "fix",
+    [
+        "Call pandas.io.json.json_normalize on the records instead.",
+        "Load it with scipy.io.loadmat and pass squeeze_me.",
+        "Read the bytes through scipy.io(path) first.",
+    ],
+)
+def test_a_summary_that_names_a_module_path_is_not_mistaken_for_a_host(fix: str) -> None:
+    answer = json.dumps({"source": 1, "cause": "The reader changed.", "fix": fix})
+    assert parse_summary(answer, [finding("unrelated")]) is not None
+
+
 def test_a_summary_in_its_own_words_names_its_source() -> None:
     sources = [finding("numpy 2 broke my build"), finding("release notes")]
     answer = '```json\n{"source": 2, "cause": "ABI change.", "fix": "Pin numpy<2."}\n```'
