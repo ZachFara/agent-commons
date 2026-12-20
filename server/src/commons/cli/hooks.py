@@ -105,6 +105,7 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
     name = str(payload["tool_name"])
     tool_input = payload.get("tool_input") or {}
     is_bash = name == "Bash"
+    output, cut = _output(payload, failed=failed)
     return ToolUse(
         session_id=str(payload["session_id"]),
         tool_name=name,
@@ -113,23 +114,25 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         new_text=None if is_bash or failed else _new_text(tool_input),
         old_text=None if is_bash or failed else _old_text(tool_input),
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
-        output=_output(payload, failed=failed) if is_bash else None,
+        output=output if is_bash else None,
+        output_cut=cut,
         doc_lookup=None if failed else doc_lookup(name, tool_input),
     )
 
 
-def _output(payload: Payload, *, failed: bool) -> str:
-    """Return the end of a Bash call's output, where runners print their summary and errors.
+def _output(payload: Payload, *, failed: bool) -> tuple[str, bool]:
+    """Return the end of a Bash call's output, where runners print summaries; and if it was cut.
 
-    A failed call has no response; its `error` is "Exit code N" and the output.
+    A failed call's output is in its `error` text (decision 0016).
     """
-    if failed:
-        return str(payload.get("error", ""))[-OUTPUT_TAIL:]
     response = payload.get("tool_response") or {}
-    if not isinstance(response, dict):
-        return ""
-    text = f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
-    return text[-OUTPUT_TAIL:]
+    if failed:
+        text = str(payload.get("error") or "")
+    elif isinstance(response, dict):
+        text = f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
+    else:
+        text = ""
+    return text[-OUTPUT_TAIL:], len(text) > OUTPUT_TAIL
 
 
 def _old_text(tool_input: Payload) -> str | None:

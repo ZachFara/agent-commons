@@ -28,9 +28,11 @@ from commons.domain.observations import (
 )
 from commons.domain.prompts import PromptVersion
 from commons.domain.retries import CommandRun, fixed_failing_command
+from commons.domain.test_results import parse_test_results
 from commons.domain.usage import ArtifactFrequencies, Evidence, UseObservation, observe_use
 from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
+from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks
 from commons.service.hooks import StopResult
 from commons.service.identity import configured_test_runners
@@ -207,6 +209,12 @@ class RemoteBackend:
             body.update(
                 {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
             )
+        if test_run is not None and "tests_truncated" in test_run:
+            # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
+            shared = shared_test_run(test_run, bound_privacy_mode(session_id))
+            keys = (*TEST_ID_KEYS, "tests_truncated")
+            body["test_run"] = {k: v for k, v in body["test_run"].items() if k not in keys}
+            body["test_results"] = {k: shared[k] for k in keys}
         if doc_lookup is not None:  # servers from before MIT-622 never see the key
             if bound_privacy_mode(session_id) != "full_trace":  # the query stays here (0016)
                 doc_lookup = replace(doc_lookup, query=None)
@@ -270,6 +278,7 @@ class RemoteBackend:
             fixed_failing_tests=bool(result.get("fixed_failing_tests")),
             searched=bool(result.get("searched")),
             nudge=result.get("nudge") if isinstance(result.get("nudge"), str) else None,
+            fixed_test_ids=frozenset(result.get("fixed_test_ids") or ()),  # since MIT-944
         )
 
     def feedback(self) -> str | None:
@@ -333,7 +342,8 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
 
     A doc lookup is not spooled: its library and redacted query go to the backend, which
     keeps the query only in full_trace mode. A hosted backend sends the query only when the
-    session's task is full_trace. The tool's response is never read.
+    session's task is full_trace. A test run's output is read for its summary and test ids,
+    which leave the machine hashed outside full_trace (MIT-944).
     """
     if use.command is not None:
         append_spool(use.session_id, _command_record(use.tool_name, use.command, use.exit_code))
@@ -357,14 +367,14 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
 
 
 def _test_run(use: ToolUse) -> dict[str, object] | None:
-    """Return the test run a Bash call made, if it ran tests and its exit code is known."""
+    """Return what a Bash call that ran tests observed: the run, and its test ids if named."""
     if use.command is None or not _is_test(use.command):
         return None
     output = use.output or ""
     code = observed_exit_code(use.command, use.exit_code, output, configured_test_runners())
     if code is None:
         return None
-    run: dict[str, object] = {
+    test_run: dict[str, object] = {
         "command": scrub(command_tail(use.command)),
         "exit_code": code,
         # This machine's clock, the one `matched_at` uses: the store's may differ.
@@ -372,8 +382,13 @@ def _test_run(use: ToolUse) -> dict[str, object] | None:
     }
     found = error_signature(output) if code != 0 else None
     if found is not None:
-        run["error_signature"] = found.as_json()
-    return run
+        test_run["error_signature"] = found.as_json()
+    tests = parse_test_results(output, cut=use.output_cut)
+    if tests is not None:
+        test_run["failed_tests"] = tests.ids("failed", "error")
+        test_run["passed_tests"] = tests.ids("passed")
+        test_run["tests_truncated"] = tests.truncated
+    return test_run
 
 
 def _command_record(tool: str, command: str, exit_code: int | None) -> dict[str, object]:

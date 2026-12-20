@@ -121,7 +121,8 @@ class ToolUse:
     new_text: str | None  # text an edit introduced
     exit_code: int | None  # Bash only; None if unknown (e.g. interrupted)
     old_text: str | None = None  # text an edit replaced: evidence of acting on a fix too
-    output: str | None = None  # Bash only; read for its summary and error signature, never stored
+    output: str | None = None  # Bash only; read for summary, test ids, error signature; not stored
+    output_cut: bool = False  # `output` is the tail of a longer output
     doc_lookup: DocLookup | None = None  # Context7 query-docs only
 
 

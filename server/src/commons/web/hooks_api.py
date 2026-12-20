@@ -41,6 +41,7 @@ from commons.privacy.error_signatures import (
     signature,
 )
 from commons.privacy.redaction import scrub
+from commons.privacy.test_ids import TEST_ID_KEYS
 from commons.service import agent_text, contributors, events, hooks, imports
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
@@ -52,6 +53,9 @@ Body = dict[str, Any]
 Handler = Callable[[Connection, Body], Body]
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
+MAX_TEST_IDS = 1000
+MAX_TEST_ID_LENGTH = 1000
 _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
@@ -216,14 +220,16 @@ def _tool_use(conn: Connection, body: Body) -> Body:
 def _test_run(body: Body) -> dict[str, object] | None:
     """Return the run to store, with what the client sent beside it.
 
-    That is the client's time of the run (absent before MIT-680) and a failed run's error
-    signature (absent before MIT-943).
+    That is the client's time of the run (absent before MIT-680), its test ids (absent before
+    MIT-944) and a failed run's error signature (absent before MIT-943).
     """
     run = _run_shape(body.get("test_run"))
     if run is None:
         return None
     if (at := body.get("test_run_at")) is not None:
         run["at"] = _aware_time(at, "test_run_at").isoformat()
+    if (tests := body.get("test_results")) is not None:
+        run.update(_test_results(tests))
     if (found := body.get("test_run_error_signature")) is not None:
         run["error_signature"] = _error_signature(found).as_json()
     return run
@@ -262,6 +268,31 @@ def _error_signature(value: object) -> ErrorSignature:
 
 def _short_text(value: object, limit: int) -> bool:
     return isinstance(value, str) and 0 < len(value) <= limit
+
+
+def _test_results(value: object) -> dict[str, object]:
+    """Check a run's test ids: two short lists of strings and whether the output was cut."""
+    if not (
+        isinstance(value, dict)
+        and set(value) == {*TEST_ID_KEYS, "tests_truncated"}
+        and isinstance(value["tests_truncated"], bool)
+        and all(_is_test_ids(value[key]) for key in TEST_ID_KEYS)
+    ):
+        msg = (
+            "test_results must be {failed_tests: [str], passed_tests: [str], "
+            f"tests_truncated: bool}}, at most {MAX_TEST_IDS} ids of at most "
+            f"{MAX_TEST_ID_LENGTH} characters each."
+        )
+        raise InvalidInputError(msg)
+    return dict(value)
+
+
+def _is_test_ids(ids: object) -> bool:
+    return (
+        isinstance(ids, list)
+        and len(ids) <= MAX_TEST_IDS
+        and all(isinstance(t, str) and 0 < len(t) <= MAX_TEST_ID_LENGTH for t in ids)
+    )
 
 
 def _aware_time(value: object, name: str) -> datetime:
@@ -427,6 +458,7 @@ def _stop(conn: Connection, body: Body) -> Body:
         "task_id": str(result.task_id),
         "unreported": [str(e) for e in result.unreported],
         "fixed_failing_tests": result.fixed_failing_tests,
+        "fixed_test_ids": sorted(result.fixed_test_ids),
         "searched": result.searched,
         "nudge": result.nudge,
     }

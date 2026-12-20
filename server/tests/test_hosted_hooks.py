@@ -1,5 +1,6 @@
 """Hooks against a hosted server (decision 0018): only derived data crosses the wire."""
 
+import hashlib
 import io
 import json
 import time
@@ -184,13 +185,19 @@ def test_a_failed_runs_signature_travels_beside_it_and_is_rehashed(
     task_id = hook_client.on_session_start(RemoteBackend(http), session, None, HOOK_VERSION)
     failed = replace(
         bash(session, "pytest -q", 1),
-        output="E   ModuleNotFoundError: No module named 'yaml'\n1 failed in 0.1s",
+        output=(
+            "E   ModuleNotFoundError: No module named 'yaml'\n"
+            "FAILED tests/test_config.py::test_loads - ModuleNotFoundError: No module named 'yaml'"
+            "\n"
+            "1 failed in 0.1s"
+        ),
     )
 
     hook_client.on_tool_use(RemoteBackend(http), failed)
     body = sent[-1]
     assert set(body["test_run"]) == {"command", "exit_code"}
     assert body["test_run_error_signature"]["library"] == "yaml"
+    assert len(body["test_results"]["failed_tests"]) == 1  # test ids travel beside it too
     # The server keeps the fields, scrubbed, and computes the hash itself.
     token = "ghp_" + "s" * 36
     forged = {**SIGNATURE, "message_template": f"No module named {token}"}
@@ -208,6 +215,11 @@ def test_a_failed_runs_signature_travels_beside_it_and_is_rehashed(
     ).fetchall()
     (sent_signature,), (stored_forged,) = rows
     assert sent_signature == body["test_run_error_signature"]
+    failed_tests = db.execute(
+        "SELECT data->'failed_tests' FROM task_events WHERE task_id = %s AND kind = 'test_run'",
+        (task_id,),
+    ).fetchall()
+    assert [ids for (ids,) in failed_tests] == [body["test_results"]["failed_tests"]] * 2
     assert stored_forged["message_template"] == "No module named [REDACTED:github_token]"
     assert (
         stored_forged["hash"]
@@ -378,6 +390,35 @@ def test_local_privacy_reporters_are_refused(app: Starlette, db: psycopg.Connect
         {"session_id": "s", "doc_lookup": {"library_id": "/a/b", "version": "1/2", "query": None}},
         {"session_id": "s", "doc_lookup": {"library_id": "/a/b", "version": "", "query": 5}},
         {"session_id": "s", "doc_lookup": "/a/b"},
+        *(
+            {"session_id": "s", "test_run": {"command": "pytest", "exit_code": 1}, **results}
+            for results in (
+                {"test_results": {"failed_tests": "t.py::x"}},
+                {"test_results": {"failed_tests": [], "passed_tests": [], "tests_truncated": 1}},
+                {
+                    "test_results": {
+                        "failed_tests": [""],
+                        "passed_tests": [],
+                        "tests_truncated": False,
+                    }
+                },
+                {
+                    "test_results": {
+                        "failed_tests": ["x" * 1001],
+                        "passed_tests": [],
+                        "tests_truncated": False,
+                    }
+                },
+                {
+                    "test_results": {
+                        "failed_tests": [],
+                        "passed_tests": [],
+                        "tests_truncated": False,
+                        "output": "boom",
+                    }
+                },
+            )
+        ),
         {"session_id": 5},
         {},
     ],
@@ -873,3 +914,61 @@ def test_only_numeric_costs_are_accepted(
     response = post(app, key, "stop", body)
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_input"
+
+
+OUTPUTS = Path(__file__).parent / "test_output"
+DIVIDES = "tests/test_calc.py::test_divides"
+
+
+def pytest_run(session_id: str, command: str, exit_code: int, output: str) -> ToolUse:
+    text = (OUTPUTS / output).read_text(encoding="utf-8") if output.endswith(".txt") else output
+    return replace(bash(session_id, command, exit_code), output=text)
+
+
+@pytest.mark.usefixtures("state")
+@pytest.mark.parametrize(
+    ("mode", "fixed"),
+    [
+        ("entry", "sha256:" + hashlib.sha256(DIVIDES.encode()).hexdigest()),
+        ("full_trace", DIVIDES),
+    ],
+)
+def test_a_suite_pass_fixes_the_single_test_that_failed(
+    app: Starlette, db: psycopg.Connection, mode: str, fixed: str
+) -> None:
+    """MIT-944: `pytest` passing after `pytest <one test>` failed fixes that test's id."""
+    recorder, sent = recording(app, key_in_mode(db, f"ids-{mode}", mode))
+    backend = RemoteBackend(recorder)
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    single = f"pytest {DIVIDES} -q"
+    hook_client.on_tool_use(backend, pytest_run(session, single, 1, "pytest_single_fail.txt"))
+    hook_client.on_tool_use(backend, pytest_run(session, "pytest -rA", 0, "pytest_suite_pass.txt"))
+    result = hook_client.on_stop(backend, session, None)
+
+    assert result is not None
+    assert result.fixed_test_ids == {fixed}
+    assert result.fixed_failing_tests
+    assert all(set(body["test_run"]) == {"command", "exit_code"} for body in sent)  # older servers
+    ids = db.execute(
+        "SELECT data->'failed_tests', data->'passed_tests' FROM task_events WHERE task_id = %s",
+        (task_id,),
+    ).fetchall()
+    assert len(ids) == 2
+    assert (DIVIDES in json.dumps(ids)) is (mode == "full_trace")  # the command is kept as before
+
+
+@pytest.mark.usefixtures("state")
+def test_a_pass_that_names_no_ids_fixes_no_test(app: Starlette, db: psycopg.Connection) -> None:
+    backend = RemoteBackend(client(app, create_key(db, "ids-counts", admin=False)))
+    session = str(uuid.uuid4())
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    hook_client.on_tool_use(backend, pytest_run(session, "pytest -q", 1, "pytest_single_fail.txt"))
+    hook_client.on_tool_use(backend, pytest_run(session, "pytest -q", 0, "4 passed in 0.05s"))
+    result = hook_client.on_stop(backend, session, None)
+
+    assert result is not None
+    assert result.fixed_test_ids == frozenset()
+    assert result.fixed_failing_tests  # unchanged: the turn nudge and eval rely on it
