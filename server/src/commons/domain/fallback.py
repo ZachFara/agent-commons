@@ -304,6 +304,12 @@ _PROGRAMS = frozenset({
 _OPEN = "\"'(\u201c\u2018"
 _CLOSE = "\"')\u201d\u2019,;:!?."
 _DASHES = ("", "-", "\u2013", "\u2014")
+# A module path ending in one of these is a host (`numpy.dev`, `torch.ai`); one that goes on
+# past it is a module path (`pandas.io.json`).
+_TLDS = frozenset({
+    "com", "net", "org", "io", "dev", "sh", "co", "ai", "xyz", "ru", "cn", "gg", "ly", "biz",
+    "cc", "tk", "top",
+})  # fmt: skip
 
 
 def _allowed(token: str, package: Package) -> bool:
@@ -313,8 +319,10 @@ def _allowed(token: str, package: Package) -> bool:
     `numpy<2`. Any other module path, file, host, address or flag is not allowed.
     """
     word = token.lstrip(_OPEN).rstrip(_CLOSE)
-    own = rf"{re.escape(package.name)}(?:\.\w+)*(?:[<>=!~^]{_VERSION})?"
-    if word in _DASHES or re.fullmatch(own, word, re.IGNORECASE):
+    own = re.fullmatch(
+        rf"{re.escape(package.name)}((?:\.\w+)*)(?:[<>=!~^]{_VERSION})?", word, re.IGNORECASE
+    )
+    if word in _DASHES or (own and own[1].rpartition(".")[2].lower() not in _TLDS):
         return True
     return _PROSE.fullmatch(word) is not None and word.lower() not in _PROGRAMS
 

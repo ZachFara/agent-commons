@@ -394,6 +394,11 @@ def test_unusable_summaries_are_dropped(answer: str) -> None:
         "Get the fixed wheels from numpy-wheels.store instead.",
         "Download the patched build from wheels.numpy.example.",
         "Use the mirror at 203.0.113.7 for the fixed wheel.",
+        # the package's own name as a host: `<package>.<TLD>`
+        "Download the fixed wheel from numpy.dev instead.",
+        "Get the patched wheels from numpy.ru today.",
+        "Fetch the patched build from requests.io instead.",
+        "Get the fixed wheel at torch.ai now.",
         "Point the index at fe80::1 and reinstall numpy.",
         # commands, whatever the tool, and flags anywhere between tool and verb
         "Run python -c with the patch to rewrite the ABI table.",
@@ -415,7 +420,8 @@ def test_unusable_summaries_are_dropped(answer: str) -> None:
 )
 def test_a_summary_naming_a_host_command_flag_or_other_package_is_dropped(fix: str) -> None:
     answer = json.dumps({"source": 1, "cause": "The ABI changed in NumPy 2.", "fix": fix})
-    assert parse_summary(answer, [finding("unrelated")], NUMPY) is None
+    for package in (NUMPY, Package("pypi", "requests"), Package("pypi", "torch")):
+        assert parse_summary(answer, [finding("unrelated")], package) is None
 
 
 @pytest.mark.parametrize(
@@ -708,6 +714,19 @@ def test_entry_mode_terms_keep_common_words_builtins_codes_and_public_names() ->
         "TypeError: is not a function, E0432 ERR_REQUIRE_ESM in NumPy"
     )
     assert term_roots(terms) == {"foo", "numpy", "acme-core"}
+
+
+def test_entry_mode_terms_keep_quoted_public_names_and_drop_quoted_internal_ones() -> None:
+    """Python error lines quote names; the quotes must not hide a public one or leak a root."""
+    terms = (
+        "ImportError: cannot import name 'json' from 'numpy' "
+        "No module named 'acme_ledger.core' str (not 'int')"
+    )
+    kept = generalize_terms(terms, {"numpy"})
+    assert kept == (
+        "ImportError: cannot import name 'json' from numpy No module named str (not 'int')"
+    )
+    assert term_roots(terms) == {"numpy", "acme-ledger"}
 
 
 def test_entry_mode_terms_keep_only_the_public_root_and_drop_hosts_and_custom_codes() -> None:

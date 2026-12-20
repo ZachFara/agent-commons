@@ -232,7 +232,8 @@ def _public_code(word: str) -> bool:
 
 
 def _words(terms: str) -> list[str]:
-    return [token.rstrip(":,;.!?") for token in terms.split()]
+    # Error lines quote and bracket names: `cannot import name 'json' from 'numpy'`, `(not 'int')`.
+    return [token.lstrip("'\"`([{").rstrip("'\"`)]}:,;.!?") for token in terms.split()]
 
 
 def _root(word: str) -> str:
