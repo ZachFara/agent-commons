@@ -13,8 +13,9 @@ Every other write (delete, archive, bulk update, undo, `api_call`...) is denied 
 
 bash_guard sends `taskapp` commands to check_taskapp: reads pass, the writes that match an MCP
 tool (`issue update`, `comment add`, `label add`, `relation add|remove`) get that tool's check,
-and every other form is denied. Claims and new issues go through the MCP tools, the only ones
-record_issue sees.
+and every other form is denied, as is any long option a command doesn't take (its arity is
+unknown) and help (`help`, `-h`) anywhere but right after a command path. Claims and new
+issues go through the MCP tools, the only ones record_issue sees.
 
 Entry script: .claude/hooks/cairn_guard.sh. Tests: server/tests/test_agent_hooks.py.
 """
@@ -208,24 +209,33 @@ def reason_to_deny(event: dict[str, object]) -> str | None:
 
 # ---------------------------------------------------------------------- the taskapp CLI
 
-# taskapp's long options that take no value; every other `--option` takes the next word.
-TASKAPP_FLAGS = frozenset({"--json", "--clear-due", "--clear-points", "--migration", "--yes"})
 TASKAPP_HELP = frozenset({"-h", "--help", "-V", "--version"})  # print and exit, run nothing
-# Commands that only read, by their leading words; any arguments may follow.
-TASKAPP_READS = frozenset(
-    {
-        *(("guide",), ("metrics",), ("forecast",), ("history",), ("stale",), ("next",)),
-        *(("waiting",), ("shutdown",), ("icons",), ("colors",)),
-        *(("issue", "list"), ("issue", "get"), ("issue", "search"), ("issue", "similar")),
-        *(("issue", "links"), ("comment", "list"), ("label", "list"), ("archive", "list")),
-        *(("api", "list"), ("api", "describe"), ("decision", "list"), ("decision", "get")),
-        *(("view", "list"), ("view", "templates"), ("view", "query"), ("status", "list")),
-        *(("project", "list"), ("project", "statuses"), ("cycle", "list"), ("goal", "list")),
-        *(("insights", "progress"), ("insights", "velocity")),
-    }
-)
+# taskapp's long options, by command; a name ending in "=" takes the next word as its value.
+# Any other long option is denied: the guard couldn't tell whether it hides the next word.
+TASKAPP_GLOBAL_OPTIONS = "--db= --json --agent="
+# Commands that only read, by their leading words (any arguments may follow), and options.
+TASKAPP_READS: dict[tuple[str, ...], str] = {
+    **dict.fromkeys([("guide",), ("history",), ("stale",), ("next",), ("waiting",)], ""),
+    **dict.fromkeys([("shutdown",), ("icons",), ("colors",), ("issue", "get")], ""),
+    **dict.fromkeys([("issue", "links"), ("comment", "list"), ("label", "list")], ""),
+    **dict.fromkeys([("archive", "list"), ("api", "list"), ("api", "describe")], ""),
+    **dict.fromkeys([("decision", "get"), ("view", "list"), ("view", "templates")], ""),
+    **dict.fromkeys([("status", "list"), ("project", "list"), ("project", "statuses")], ""),
+    **dict.fromkeys([("cycle", "list"), ("goal", "list")], ""),
+    ("metrics",): "--range= --cycle= --project= --label= --points",
+    ("forecast",): "--project= --cycle=",
+    ("issue", "list"): (
+        "--project= --status= --not-status= --open --priority= --label= --sort= --limit="
+    ),
+    ("issue", "search"): "--limit=",
+    ("issue", "similar"): "--project= --limit=",
+    ("decision", "list"): "--status=",
+    ("view", "query"): "--def= --id=",
+    ("insights", "progress"): "--project= --cycle= --view= --measure= --from= --to=",
+    ("insights", "velocity"): "--project= --cycle= --view= --measure= --periods=",
+}
 # Commands that read only without a subcommand: `inbox` lists, `inbox process KEY` writes.
-TASKAPP_BARE_READS = frozenset({"inbox", "plan", "features"})
+TASKAPP_BARE_READS = {"inbox": "--limit=", "plan": "--date=", "features": ""}
 # Commands with subcommands, where `help` after them is clap's help; after `add` or `setup`
 # it is an argument, so `taskapp add help` creates an issue.
 TASKAPP_GROUPS = frozenset(
@@ -236,13 +246,26 @@ TASKAPP_GROUPS = frozenset(
         "import",
     }
 )
-# Writes that match an MCP tool: its name, and its argument names for the words that follow.
+# Writes that match an MCP tool: its name, its argument names for the words that follow, and
+# the command's own options (only --json and --agent, global, on the others).
 TASKAPP_WRITES = {
-    ("issue", "update"): ("update_issue", ("key",)),
-    ("comment", "add"): ("add_comment", ("key", "body")),
-    ("label", "add"): ("label_add", ("key", "label")),
-    ("relation", "add"): ("add_relation", ("from_key", "kind", "to_key")),
-    ("relation", "remove"): ("remove_relation", ("from_key", "kind", "to_key")),
+    ("issue", "update"): (
+        "update_issue",
+        ("key",),
+        (
+            "--title= --description= --priority= --status= --due= --clear-due --points="
+            " --clear-points --start= --estimate= --project= --hide-until= --solution= --depth="
+        ),
+    ),
+    ("comment", "add"): ("add_comment", ("key", "body"), ""),
+    ("label", "add"): ("label_add", ("key", "label"), ""),
+    ("relation", "add"): ("add_relation", ("from_key", "kind", "to_key"), ""),
+    ("relation", "remove"): ("remove_relation", ("from_key", "kind", "to_key"), ""),
+}
+TASKAPP_OPTIONS: dict[tuple[str, ...], str] = {
+    **TASKAPP_READS,
+    **{(name,): options for name, options in TASKAPP_BARE_READS.items()},
+    **{path: write[2] for path, write in TASKAPP_WRITES.items()},
 }
 # `taskapp issue update` options as update_issue patch fields; None changes nothing.
 UPDATE_FIELDS: dict[str, str | None] = {
@@ -260,36 +283,61 @@ UPDATE_FIELDS: dict[str, str | None] = {
 }
 
 
+def taskapp_options(words: list[str]) -> dict[str, bool]:
+    """Return the long options taskapp takes after these positional words: True takes a value."""
+    spec = " ".join(
+        [TASKAPP_GLOBAL_OPTIONS]
+        + [own for path, own in TASKAPP_OPTIONS.items() if tuple(words[: len(path)]) == path]
+    )
+    return {name.rstrip("="): name.endswith("=") for name in spec.split()}
+
+
 def taskapp_parts(args: list[str]) -> tuple[list[str], dict[str, str], bool]:
     """Return a taskapp command's positional words, its long options, and whether it asks for help.
 
-    Raise ValueError on a short option other than -h or -V: taskapp has none to read.
+    Raise ValueError on a short option other than -h or -V (taskapp has none to read), and on a
+    long option the command so far doesn't take.
     """
     positionals: list[str] = []
     options: dict[str, str] = {}
+    helps = False
     words = iter(args)
     for arg in words:
         if arg == "--":
             positionals += words
         elif arg in TASKAPP_HELP:
-            return [], {}, True
+            helps = True
         elif arg.startswith("--"):
             name, equals, value = arg.partition("=")
-            options[name] = value if equals or name in TASKAPP_FLAGS else next(words, "")
+            takes = taskapp_options(positionals).get(name)
+            if takes is None or (equals and not takes):
+                where = " ".join(["taskapp", *positionals[:2], name])
+                msg = f"{where}: an option the guard doesn't know there"
+                raise ValueError(msg)
+            options[name] = value if equals or not takes else next(words, "")
         elif arg.startswith("-") and arg != "-":
             msg = f"taskapp {arg}: the guard reads only long options; spell it out"
             raise ValueError(msg)
         else:
             positionals.append(arg)
-    return positionals, options, False
+    return positionals, options, helps
+
+
+def is_help_path(words: list[str]) -> bool:
+    """Return whether a help flag after these positional words only prints help.
+
+    Only after a command or a group's subcommand, with no argument: after one, taskapp's
+    parser may read the flag as data, so the write is checked as usual.
+    """
+    return len(words) <= 1 or (words[0] in TASKAPP_GROUPS and not words[2:])
 
 
 def is_taskapp_read(words: list[str]) -> bool:
     """Return whether taskapp's positional words name a command that only reads (or helps)."""
-    if not words or words[0] == "help":
+    if not words:
         return True
-    if words[1:2] == ["help"] and words[0] in TASKAPP_GROUPS:
-        return True
+    if words[0] == "help" or (words[0] in TASKAPP_GROUPS and words[1:2] == ["help"]):
+        return not words[3:]  # clap's help: `help issue update`, `issue help update`
     if words[0] in TASKAPP_BARE_READS:
         return len(words) == 1
     return any(tuple(words[: len(read)]) == read for read in TASKAPP_READS)
@@ -317,7 +365,7 @@ def taskapp_event(words: list[str], options: dict[str, str]) -> dict[str, object
             f"taskapp {' '.join(words[:2])} is a Cairn write the guard doesn't allow from Bash;"
             " use the mcp__cairn__ tools (create_issue, update_issue, add_comment...)"
         )
-    tool, names = write
+    tool, names, _ = write
     if len(words) != len(names) + 2:
         msg = f"taskapp {words[0]} {words[1]} takes {len(names)} arguments: {', '.join(names)}"
         raise ValueError(msg)
@@ -335,7 +383,7 @@ def check_taskapp(args: list[str], agent_type: str) -> str | None:
     A write with `--db` is denied: the guard's ownership checks describe the default database.
     """
     words, options, helps = taskapp_parts(args)
-    if helps or is_taskapp_read(words):
+    if (helps and is_help_path(words)) or is_taskapp_read(words):
         return None
     if "--db" in options:
         return "taskapp --db: the guard allows only reads from another database"

@@ -93,7 +93,8 @@ def reopen(conn: Connection, entry_ids: list[UUID], reason: str) -> None:
 # store/ranking.py), observed by hooks and from reporters other than its author (the
 # evidence `provisional_evidence` trusts), in the last `days` days and since its latest
 # reopen, so the failures that reopened it once don't reopen it again after a human approves
-# it. `failing_reporters` counts the distinct reporters behind the failures.
+# it. Held-out pushes are skipped: the agent never saw the entry (MIT-958).
+# `failing_reporters` counts the distinct reporters behind the failures.
 FAILURE_EVIDENCE = sql.SQL("""
 JOIN LATERAL (
     SELECT count(*) FILTER (WHERE o.outcome <> ALL(%(success)s::outcome_kind[])) AS failures,
@@ -103,7 +104,7 @@ JOIN LATERAL (
            max(o.created_at) FILTER (WHERE o.outcome <> ALL(%(success)s::outcome_kind[]))
                AS last_failure
     FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
-    WHERE r.entry_id = e.id AND o.used IN ('yes', 'partial')
+    WHERE r.entry_id = e.id AND r.injected AND o.used IN ('yes', 'partial')
       AND o.outcome NOT IN ('unknown', 'abandoned')
       AND o.evidence->>'outcome_source' = 'hook' AND r.reporter_id <> e.created_by
       AND o.created_at > now() - make_interval(days => %(days)s)
@@ -156,7 +157,8 @@ def provisional_evidence(conn: Connection) -> list[tuple[UUID, int, int, int]]:
         "JOIN counted_outcomes o ON o.retrieval_id = r.id "
         "WHERE e.provisional AND NOT e.human_reviewed AND e.confirmed_at IS NULL "
         "AND e.status = 'approved' AND e.deleted_at IS NULL AND r.reporter_id <> e.created_by "
-        "AND o.used IN ('yes', 'partial') AND o.evidence->>'outcome_source' = 'hook' "
+        "AND r.injected AND o.used IN ('yes', 'partial') "
+        "AND o.evidence->>'outcome_source' = 'hook' "
         "GROUP BY e.id"
     )
     return [(row[0], row[1], row[2], row[3]) for row in rows]

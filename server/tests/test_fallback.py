@@ -45,7 +45,8 @@ CASES: list[dict[str, Any]] = json.loads((HERE / "router_cases.json").read_text(
 PLANTED: list[dict[str, str]] = json.loads(
     (Path(__file__).parent / "injection_cases.json").read_text(encoding="utf-8")
 )
-DEFAULT = InjectionConfig()
+DEFAULT = InjectionConfig(holdout_rate=0.0)  # the holdout tests below turn it on
+ALWAYS = replace(DEFAULT, holdout_rate=1.0)  # every push is withheld
 QUEUED = "SELECT count(*) FROM entries e WHERE e.id = %s AND {in_queue}".replace(
     "{in_queue}", IN_QUEUE
 )
@@ -423,27 +424,23 @@ def test_an_outage_is_not_cached_and_a_quiet_source_is(
 
 
 def test_an_entry_withheld_or_already_shown_is_not_a_miss(
-    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+    db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     """The fallback fills misses only: it never stands in for an entry the holdout withheld."""
     factories.entry(db, reporter, symptom=search_terms(NUMPY_ERROR))
-    monkeypatch.setattr(injection, "HOLDOUT_RATE", 1.0)
     task_id = uuid.uuid4()
-    assert injection.decide_injection(db, task_id, numpy_cue(), DEFAULT) is None
+    assert injection.decide_injection(db, task_id, numpy_cue(), ALWAYS) is None
 
     offline = setup(httpx2.MockTransport(no_network))
-    assert fallback.fallback_injection(db, task_id, numpy_cue(), DEFAULT, offline) is None
+    assert fallback.fallback_injection(db, task_id, numpy_cue(), ALWAYS, offline) is None
 
 
-def test_the_holdout_withholds_a_fallback_too(
-    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_holdout_withholds_a_fallback_too(db: psycopg.Connection, reporter: uuid.UUID) -> None:
     del reporter
-    monkeypatch.setattr(injection, "HOLDOUT_RATE", 1.0)
     task_id = uuid.uuid4()
 
     assert (
-        fallback.fallback_injection(db, task_id, numpy_cue(), DEFAULT, setup(recorded([]))) is None
+        fallback.fallback_injection(db, task_id, numpy_cue(), ALWAYS, setup(recorded([]))) is None
     )
 
     [(_, path, injected, _, _)] = fallback_rows(db, task_id)

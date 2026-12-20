@@ -468,6 +468,8 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "retrieved_at": item.retrieved_at.isoformat(),
                 "reported": item.reported,
                 "quoted_change": item.quoted_change,
+                "anchors": item.anchors,
+                "shown_at": item.shown_at.isoformat() if item.shown_at else None,
             }
             for item in items
         ]
@@ -595,6 +597,25 @@ def _quote_matches(value: object) -> dict[str, float]:
     return {str(k): float(v) for k, v in value.items()}
 
 
+def _times(value: object, name: str) -> dict[str, datetime | None]:
+    """Parse a map of retrieval ids to ISO times or null."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        v is None or isinstance(v, str) for v in value.values()
+    ):
+        msg = f"{name} must map retrieval ids to ISO times with a time zone, or null."
+        raise InvalidInputError(msg)
+    msg = f"{name} must map retrieval ids to ISO times with a time zone, or null."
+    try:
+        times = {str(k): datetime.fromisoformat(v) if v else None for k, v in value.items()}
+    except ValueError as error:
+        raise InvalidInputError(msg) from error
+    if any(t is not None and t.tzinfo is None for t in times.values()):
+        raise InvalidInputError(msg)
+    return times
+
+
 def _stop(conn: Connection, body: Body) -> Body:
     used_in = body.get("used", {})
     if not isinstance(used_in, dict) or not all(v in _USAGES for v in used_in.values()):
@@ -606,9 +627,14 @@ def _stop(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     matched = matched_in or {}
     quoted = _quote_matches(body.get("quote_match"))  # absent from hooks before MIT-962
+    touched = _times(body.get("anchors_at"), "anchors_at")  # absent from hooks before MIT-959
     used = {
         UUID(k): UseObservation(
-            v, datetime.fromisoformat(matched[k]) if matched.get(k) else None, quoted.get(k)
+            v,
+            datetime.fromisoformat(matched[k]) if matched.get(k) else None,
+            quoted.get(k),
+            anchors_at=touched.get(k),
+            anchors_checked=k in touched,
         )
         for k, v in used_in.items()
     }

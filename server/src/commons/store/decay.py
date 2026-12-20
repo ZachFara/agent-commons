@@ -1,4 +1,4 @@
-"""The trend inputs behind decay and absorption flags (MIT-965). Approved, unsuperseded entries."""
+"""The trend inputs behind decay and absorption flags (MIT-965). Approved, live entries."""
 
 from collections import defaultdict
 from datetime import datetime
@@ -11,7 +11,7 @@ from commons.domain.outcomes import SUCCESS_OUTCOMES
 from commons.store.connection import Connection
 from commons.store.insights import _RETRIEVALS_OF_SEARCH
 
-_LIVE = "e.status = 'approved' AND e.superseded_by IS NULL"
+_LIVE = "e.status = 'approved' AND e.superseded_by IS NULL AND e.deleted_at IS NULL"
 _WINDOW = "created_at > now() - make_interval(weeks => %(weeks)s)"
 # Week 0 is the oldest of the window, weeks - 1 the current one (rows stamped after the
 # transaction began count as current).
@@ -52,7 +52,8 @@ WHERE {live} AND e.created_at < now() - make_interval(days => %(days)s)
 """.replace("{live}", _LIVE)
 
 # Every used outcome with a known result, with its using model (the retrieval's). The asker's
-# libraries come from the search, kept only in full_trace mode (decision 0024).
+# libraries come from the search, kept only in full_trace mode (decision 0024). Held-out pushes
+# are skipped: the agent never saw the entry (MIT-958).
 _USED_OUTCOMES = sql.SQL("""
 SELECT r.entry_id, trim(m.name || ' ' || m.version), m.created_at, o.created_at,
        o.outcome = ANY(%(success)s::outcome_kind[]),
@@ -60,7 +61,8 @@ SELECT r.entry_id, trim(m.name || ' ' || m.version), m.created_at, o.created_at,
 FROM counted_outcomes o JOIN counted_retrievals r ON r.id = o.retrieval_id
 JOIN entries e ON e.id = r.entry_id JOIN models m ON m.id = r.model_id
 LEFT JOIN counted_searches s ON {linked}
-WHERE {live} AND o.used IN ('yes', 'partial') AND o.outcome NOT IN ('unknown', 'abandoned')
+WHERE {live} AND r.injected AND o.used IN ('yes', 'partial')
+  AND o.outcome NOT IN ('unknown', 'abandoned')
 """).format(linked=_RETRIEVALS_OF_SEARCH, live=sql.SQL(_LIVE))
 
 

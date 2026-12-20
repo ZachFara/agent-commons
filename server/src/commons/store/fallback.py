@@ -81,9 +81,9 @@ SELECT f.entry_id, count(DISTINCT r.id) AS helpful,
 FROM fallback_lookups f
 JOIN entries e ON e.id = f.entry_id
 JOIN counted_retrievals r ON r.entry_id = f.entry_id AND r.injected
-JOIN counted_attribution_verdicts v ON v.retrieval_id = r.id
+JOIN credited_verdicts v ON v.retrieval_id = r.id
 WHERE e.status = 'pending' AND e.provisional AND NOT e.sampled AND NOT e.human_reviewed
-  AND e.deleted_at IS NULL AND v.used_for_credit AND v.result = 'helpful'
+  AND e.deleted_at IS NULL AND v.result = 'helpful'
 GROUP BY f.entry_id
 HAVING count(DISTINCT r.id) >= %s AND count(DISTINCT r.reporter_id) >= %s
 """
@@ -122,7 +122,7 @@ SELECT f.source, count(DISTINCT r.id) AS injected,
        count(DISTINCT r.id) FILTER (WHERE v.result = 'harmful') AS harmful
 FROM fallback_lookups f
 JOIN counted_retrievals r ON r.entry_id = f.entry_id AND r.path = 'fallback' AND r.injected
-LEFT JOIN counted_attribution_verdicts v ON v.retrieval_id = r.id AND v.used_for_credit
+LEFT JOIN credited_verdicts v ON v.retrieval_id = r.id
 WHERE r.created_at > now() - make_interval(days => %s)
 GROUP BY f.source ORDER BY f.source
 """

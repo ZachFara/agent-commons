@@ -21,15 +21,15 @@ filled in later never make a new version (decision `2026-11-07-MIT-566-prompt-ve
 | --- | --- | --- |
 | `server` | instructions, tool names, descriptions and schemas, prompts, result notes, opt-in extras | `searches`, `retrievals`, `entries` `.prompt_version_id` |
 | `hooks` | what the installed hook client shows: SessionStart, Stop reminder, start line, nudge | `tasks.hook_prompt_version_id` |
-| `capture` | capture fork prompt and checklist | `entries.capture_config.capture_prompt_version` and `checklist_version` (`MIT-947`, `MIT-948`) |
+| `capture` | capture fork prompt and checklist | `recoveries.capture_prompt_version_id` (`MIT-947`); `entries.capture_config.capture_prompt_version` and `checklist_version` (`MIT-948`) |
 | `injection` | the template each push path renders entries into | `retrievals.template_version_id` (`MIT-950`) |
 | `fallback` | the summarizer prompt over outside text | `entries.prompt_version_id` of the fallback entry it wrote (`MIT-966`) |
 | `judge` | an LLM judge's prompt | the verdict's `model_version` (`MIT-957`, `MIT-962`) |
 
 `retrievals.template_version_id` arrived with `MIT-950`, which writes `injection` versions;
-`MIT-966` writes `fallback` versions on the entries its summarizer writes. The `capture` and
-`judge` columns arrive with the tickets that build those surfaces; until then nothing writes
-those kinds.
+`MIT-966` writes `fallback` versions on the entries its summarizer writes. `MIT-947` writes
+`capture` versions on the recoveries it forks for. The `judge` column arrives with the ticket
+that builds that surface; until then nothing writes that kind.
 
 ## Read by the working agent (built)
 
@@ -53,6 +53,12 @@ those kinds.
 | `commons-researcher` subagent, `/commons` command | `client/plugin/agents/commons-researcher.md`, `client/plugin/commands/commons.md` | Us | A subagent the main agent delegates to; the agent when a person runs `/commons` | The subagent's prompt drives its whole behavior | none, like the skill: plugin text the server never sees. The subagent's retrievals carry `path = subagent` | `test_pull_paths.py` (layout, read-only tools, the marker); left out of eval skill sessions |
 | Opt-in CLAUDE.md block | `agent_text.CLAUDE_MD_LINE` between `agent_text.CLAUDE_MD_MARKERS`, written by `commons install-hooks --claude-md` | Us | Working agent, always in context | Always in context | none: the client doesn't report whether it is installed | `test_pull_paths.py`: idempotent install and remove, other content untouched |
 
+## Read by Commons' own LLM steps (built)
+
+| Surface | Where the text lives | Written by | Read by | Risk | Kind | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| Capture fork prompt and yes/no checklist (MIT-947), with the drafting instructions for `propose` | `agent_text.CAPTURE_PROMPT`; what the hooks recorded (passing command key, error type and message template) as quoted lines, `agent_text.CAPTURE_RECORDED` and `agent_text.CAPTURE_LINE` | Us, plus the session's own tool output | The forked session (`service/capture.py`) | Models over-approve; decides what enters Commons; the session it reads holds tool output | `capture` (`recoveries.capture_prompt_version_id`) | `test_capture.py`: rendering, every `injection_cases.json` case stays on its quoted line; the smoke run in `docs/eval/README.md`. Labeled checklist cases: not yet |
+
 ## Planned surfaces
 
 Each ticket that builds one of these adds its constants to the row (and its module to
@@ -61,7 +67,6 @@ tests in the last column.
 
 | Surface | Ticket | Written by | Read by | Risk | Kind | Tests |
 | --- | --- | --- | --- | --- | --- | --- |
-| Capture fork prompt and yes/no checklist | `MIT-947` | Us | The forked session | Models over-approve; decides what enters Commons; the session it reads holds tool output | `capture` | labeled checklist cases; rendering snapshot; red-team cases in the episode |
 | Contribution drafting template, correction-entry prompt | `MIT-947`, `MIT-966` | Us | The forked session | Decides what is stored and how findable it is | `capture` | rendering snapshot |
 | Injection templates, one per push path (failure, test output, install, edit) | `MIT-951`, `MIT-952` | Us plus contribution content | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` | rendering snapshot per path; every red-team case; the untrusted label after the content |
 | LLM judge prompt (model G) | `MIT-962` | Us over a session excerpt | A judge model | A model judging text meant to fool models; self-preference | `judge` | rendering with the author model hidden; red-team cases in the excerpt |

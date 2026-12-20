@@ -25,12 +25,14 @@ from typing import Literal, get_args
 
 from commons.domain.errors import InvalidInputError
 from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check
+from commons.domain.models import model_name
 from commons.domain.retries import parse_command
 
 CheckKind = Literal["test", "command"]  # mirrors recovery_check_kind
 # mirrors recovery_match
 MatchKind = Literal["test_id", "command_key", "error_signature", "classifier"]
 CaptureStatus = Literal["pending", "skipped", "forked", "captured", "declined", "failed"]
+CaptureTrigger = Literal["fork", "off"]
 _PREFERENCE: tuple[MatchKind, ...] = get_args(MatchKind)  # most reliable first
 Check = tuple[MatchKind, str]
 
@@ -46,26 +48,57 @@ class TaskEvent:
 
 @dataclass(frozen=True)
 class CaptureConfig:
-    """The `capture` section of the commons config (INSTALL.md)."""
+    """The `capture` section of the commons config (INSTALL.md).
+
+    `enabled`, `min_failures` and `window_minutes` tune detection, which a hosted server runs
+    too. The rest is the capture fork (MIT-947), which only a local store starts: `trigger`
+    (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a recovery
+    needs to be forked, and the fork's model (None: the session's own, so its cache is reused).
+    """
 
     enabled: bool = True
     min_failures: int = 2
     window_minutes: int = 60
+    trigger: CaptureTrigger = "off"
+    max_forks_per_day: int = 5
+    min_attempts: int = 2
+    model: str | None = None
+
+    def detection(self) -> dict[str, object]:
+        """Return the detection settings, which is all a hosted server is sent."""
+        return {
+            "enabled": self.enabled,
+            "min_failures": self.min_failures,
+            "window_minutes": self.window_minutes,
+        }
 
 
-_LIMITS = {"min_failures": (1, 20), "window_minutes": (1, 24 * 60)}
+_LIMITS = {
+    "min_failures": (1, 20),
+    "window_minutes": (1, 24 * 60),
+    "max_forks_per_day": (1, 100),
+    "min_attempts": (1, 20),
+}
 
 
 def capture_config(raw: object) -> CaptureConfig:
     """Parse a config's `capture` object over the defaults; InvalidInputError if malformed."""
     if raw is None:
         return CaptureConfig()
-    if not isinstance(raw, dict) or not set(raw) <= {"enabled", *_LIMITS}:
-        msg = "capture must be an object with enabled, min_failures and window_minutes."
+    if not isinstance(raw, dict) or not set(raw) <= {"enabled", "trigger", "model", *_LIMITS}:
+        msg = f"capture must be an object with enabled, trigger, model, {', '.join(_LIMITS)}."
         raise InvalidInputError(msg)
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         msg = "capture.enabled must be true or false."
+        raise InvalidInputError(msg)
+    trigger = raw.get("trigger", "off")
+    if trigger not in get_args(CaptureTrigger):
+        msg = "capture.trigger must be fork or off."
+        raise InvalidInputError(msg)
+    model = raw.get("model")
+    if model is not None and (not isinstance(model, str) or model_name(model) != model):
+        msg = "capture.model must be a model id, such as claude-sonnet-4-5."
         raise InvalidInputError(msg)
     counts: dict[str, int] = {}
     for key, (low, high) in _LIMITS.items():
@@ -74,7 +107,15 @@ def capture_config(raw: object) -> CaptureConfig:
             msg = f"capture.{key} must be a whole number from {low} to {high}."
             raise InvalidInputError(msg)
         counts[key] = value
-    return CaptureConfig(enabled, counts["min_failures"], counts["window_minutes"])
+    return CaptureConfig(
+        enabled,
+        counts["min_failures"],
+        counts["window_minutes"],
+        trigger,
+        counts["max_forks_per_day"],
+        counts["min_attempts"],
+        model,
+    )
 
 
 @dataclass(frozen=True)
@@ -94,6 +135,23 @@ class Recovery:
     files: frozenset[str]  # path hashes changed while it was failing
     command_length: int  # of the passing command's key
     matcher_version: int | None = None  # domain/matcher.py's, when matched by the classifier
+
+
+@dataclass(frozen=True)
+class CaptureWindow:
+    """A stored recovery as the capture fork sees it (MIT-947).
+
+    The session to fork, and what the hooks recorded about the check in the task's own events.
+    """
+
+    session_id: str
+    check_kind: CheckKind
+    attempts: int
+    first_failed_at: datetime
+    passed_at: datetime
+    command: str | None  # the passing command's key
+    errors: tuple[str, ...]  # "<type>: <message template>" of its error signatures
+    model: str | None  # the session's observed model
 
 
 @dataclass(frozen=True)
@@ -182,9 +240,31 @@ def _segments(events: Sequence[TaskEvent]) -> Iterator[list[TaskEvent]]:
     yield segment
 
 
+@dataclass(frozen=True)
+class CheckRun:
+    """One command run as checks: each check it failed (True) or passed (False)."""
+
+    at: datetime
+    results: Mapping[Check, bool]
+    signature: str | None  # the error signature hash of its failure, if it has one
+
+
+def check_runs(events: Sequence[TaskEvent]) -> list[CheckRun]:
+    """Every command run in the events, oldest first, under the recoveries' check identity."""
+    tests = _tests(events)
+    runs = [_run(e, tests.get(e.data.get("at"), {})) for e in events if e.kind == "command_run"]
+    # No failing episodes: the event rule matches commands by their own key, not the classifier.
+    return [CheckRun(run.at, dict(_results(run, {})), run.signature) for run in runs]
+
+
+def _tests(events: Sequence[TaskEvent]) -> dict[object, Mapping[str, object]]:
+    """Test runs by the hook's time, which their command run shares."""
+    return {event.data.get("at"): event.data for event in events if event.kind == "test_run"}
+
+
 def _streams(events: list[TaskEvent]) -> dict[str | None, list[_Run | _Edit]]:
     """Each agent's runs and edits (None: the main agent), a test run joined to its command."""
-    tests = {event.data.get("at"): event.data for event in events if event.kind == "test_run"}
+    tests = _tests(events)
     streams: dict[str | None, list[_Run | _Edit]] = {}
     for event in events:
         agent = event.data.get("agent_id")
