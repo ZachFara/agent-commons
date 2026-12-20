@@ -37,6 +37,7 @@ from commons.service import (
     contributors,
     corrections,
     doctor,
+    judge,
     keys,
     purges,
     ranking,
@@ -621,6 +622,27 @@ def _install_hooks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _judge_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="judge_action", required=True)
+    prompt = actions.add_parser("prompt", help="Print the judge's prompt for a retrieval.")
+    prompt.add_argument("retrieval_id", type=UUID)
+    record = actions.add_parser("record", help="Store the judge's answers, read from stdin.")
+    record.add_argument("retrieval_id", type=UUID)
+    record.add_argument("--judge-model", required=True, help="The judge's exact model id.")
+
+
+def _judge(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        if args.judge_action == "prompt":
+            sys.stdout.write(judge.judge_prompt(conn, args.retrieval_id))
+            return 0
+        found = judge.record_judgement(conn, args.retrieval_id, args.judge_model, sys.stdin.read())
+    sys.stdout.write(f"llm_judge verdict: {found.result} (never credited)\n")
+    if found.same_family:
+        sys.stdout.write("warning: the judge is from the entry author's model family.\n")
+    return 0
+
+
 def _no_arguments(_parser: argparse.ArgumentParser) -> None:
     pass
 
@@ -657,6 +679,11 @@ COMMANDS: dict[str, Command] = {
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
+    "judge": Command(
+        "LLM judge (attribution model G, never credited): print a prompt, record answers.",
+        _judge,
+        _judge_arguments,
+    ),
     "rank": Command("Write ranking snapshots (runs daily on its own).", _rank),
     "queue-check": Command(
         "Exit 1 if the review queue's oldest item is too old.", _queue_check, _queue_check_arguments

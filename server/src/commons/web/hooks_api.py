@@ -327,6 +327,7 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "fix": item.fix,
                 "retrieved_at": item.retrieved_at.isoformat(),
                 "reported": item.reported,
+                "quoted_change": item.quoted_change,
             }
             for item in items
         ]
@@ -382,6 +383,19 @@ def _artifact_frequencies(conn: Connection, _body: Body) -> Body:
     return {"entries": frequencies.entries, "counts": dict(frequencies.counts)}
 
 
+def _quote_matches(value: object) -> dict[str, float]:
+    """Parse `quote_match`: retrieval ids to the share of a quoted change found (model E)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1
+        for v in value.values()
+    ):
+        msg = "quote_match must map retrieval ids to shares between 0 and 1."
+        raise InvalidInputError(msg)
+    return {str(k): float(v) for k, v in value.items()}
+
+
 def _stop(conn: Connection, body: Body) -> Body:
     used_in = body.get("used", {})
     if not isinstance(used_in, dict) or not all(v in _USAGES for v in used_in.values()):
@@ -392,8 +406,11 @@ def _stop(conn: Connection, body: Body) -> Body:
         msg = "matched_at must map retrieval ids to ISO times or null."
         raise InvalidInputError(msg)
     matched = matched_in or {}
+    quoted = _quote_matches(body.get("quote_match"))  # absent from hooks before MIT-962
     used = {
-        UUID(k): UseObservation(v, datetime.fromisoformat(matched[k]) if matched.get(k) else None)
+        UUID(k): UseObservation(
+            v, datetime.fromisoformat(matched[k]) if matched.get(k) else None, quoted.get(k)
+        )
         for k, v in used_in.items()
     }
     result = hooks.finish_turn(

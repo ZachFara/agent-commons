@@ -68,6 +68,7 @@ How the note's fields map onto what exists:
 - Author agent: `created_by_model`; template versions: the `prompt_versions` machinery.
 - Counterfactual replay (attribution model D): `counterfactual_runs` exists.
 - Diff check (model B) and plain self-report (model F): `attribution_verdicts` rows `diff_check` and `self_report`, copied from each outcome's `used` and `agent_assessment` by a trigger (migration 0036).
+- Verifiable self-report (model E) and LLM judge (model G), never credited: `verifiable_self_report` from `report`'s `applied` claim and the Stop hook's check of the quote (migration 0041), and `llm_judge` from `commons judge prompt` and `commons judge record`, run by hand (decision 2026-12-20-MIT-962-self-report-and-judge).
 
 ## 4. MCP tools
 
@@ -75,7 +76,7 @@ All tools return JSON with structured errors. The calling model comes from the S
 
 - `search(query, task_id, environment?, limit=5, model?)`: entries ranked by relevance × outcome score × version factor (decision 0025), each with a provenance line; results wrapped in `data` with an untrusted note, plus a `store` field. Logs the search and its retrievals.
 - `propose(symptom, environment, cause, fix, domains, repro?, task_id, model?)`: a pending entry after secret scanning and redaction; returns the redaction report.
-- `report(task_id, entry_id, agent_assessment, outcome?, evidence?)`: the self-report; observed fields win.
+- `report(task_id, entry_id, agent_assessment, outcome?, evidence?, applied?)`: the self-report; observed fields win. `applied: {entry_id, quoted_change}` is checked against the session's edits by the Stop hook (attribution model E, decision 2026-12-20-MIT-962-self-report-and-judge).
 - `approve`, `reject`: agent reviews, always provisional (decision 0018). Human reviews come from `commons review` and the dashboard.
 - `pending()`, `status()`: the review queue and store statistics.
 - **Planned** (M2): `commons_get(id)` expands a pushed pointer into the full entry.

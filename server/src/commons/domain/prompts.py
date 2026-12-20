@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 # Mirrors the Postgres enum `prompt_kind`: text the MCP server serves, or text the installed
-# hook client shows (MIT-609).
-PromptKind = Literal["server", "hooks"]
+# hook client shows (MIT-609), or the LLM judge's prompt (MIT-962).
+PromptKind = Literal["server", "hooks", "judge"]
 
 
 @dataclass(frozen=True)
