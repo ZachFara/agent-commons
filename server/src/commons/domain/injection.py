@@ -151,12 +151,15 @@ class Cue:
     """What a push path saw that might call for an entry: its text and the environment.
 
     `query` is matched the way `search` matches (error text, a package name, a prompt).
+    `signature` is a failure's error signature hash: entries with that signature go first,
+    and a session is pushed entries for it once, however often it fails (MIT-951).
     `check` is the command key of the failing check that cued it, if one did.
     """
 
     path: PushPath
     query: str
     environment: dict[str, object] | None = None
+    signature: str | None = None
     check: str | None = None
 
 

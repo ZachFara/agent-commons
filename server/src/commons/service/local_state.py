@@ -57,7 +57,11 @@ def prune_spools(now: float | None = None) -> int:
         return 0
     cutoff = (now if now is not None else time.time()) - SPOOL_RETENTION_DAYS * 86400
     removed = 0
-    for path in [*directory.glob("*.jsonl"), *directory.glob("*.store.json")]:
+    for path in [
+        *directory.glob("*.jsonl"),
+        *directory.glob("*.store.json"),
+        *directory.glob("*.libraries.json"),
+    ]:
         if path.stat().st_mtime < cutoff:
             path.unlink()
             removed += 1
@@ -88,6 +92,44 @@ def save_frequencies(frequencies: ArtifactFrequencies) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = {"entries": frequencies.entries, "counts": dict(frequencies.counts)}
     path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _libraries_path(session_id: str) -> Path:
+    name = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    return state_dir() / "sessions" / f"{name}.libraries.json"
+
+
+def cached_libraries(session_id: str) -> dict[str, str] | None:
+    """Return the repo's locked library versions read earlier in this session, if any."""
+    path = _libraries_path(session_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else None
+
+
+def save_libraries(session_id: str, libraries: dict[str, str]) -> None:
+    """Keep the repo's locked library versions for the rest of the session."""
+    path = _libraries_path(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        json.dump(libraries, file)
+
+
+def count_skipped_injection(path: str) -> None:
+    """Add one to the push path's count of injections skipped because the store was slow."""
+    counts_path = state_dir() / "injection-timeouts.json"
+    try:
+        counts = json.loads(counts_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        counts = {}
+    if not isinstance(counts, dict):
+        counts = {}
+    counts[path] = int(counts.get(path, 0)) + 1
+    counts_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    counts_path.write_text(json.dumps(counts), encoding="utf-8")
 
 
 def _store_path(session_id: str) -> Path:

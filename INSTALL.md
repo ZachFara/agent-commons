@@ -96,6 +96,14 @@ against the key's search rate limit. `session_index_size` is how many entry titl
 repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
 when it is on; every prompt sends its SHA-256, never its text.
 
+The `failure` and `test_output` paths fire when a Bash command fails, or when its tests fail
+behind a pipe, and push the fixes for that error once per session. They read the repo's
+lockfiles (`uv.lock`, `poetry.lock`, `requirements*.txt`, `package-lock.json`,
+`pnpm-lock.yaml`, `Cargo.lock`, `go.sum`) for installed versions; only the libraries the error
+names are sent. Against a hosted server a push that takes over 1.5 seconds is skipped, so the
+agent never waits on it; `~/.local/state/agent-commons/injection-timeouts.json` counts the
+skips per path.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

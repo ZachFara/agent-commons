@@ -464,8 +464,12 @@ def _inject(conn: Connection, body: Body) -> Body:
             "environment an object and check a string."
         )
         raise InvalidInputError(msg)
+    hashed = body.get("signature")  # the failure paths' error signature hash (MIT-951)
+    if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
+        msg = "signature must be an error signature hash, 16 hex digits."
+        raise InvalidInputError(msg)
     check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
-    cue = Cue(push_path(body["path"]), query, environment, check)
+    cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
     # The client's settings may only tighten the server's defaults, never loosen them.
     config = stricter(injection_config(body.get("injection")), InjectionConfig())
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
