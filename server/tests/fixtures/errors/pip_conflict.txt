@@ -1,0 +1,22 @@
+Collecting requests==2.31.0
+  Downloading requests-2.31.0-py3-none-any.whl.metadata (4.6 kB)
+Collecting urllib3==1.20
+  Downloading urllib3-1.20-py2.py3-none-any.whl.metadata (29 kB)
+Collecting charset-normalizer<4,>=2 (from requests==2.31.0)
+  Downloading charset_normalizer-3.5.3-cp315-cp315-macosx_10_15_universal2.whl.metadata (43 kB)
+Collecting idna<4,>=2.5 (from requests==2.31.0)
+  Downloading idna-3.22-py3-none-any.whl.metadata (7.2 kB)
+ERROR: Cannot install requests==2.31.0 and urllib3==1.20 because these package versions have conflicting dependencies.
+
+The conflict is caused by:
+    The user requested urllib3==1.20
+    requests 2.31.0 depends on urllib3<3 and >=1.21.1
+
+Additionally, some packages in these conflicts have no matching distributions available for your environment:
+    urllib3
+
+To fix this you could try to:
+1. loosen the range of package versions you've specified
+2. remove package versions to allow pip to attempt to solve the dependency conflict
+
+ERROR: ResolutionImpossible: for help visit https://pip.pypa.io/en/latest/topics/dependency-resolution/#dealing-with-dependency-conflicts

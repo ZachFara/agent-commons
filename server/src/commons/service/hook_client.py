@@ -17,7 +17,12 @@ from uuid import UUID
 import httpx2
 
 from commons.domain.commands import KEY_VERSION, command_key
-from commons.domain.errors import NotInitializedError, NotPermittedError, RateLimitedError
+from commons.domain.errors import (
+    InvalidInputError,
+    NotInitializedError,
+    NotPermittedError,
+    RateLimitedError,
+)
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -40,6 +45,7 @@ from commons.domain.usage import (
     observe_use,
     quote_match,
 )
+from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, contributors, hooks, survival
@@ -166,6 +172,10 @@ class LocalBackend:
             return contributors.session_feedback(conn)
 
 
+# Test-run fields sent beside `test_run`, under these body keys.
+_BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
+
+
 class RemoteBackend:
     """Post derived observations to a hosted server's hook API (decision 0018)."""
 
@@ -219,11 +229,13 @@ class RemoteBackend:
             "test_run": test_run,
             "file_change": file_change,
         }
-        if test_run is not None and "at" in test_run:
+        if test_run is not None:
             # Older servers accept exactly {command, exit_code} in test_run, so the run's
-            # time goes beside it, where they don't look.
-            body["test_run"] = {k: v for k, v in test_run.items() if k != "at"}
-            body["test_run_at"] = test_run["at"]
+            # time and error signature go beside it, where they don't look.
+            body["test_run"] = {k: v for k, v in test_run.items() if k not in _BESIDE_TEST_RUN}
+            body.update(
+                {_BESIDE_TEST_RUN[k]: v for k, v in test_run.items() if k in _BESIDE_TEST_RUN}
+            )
         if test_run is not None and "tests_truncated" in test_run:
             # Test ids go beside the run too, as the server keeps them in this mode (MIT-944).
             shared = shared_test_run(test_run, bound_privacy_mode(session_id))
@@ -330,6 +342,17 @@ class RemoteBackend:
         entries: list[dict[str, Any]] = self._post("mine", {})["entries"]
         return entries
 
+    def delete_mine(self, entry_id: UUID | None) -> int:
+        """Erase one of the key holder's entries, or all of them (`commons delete-mine`)."""
+        body: dict[str, Any] = {"all": True} if entry_id is None else {"entry_id": str(entry_id)}
+        try:
+            deleted: int = self._post("delete-mine", body)["deleted"]
+        except httpx2.HTTPStatusError as error:
+            if error.response.status_code != httpx2.codes.BAD_REQUEST:
+                raise
+            raise InvalidInputError(_error_message(error.response) or "refused") from error
+        return deleted
+
     def similar(self, text: str) -> list[tuple[str, float]]:
         """Return the server's live entries most like `text` (for imports, decision 0031)."""
         items = self._post("similar", {"text": text})["similar"]
@@ -373,6 +396,8 @@ def on_session_start(
 
 def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     """Spool scrubbed text locally; send only derived runs, file hashes and doc lookups.
+
+    A failed test run carries its output's error signature, never the output.
 
     A Bash call sends its command's key (MIT-942), and the test run when it ran tests; the
     command and the agent's description of it are spooled, and the description goes up only
@@ -421,6 +446,9 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object]]:
     test_run: dict[str, object] | None = None
     if is_test and code is not None:
         test_run = {"command": scrub(command_tail(command)), "exit_code": code, "at": at}
+        found = error_signature(use.output or "") if code != 0 else None
+        if found is not None:
+            test_run["error_signature"] = found.as_json()
         tests = parse_test_results(use.output or "", cut=use.output_cut)
         if tests is not None:
             test_run["failed_tests"] = tests.ids("failed", "error")

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from commons.domain.errors import NotInitializedError, NotPermittedError
+from commons.domain.injection import InjectionConfig, injection_config
 from commons.domain.reporters import PrivacyDefault, validate_pseudonym
 from commons.privacy.redaction import scrub
 from commons.store.connection import Connection, database_label
@@ -37,6 +38,11 @@ def serving_hosted() -> Iterator[None]:
         yield
     finally:
         _HOSTED.reset(token)
+
+
+def is_hosted() -> bool:
+    """Whether this process serves a hosted (shared) store rather than a local one."""
+    return _HOSTED.get()
 
 
 @contextmanager
@@ -135,6 +141,11 @@ def configured_test_runners() -> list[str]:
     """Extra test-runner regexes from the config's `test_runners` list (decision 0016)."""
     runners = read_config().get("test_runners", [])
     return [r for r in runners if isinstance(r, str)] if isinstance(runners, list) else []
+
+
+def configured_injection() -> InjectionConfig:
+    """Return the config's `injection` section over the defaults (MIT-950)."""
+    return injection_config(read_config().get("injection"))
 
 
 def current_reporter(conn: Connection) -> UUID:

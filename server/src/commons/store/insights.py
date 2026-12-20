@@ -82,7 +82,8 @@ JOIN reporters rp ON rp.id = e.created_by
 """
     + _LATEST_SNAPSHOT
     + """
-WHERE (%(status)s::text IS NULL OR e.status::text = %(status)s
+WHERE e.deleted_at IS NULL
+  AND (%(status)s::text IS NULL OR e.status::text = %(status)s
        OR (%(status)s = 'provisional' AND {live_unreviewed}))
   AND (%(query)s::text IS NULL OR e.symptom ILIKE %(like)s OR e.cause ILIKE %(like)s
        OR e.fix ILIKE %(like)s OR %(query)s = ANY(e.domains))
@@ -322,7 +323,9 @@ def entry(conn: Connection, entry_id: UUID) -> Row | None:
         "SELECT e.*, e.status::text AS status, m.name AS model, rp.pseudonym AS proposed_by, "
         "s.score, s.retrieval_count_30d, s.used_rate, s.success_rate "
         "FROM entries e JOIN models m ON m.id = e.created_by_model "
-        "JOIN reporters rp ON rp.id = e.created_by " + _LATEST_SNAPSHOT + "WHERE e.id = %(id)s",
+        "JOIN reporters rp ON rp.id = e.created_by "
+        + _LATEST_SNAPSHOT
+        + "WHERE e.id = %(id)s AND e.deleted_at IS NULL",
         {"id": entry_id},
     )
     return rows[0] if rows else None

@@ -1,0 +1,5 @@
+Traceback (most recent call last):
+  File "/home/dev/work/proj/ae.py", line 2, in <module>
+    A().frobnicate()
+    ^^^^^^^^^^^^^^
+AttributeError: 'A' object has no attribute 'frobnicate'

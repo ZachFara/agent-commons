@@ -1,0 +1,140 @@
+"""Pushing entries into an agent's context: the paths, their config, and a cue (MIT-950)."""
+
+from dataclasses import dataclass, field
+from typing import Literal, cast, get_args
+
+from commons.domain.errors import InvalidInputError
+
+# Hooks that put entries in front of the agent without being asked (DESIGN.md §5). The
+# retrievals `path` check also allows `search`, `mcp_get` and `subagent`, the pull paths.
+PushPath = Literal[
+    "failure", "test_output", "install", "edit", "prompt", "session_index", "stop", "compaction"
+]
+PUSH_PATHS: tuple[PushPath, ...] = get_args(PushPath)
+RiskyMode = Literal["warn", "skip"]
+
+DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
+PROMPT_MIN_SCORE = 0.5  # a prompt is a weak cue, so only confident matches
+
+
+@dataclass(frozen=True)
+class PathConfig:
+    """One push path's switch and the score a hit needs to be injected on it."""
+
+    enabled: bool
+    min_score: float
+
+
+def _default_paths() -> dict[str, PathConfig]:
+    # The prompt path is off by default: it fires on every prompt and its cue is the weakest.
+    paths: dict[str, PathConfig] = {
+        path: PathConfig(enabled=True, min_score=DEFAULT_MIN_SCORE) for path in PUSH_PATHS
+    }
+    paths["prompt"] = PathConfig(enabled=False, min_score=PROMPT_MIN_SCORE)
+    return paths
+
+
+@dataclass(frozen=True)
+class InjectionConfig:
+    """The `injection` section of the commons config (INSTALL.md); defaults per the design."""
+
+    paths: dict[str, PathConfig] = field(default_factory=_default_paths)
+    session_token_budget: int = 1500
+    max_entries_per_injection: int = 2
+    once_per_entry_per_session: bool = True
+    risky: RiskyMode = "skip"
+
+
+_SETTINGS = frozenset(
+    {"session_token_budget", "max_entries_per_injection", "once_per_entry_per_session", "risky"}
+)
+
+
+def injection_config(raw: object) -> InjectionConfig:
+    """Parse a config's `injection` object over the defaults; InvalidInputError if malformed.
+
+    Shape: `{"failure": {"enabled": false, "min_score": 0.4}, "session_token_budget": 800}`.
+    Unknown keys are refused, so a misspelt path never silently keeps its default.
+    """
+    default = InjectionConfig()
+    if raw is None:
+        return default
+    if not isinstance(raw, dict):
+        msg = "injection must be an object."
+        raise InvalidInputError(msg)
+    if unknown := set(raw) - set(default.paths) - _SETTINGS:
+        msg = f"injection has unknown settings: {', '.join(sorted(map(str, unknown)))}."
+        raise InvalidInputError(msg)
+    risky = raw.get("risky", default.risky)
+    if risky not in get_args(RiskyMode):
+        msg = "injection.risky must be warn or skip."
+        raise InvalidInputError(msg)
+    return InjectionConfig(
+        paths={
+            path: _path_config(path, raw[path], setting) if path in raw else setting
+            for path, setting in default.paths.items()
+        },
+        session_token_budget=_count(raw, "session_token_budget", default.session_token_budget, 0),
+        max_entries_per_injection=_count(
+            raw, "max_entries_per_injection", default.max_entries_per_injection, 1
+        ),
+        once_per_entry_per_session=_flag(
+            "once_per_entry_per_session",
+            raw.get("once_per_entry_per_session", default.once_per_entry_per_session),
+        ),
+        risky=cast("RiskyMode", risky),
+    )
+
+
+def _path_config(path: str, value: object, default: PathConfig) -> PathConfig:
+    if not isinstance(value, dict) or not set(value) <= {"enabled", "min_score"}:
+        msg = f"injection.{path} must be an object with enabled and min_score."
+        raise InvalidInputError(msg)
+    score = value.get("min_score", default.min_score)
+    if isinstance(score, bool) or not isinstance(score, int | float) or not 0 <= score <= 1:
+        msg = f"injection.{path}.min_score must be a number from 0 to 1."
+        raise InvalidInputError(msg)
+    enabled = _flag(f"{path}.enabled", value.get("enabled", default.enabled))
+    return PathConfig(enabled=enabled, min_score=float(score))
+
+
+def _count(raw: dict[str, object], key: str, default: int, minimum: int) -> int:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        msg = f"injection.{key} must be a whole number of at least {minimum}."
+        raise InvalidInputError(msg)
+    return value
+
+
+def _flag(key: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        msg = f"injection.{key} must be true or false."
+        raise InvalidInputError(msg)
+    return value
+
+
+@dataclass(frozen=True)
+class Cue:
+    """What a push path saw that might call for an entry: its text and the environment.
+
+    `query` is matched the way `search` matches (error text, a package name, a prompt).
+    """
+
+    path: PushPath
+    query: str
+    environment: dict[str, object] | None = None
+
+
+def push_path(value: object) -> PushPath:
+    """Return `value` as a push path, or raise InvalidInputError."""
+    for path in PUSH_PATHS:
+        if value == path:
+            return path
+    msg = f"path must be one of {', '.join(PUSH_PATHS)}."
+    raise InvalidInputError(msg)
+
+
+def clip(text: str, limit: int) -> str:
+    """Return `text` on one line, cut to at most `limit` characters with an ellipsis."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: max(limit - 1, 0)].rstrip() + "…"

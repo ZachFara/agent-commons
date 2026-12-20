@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from commons.cli import onboarding
 from commons.cli.hooks import HANDLERS, run_hook, send_survival
@@ -28,6 +28,7 @@ from commons.domain.errors import (
     RateLimitedError,
     StoreUnavailableError,
 )
+from commons.domain.injection import PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
@@ -37,7 +38,9 @@ from commons.service import (
     contributors,
     corrections,
     decay,
+    deletions,
     doctor,
+    environments,
     judge,
     keys,
     purges,
@@ -50,6 +53,7 @@ from commons.service import (
     survival,
     trust,
 )
+from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
 from commons.service.hook_client import RemoteBackend, remote_client
@@ -57,6 +61,7 @@ from commons.service.hook_install import default_settings_path, install_hooks
 from commons.service.identity import (
     acting_as,
     active_store,
+    configured_injection,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -206,12 +211,27 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     rescans.add_argument(
         "--apply", action="store_true", help="Store the new reports and reopen what needs it."
     )
+    delete = actions.add_parser(
+        "delete-reporter", help="Erase every entry a reporter proposed (a company's request)."
+    )
+    delete.add_argument("pseudonym")
+    delete.add_argument("--by", required=True, help="Who is acting (your pseudonym).")
+    replay = actions.add_parser(
+        "replay-deletions", help="Re-apply another database's deletions here (after a restore)."
+    )
+    replay.add_argument(
+        "--from", dest="source", required=True, help="URL of the database whose log to replay."
+    )
     relevant = actions.add_parser(
         "relevance-candidates", help="Print real searches to label, as JSON lines (0025)."
     )
     relevant.add_argument(
         "--days", type=int, default=relevance.DEFAULT_DAYS, help="How far back to look."
     )
+    packages = actions.add_parser(
+        "refresh-packages", help="Refresh the public package list (daily; MIT-970)."
+    )
+    packages.add_argument("--force", action="store_true", help="Refresh even if fresh.")
 
 
 def _correct_arguments(parser: argparse.ArgumentParser) -> None:
@@ -262,6 +282,9 @@ def _admin(args: argparse.Namespace) -> int:
         "role": _role,
         "rescan": _rescan,
         "relevance-candidates": _relevance_candidates,
+        "refresh-packages": _refresh_packages,
+        "delete-reporter": _delete_reporter,
+        "replay-deletions": _replay_deletions,
     }
     if action in delegated:
         return delegated[action](args)
@@ -352,11 +375,48 @@ def _rescan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _delete_reporter(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        actor = find_reporter(conn, args.by)
+        if actor is None:
+            msg = f"No reporter {args.by!r}."
+            raise NotFoundError(msg)
+        with acting_as(actor):
+            count = deletions.delete_reporter(conn, args.pseudonym)
+    sys.stdout.write(f"deleted {count} entr(ies) of {args.pseudonym}\n")
+    return 0
+
+
+def _replay_deletions(args: argparse.Namespace) -> int:
+    with connect(args.source) as source, connect() as target:
+        count = deletions.replay(target, source)
+    sys.stdout.write(f"re-applied deletions: {count} entr(ies) erased here\n")
+    return 0
+
+
 def _relevance_candidates(args: argparse.Namespace) -> int:
     with connect() as conn:
         found = relevance.candidates(conn, args.days)
     for line in found:
         sys.stdout.write(json.dumps(line) + "\n")
+    return 0
+
+
+def _refresh_packages(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        stored = environments.refresh_packages(conn, force=args.force)
+    if stored is None:
+        sys.stdout.write("public package list is under a day old; nothing fetched (--force)\n")
+    else:
+        sys.stdout.write(f"stored {stored} public package names\n")
+    return 0
+
+
+def _export(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        found = environments.export_entries(conn)
+    for entry in found:
+        sys.stdout.write(json.dumps(entry) + "\n")
     return 0
 
 
@@ -510,6 +570,26 @@ def _search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inject_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("path", choices=PUSH_PATHS, help="The push path that saw the cue.")
+    parser.add_argument("query", help="What it saw: error text, a package name, a prompt.")
+    parser.add_argument("--language", help="The session's language, e.g. python.")
+
+
+def _inject(args: argparse.Namespace) -> int:
+    environment = {"language": args.language} if args.language else None
+    cue = Cue(push_path(args.path), args.query, environment)
+    config = configured_injection()
+    # A fresh task, rolled back: what a session's first push would show, and nothing logged.
+    with connect() as conn, conn.transaction(force_rollback=True):
+        injection = injection_service.decide_injection(conn, uuid4(), cue, config)
+    if injection is None:
+        sys.stdout.write("nothing to inject (disabled, below the threshold, or no match)\n")
+        return 0
+    sys.stdout.write(f"{injection.text}\npreview only, no retrieval logged\n")
+    return 0
+
+
 def _show_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("entry_id", type=UUID)
 
@@ -563,6 +643,25 @@ def _mine(_args: argparse.Namespace) -> int:
             f"{e['retrievals_30d']} retrievals in 30 days; {used}{risks}\n"
         )
     sys.stdout.write(f"{len(entries)} entr(ies)\n")
+    return 0
+
+
+def _delete_mine_arguments(parser: argparse.ArgumentParser) -> None:
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--entry", type=UUID, help="The entry to delete (see `commons mine`).")
+    which.add_argument("--all", action="store_true", help="Delete every entry you proposed.")
+
+
+def _delete_mine(args: argparse.Namespace) -> int:
+    entry_id: UUID | None = args.entry
+    server = hosted_server_or_none()
+    if server is not None:
+        with remote_client(*server) as client:
+            count = RemoteBackend(client).delete_mine(entry_id)
+    else:
+        with connect() as conn:
+            count = deletions.delete_mine(conn, entry_id)
+    sys.stdout.write(f"deleted {count} entr(ies): their text is gone for good\n")
     return 0
 
 
@@ -710,9 +809,16 @@ COMMANDS: dict[str, Command] = {
     "admin": Command("Hosted mode administration.", _admin, _admin_arguments),
     "doctor": Command("Check this machine's setup and say what to fix.", _doctor),
     "search": Command("Preview search results (no retrieval logged).", _search, _search_arguments),
+    "inject": Command(
+        "Preview what a push path would inject (no retrieval logged).", _inject, _inject_arguments
+    ),
     "show": Command("Show one entry.", _show, _show_arguments),
     "mine": Command("Show your own entries and what happened to them.", _mine),
+    "delete-mine": Command(
+        "Delete your entries: --entry <id>, or --all.", _delete_mine, _delete_mine_arguments
+    ),
     "prompts": Command("Show outcomes per served prompt version, attributed by task.", _prompts),
+    "export": Command("Print approved entries as JSON lines, rare environments coarser.", _export),
     "judge": Command(
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
         _judge,
