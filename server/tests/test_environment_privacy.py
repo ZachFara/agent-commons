@@ -17,6 +17,7 @@ from commons.cli.main import main
 from commons.mcp.server import build_server
 from commons.privacy.environment import (
     coarsen,
+    family_version,
     fix_library,
     generalize_environment,
     shown_environment,
@@ -91,6 +92,23 @@ def test_unusual_versions_bucket_or_drop() -> None:
     }
     assert generalize_environment(env, PUBLIC) == {
         "libraries": {"numpy": "2", "typescript": "5.4", "@types/node": "20.11"}
+    }
+
+
+def test_language_and_tool_names_parse_leniently() -> None:
+    assert family_version("python3.12") == "python 3.12"
+    assert family_version("Node.js 20.11") == "node 20.11"
+    assert family_version("node.js 20.x") == "node 20"
+    assert family_version("gcc-13") == "gcc 13"
+    assert family_version("/home/jdoe/bin/python3.12") is None
+    assert family_version("acme-lang 1.0") is None
+
+
+def test_an_uncommon_tool_alone_keeps_its_family_at_major() -> None:
+    assert generalize_environment({"tool": "cronie 1.7.2"}, PUBLIC) == {"tool": "cronie 1"}
+    # Next to something versioned, an uncommon tool is still dropped.
+    assert generalize_environment({"tool": "cronie 1.7.2", "language": "go1.22"}, PUBLIC) == {
+        "language": "go 1.22"
     }
 
 
@@ -188,6 +206,33 @@ def test_a_hosted_propose_stores_the_generalized_environment(
         # requests is what the fix is about: exact, though off the (test) list.
         "libraries": {"requests": "2.31.0", "numpy": "1.26"},
     }
+
+
+@pytest.mark.parametrize(
+    ("env", "stored"),
+    [
+        ({"tool": "cronie 1.7.2"}, {"tool": "cronie 1"}),
+        ({"language": "python3.12"}, {"language": "python 3.12"}),
+        ({"language": "Node.js 20.x", "os": "macOS 15"}, {"language": "node 20", "os": "macos"}),
+    ],
+)
+def test_a_hosted_propose_keeps_something_versioned(
+    hosted: FastMCP, db: psycopg.Connection, env: dict[str, object], stored: dict[str, object]
+) -> None:
+    key = create_key(db, "gen-versioned", admin=False)
+    result = call_http(hosted, key, "propose", proposal(env))
+    assert stored_env(db, result["entry_id"]) == stored
+
+
+def test_a_hosted_propose_of_internal_libraries_only_is_rejected(
+    hosted: FastMCP, db: psycopg.Connection
+) -> None:
+    key = create_key(db, "gen-internal", admin=False)
+    result = call_http(
+        hosted, key, "propose", proposal({"libraries": {"acme-billing-core": "4.2.0"}})
+    )
+    assert result["error"]["code"] == "invalid_input"
+    assert "internal names are dropped" in result["error"]["message"]
 
 
 def test_a_local_propose_keeps_the_environment(

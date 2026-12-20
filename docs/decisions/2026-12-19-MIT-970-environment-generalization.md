@@ -11,8 +11,11 @@ entry's `environment` may hold once it reaches a shared store, and what a reader
 Decision:
 1. **Generalize on every write into a shared store.** `privacy.environment.generalize_environment`
    is pure and keeps only:
-   - `language`: family and major.minor (`"Python 3.11.7 (CPython)"` -> `"python 3.11"`).
+   - `language`: family and major.minor (`"Python 3.11.7 (CPython)"` -> `"python 3.11"`;
+     `"python3.12"` and `"Node.js 20.x"` parse too, as `"python 3.12"` and `"node 20"`).
    - `tool`: the same, only if the tool is a public package or a common tool (`COMMON_TOOLS`).
+     When nothing else versioned survives, an uncommon tool keeps its family at major
+     (`"cronie 1.7.2"` -> `"cronie 1"`), since versions are required (DESIGN §3).
    - `os`: the family only (`linux`, `macos`, `windows`), else dropped.
    - `libraries`: public packages at major.minor. The library the fix is about (the one the fix
      text, then the cause, names first) keeps its exact release, without a local suffix such
@@ -20,7 +23,8 @@ Decision:
    - Everything else (paths, host names, org names, harness details) is dropped. Internal
      packages are dropped, not replaced by a `<private package>` marker: the marker would
      carry no version, and entry edits revalidate the environment, which requires versions.
-   It runs inside `propose` when the process serves a hosted store, which covers agents
+   If nothing versioned survives (say, internal libraries only), the propose is rejected and
+   the agent is told to add the language with its version. It runs inside `propose` when the process serves a hosted store, which covers agents
    proposing to the hosted server and `commons import --from-local` (decision 0031). A local
    store keeps everything. Private pools (MIT-969) call the same function on promotion.
 2. **Search logs** keep no environment in `entry` mode already (decision 0024, enforced by a

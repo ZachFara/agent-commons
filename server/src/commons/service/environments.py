@@ -8,11 +8,12 @@ from datetime import UTC, datetime, timedelta
 
 import httpx2
 
-from commons.domain.entries import Proposal
+from commons.domain.entries import Proposal, validate_proposal
 from commons.domain.errors import InvalidInputError
 from commons.domain.search import SearchHit
 from commons.privacy.environment import (
     DEFAULT_MIN_CONTRIBUTORS,
+    family_version,
     fix_library,
     generalize_environment,
     package_name,
@@ -47,18 +48,28 @@ def min_contributors() -> int:
 def for_sharing(conn: Connection, proposal: Proposal) -> Proposal:
     """Return the proposal with its environment generalized when this is a shared store.
 
-    A local store keeps everything: nothing there leaves the machine (decision 0014).
+    A local store keeps everything: nothing there leaves the machine (decision 0014). Raises
+    InvalidInputError when nothing versioned is left to share, such as internal libraries only.
     """
     if not is_hosted():
         return proposal
     env = proposal.environment
     libraries = env.get("libraries")
     names = [n for n in libraries if isinstance(n, str)] if isinstance(libraries, dict) else []
-    tool = env.get("tool")
-    tools = tool.split()[:1] if isinstance(tool, str) else []
+    tool = family_version(env.get("tool"))
+    tools = tool.split()[:1] if tool is not None else []
     known = known_packages(conn, [package_name(n) for n in names + tools])
     about = fix_library(f"{proposal.fix}\n{proposal.cause}", names)
-    return replace(proposal, environment=generalize_environment(env, known, about))
+    shared = replace(proposal, environment=generalize_environment(env, known, about))
+    try:
+        validate_proposal(shared)
+    except InvalidInputError as error:
+        msg = (
+            "environment has no versioned language, tool or public library left once internal "
+            'names are dropped; add the language with its version, e.g. "python 3.12".'
+        )
+        raise InvalidInputError(msg) from error
+    return shared
 
 
 def shown(conn: Connection, environments: list[dict[str, object]]) -> list[dict[str, object]]:

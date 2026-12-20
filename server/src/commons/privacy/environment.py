@@ -23,7 +23,10 @@ _OS_FAMILIES = (
     ("linux", ("linux", "ubuntu", "debian", "fedora", "alpine", "centos", "rhel")),
 )
 _SEPARATORS = re.compile(r"[-_.]+")
-_NAME = re.compile(r"[a-z][a-z0-9+#]*")
+_NAME = re.compile(r"[a-z][a-z0-9+#.]*")
+# A name with its version glued on: 'python3.12', 'gcc-13', 'go1.22'.
+_GLUED = re.compile(r"([a-z][a-z+#]*)[-_@]?(\d+(?:\.\d+)?)")
+_VERSIONED_KEYS = ("language", "tool", "libraries")
 _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
 # A leading release, without a local suffix such as `+acme.internal`, which can name a company.
 _EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?)")
@@ -57,9 +60,9 @@ def generalize_environment(
     common, and every other key (paths, hostnames, org names, harness details).
     """
     general: dict[str, object] = {}
-    if (language := _family_version(env.get("language"))) is not None:
+    if (language := family_version(env.get("language"))) is not None:
         general["language"] = language
-    tool = _family_version(env.get("tool"))
+    tool = family_version(env.get("tool"))
     if tool is not None and _common_tool(tool.split()[0], known_public_packages):
         general["tool"] = tool
     if (os_family := _os_family(env.get("os"))) is not None:
@@ -69,13 +72,16 @@ def generalize_environment(
         kept = _libraries(libraries, known_public_packages, fix_library)
         if kept:
             general["libraries"] = kept
+    if tool is not None and not any(key in general for key in _VERSIONED_KEYS):
+        # Versions are required (DESIGN.md §3): an uncommon tool alone keeps its family at major.
+        general["tool"] = tool.split(".")[0]
     return general
 
 
 def coarsen(env: Mapping[str, object]) -> dict[str, object]:
     """Return the coarser environment shown for a rare combination: language and OS families."""
     coarse: dict[str, object] = {}
-    if (language := _family_version(env.get("language"))) is not None:
+    if (language := family_version(env.get("language"))) is not None:
         coarse["language"] = language.split()[0]
     if (os_family := _os_family(env.get("os"))) is not None:
         coarse["os"] = os_family
@@ -106,14 +112,23 @@ def _libraries(
     return kept
 
 
-def _family_version(value: object) -> str | None:
-    """'Python 3.12.4 (CPython)' -> 'python 3.12'; None without a plain name and a version."""
-    if not isinstance(value, str) or not value.split():
+def family_version(value: object) -> str | None:
+    """Return the family and major.minor: 'Python 3.12.4 (CPython)' -> 'python 3.12'.
+
+    Also 'Node.js 20.x' -> 'node 20' and 'python3.12' -> 'python 3.12'; None without a plain
+    name and a version.
+    """
+    if not isinstance(value, str):
         return None
-    name, _, rest = value.strip().partition(" ")
-    family = _NAME.fullmatch(name.lower())
+    text = value.strip().lower()
+    name, _, rest = text.partition(" ")
     version = _major_minor(rest)
-    return f"{family[0]} {version}" if family and version else None
+    if not (_NAME.fullmatch(name) and version):
+        glued = _GLUED.match(text)
+        if glued is None:
+            return None
+        name, version = glued[1], _major_minor(glued[2])
+    return f"{name.split('.')[0]} {version}"
 
 
 def _major_minor(version: str) -> str | None:
