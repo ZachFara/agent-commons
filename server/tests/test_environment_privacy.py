@@ -330,6 +330,30 @@ def test_hosted_search_applies_the_k_rule(hosted: FastMCP, db: psycopg.Connectio
     assert shown[f"{word} rare error"] == {"language": "python"}
 
 
+def test_a_coarsened_score_doesnt_reveal_library_versions(
+    hosted: FastMCP, db: psycopg.Connection
+) -> None:
+    word = f"kscore{uuid.uuid4().hex[:6]}"
+    library = f"lib{uuid.uuid4().hex[:8]}"
+    shared, rare = unique_env(library), {"language": "python 3.12", "libraries": {library: "2.4"}}
+    for who in reporters(db, 3):
+        factories.entry(db, who, symptom=f"{word} shared error", environment=shared)
+    factories.entry(db, reporters(db, 1)[0], symptom=f"{word} rare error", environment=rare)
+    key = create_key(db, "kscore-searcher", admin=False)
+
+    def scores(version: str) -> dict[str, float]:
+        env = {"libraries": {library: version}}
+        args = {"query": word, "task_id": str(uuid.uuid4()), "environment": env}
+        found = call_http(hosted, key, "search", args)
+        return {hit["symptom"]: hit["score"] for hit in found["data"]}
+
+    on_rare, on_shared = scores("2.4"), scores("1.0")
+    # The shared entry is shown whole, so its score still follows the caller's version...
+    assert on_shared[f"{word} shared error"] > on_rare[f"{word} shared error"]
+    # ...but the coarsened one scores the same whichever version the caller sends.
+    assert on_rare[f"{word} rare error"] == on_shared[f"{word} rare error"]
+
+
 def test_local_search_shows_the_whole_environment(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
