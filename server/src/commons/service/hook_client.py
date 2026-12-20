@@ -311,6 +311,7 @@ class RemoteBackend:
                 reported=item["reported"],
                 quoted_change=item.get("quoted_change"),  # absent from servers before MIT-962
                 anchors=item.get("anchors", []),  # absent from servers before MIT-959
+                shown_at=datetime.fromisoformat(item["shown_at"]) if item.get("shown_at") else None,
             )
             for item in items
         ]
@@ -745,13 +746,14 @@ def _observe(
 ) -> UseObservation:
     """Observe what the agent did with the entry after it was retrieved.
 
-    Whether its fix was used, when its anchors were first touched (model A) and, if the agent
-    quoted a change, whether it was made.
+    Whether its fix was used, when its anchors were first touched after it was shown (model A)
+    and, if the agent quoted a change, whether it was made.
     """
     evidence = _evidence(records, item.retrieved_at)
+    shown = _evidence(records, item.shown_at) if item.shown_at else []
     seen = replace(
         observe_use(item.fix, evidence, frequencies),
-        anchors_at=anchors_touched_at(item.anchors, evidence),
+        anchors_at=anchors_touched_at(item.anchors, shown),
         anchors_checked=True,
     )
     if item.quoted_change is None:

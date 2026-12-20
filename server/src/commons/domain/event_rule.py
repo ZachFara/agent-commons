@@ -11,9 +11,11 @@ the entry points to (its anchors, `domain/anchors.py`), and that same check pass
 - unknown: the entry has no anchors, no check was failing, K never ran again after the touch,
   or the window is still open (a session that ends inside it stays unknown).
 
-K is every check failing at the retrieval, under the recovery detector's identity (same test
-id, else same command key): the test ids when any test was failing, else the command keys.
-Error signatures only tell a new failure from the old one, since no run ever passes one.
+K is every check failing at the retrieval, under the recovery detector's identity: the failing
+test ids and command keys. A run is judged on the test ids of K it reports, else on its command
+key, so a passing rerun that lists no test ids still passes K, as it closes the recovery
+detector's command-key episode. Error signatures only tell a new failure from the old one,
+since no run ever passes one.
 The window closes `minutes` after the retrieval or when the user's `turns`+1-th prompt after
 it arrives, whichever comes first.
 
@@ -148,9 +150,9 @@ def judge(
         return EventVerdict("unknown", "no_failing_check")
     closes = _closes(events, retrieved_at, window or EventWindow())
     k_runs = [
-        _KRun(run.at, _failed(run, failing), run.signature)
+        _KRun(run.at, failed, run.signature)
         for run in runs
-        if retrieved_at < run.at <= closes and failing & run.results.keys()
+        if retrieved_at < run.at <= closes and (failed := _failed(run, failing)) is not None
     ]
     return _Followed(k_runs, frozenset(seen), closes, now).verdict(touched_at)
 
@@ -213,18 +215,22 @@ def _failing(runs: list[CheckRun], before: datetime) -> tuple[set[Check], set[st
     for run in runs:
         if run.at < before:
             last.update(run.results)
-    failing = {check for check, failed in last.items() if failed and check[0] != "error_signature"}
-    tests = {check for check in failing if check[0] == "test_id"}
-    checks = tests or failing
+    checks = {check for check, failed in last.items() if failed and check[0] != "error_signature"}
     seen = {
         run.signature for run in runs if run.at < before and run.signature and _failed(run, checks)
     }
     return checks, seen
 
 
-def _failed(run: CheckRun, checks: set[Check]) -> bool:
-    """Whether the run failed any of the checks (else it passed every one it ran)."""
-    return any(run.results.get(check) for check in checks)
+def _failed(run: CheckRun, checks: set[Check]) -> bool | None:
+    """Whether the run failed K: on K's test ids it reports, else on its K command key.
+
+    None: the run reports none of K.
+    """
+    found = {check: failed for check, failed in run.results.items() if check in checks}
+    tests = [failed for check, failed in found.items() if check[0] == "test_id"]
+    results = tests or list(found.values())
+    return any(results) if results else None
 
 
 def _closes(events: Sequence[TaskEvent], retrieved_at: datetime, window: EventWindow) -> datetime:

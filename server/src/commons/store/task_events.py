@@ -65,7 +65,9 @@ class TaskRetrieval:
     # only the SessionStart index or the Stop pointer named it: the agent never saw the entry
     pointer_only: bool = False
     anchors: list[Anchor] = field(default_factory=list)  # what the fix points to (model A)
-    injected: bool = True  # false: held out, so the agent never saw it
+    # the entry's first retrieval actually shown (injected, not a pointer); the event rule
+    # judges from it (model A). None: never shown
+    shown_at: datetime | None = None
 
 
 def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
@@ -76,7 +78,9 @@ def task_retrievals(conn: Connection, task_id: UUID) -> list[TaskRetrieval]:
             "r.created_at AS retrieved_at, (o.agent_assessment IS NOT NULL) AS reported, "
             "o.evidence->'applied'->>'quoted_change' AS quoted_change, "
             "bool_and(r.path IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
-            "AS pointer_only, e.anchors, r.injected "
+            "AS pointer_only, e.anchors, min(r.created_at) FILTER (WHERE r.injected "
+            "AND r.path NOT IN ('session_index', 'stop')) OVER (PARTITION BY r.entry_id) "
+            "AS shown_at "
             "FROM retrievals r JOIN tasks t ON t.id = r.task_id AND t.reporter_id = r.reporter_id "
             "JOIN entries e ON e.id = r.entry_id "
             "LEFT JOIN outcomes o ON o.retrieval_id = r.id "

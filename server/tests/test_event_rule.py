@@ -102,6 +102,18 @@ def test_the_same_test_id_passing_in_a_narrower_command_is_the_same_check() -> N
     assert verdict(failing, narrower, touched=3).result == "helpful"
 
 
+def test_a_rerun_that_lists_no_test_ids_passes_on_its_command_key() -> None:
+    """`pytest -q` names the failing test, but a passing `pytest -q` prints only dots."""
+    timeline = (run(1, 1, "pytest -q", tests=(("tests/x.py::test_a",), ())), run(4, 0, "pytest -q"))
+    assert verdict(*timeline, touched=3).result == "helpful"
+
+
+def test_a_rerun_naming_none_of_k_still_fails_on_its_command_key() -> None:
+    failing = run(1, 1, "pytest -q", tests=(("test_a",), ()), signature="s1")
+    other = run(4, 1, "pytest -q", tests=(("test_b",), ()), signature="s2")
+    assert verdict(failing, other, touched=3).reason == "new_failure"
+
+
 # harmful
 
 
@@ -381,3 +393,19 @@ def test_commons_report_shows_where_the_event_rule_and_used_disagree(
     assert "event rule against the diff check's used" in text
     [line] = [line for line in text.splitlines() if line.split()[:3] == ["helpful", "used", "no"]]
     assert line.endswith("disagree")
+
+
+def test_an_index_pointer_before_the_pull_is_judged_from_the_pull(hosted: Hosted) -> None:
+    """SessionStart listed the entry before anything failed; the agent pulled it while failing."""
+    hosted.db.execute(
+        "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, rank_position, "
+        "score_at_retrieval, relevance, version_factor, outcome_score, excluded, revision, "
+        "path, created_at) SELECT entry_id, reporter_id, model_id, task_id, rank_position, "
+        "score_at_retrieval, relevance, version_factor, outcome_score, excluded, revision, "
+        "'session_index', created_at - interval '1 hour' FROM retrievals WHERE task_id = %s",
+        (hosted.task_id,),
+    )
+    hosted.edit("/p/requirements.txt", "markupsafe<2.1\n")
+    hosted.bash("pytest -q", 0)
+    hosted.stop()
+    assert hosted.verdicts()["event_rule"][:3] == ["helpful", True, True]

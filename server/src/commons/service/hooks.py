@@ -251,11 +251,9 @@ def _record_event_rule(
     now = datetime.now(UTC)
     for item in retrieved:
         seen = used.get(item.retrieval_id)
-        if seen is None or not seen.anchors_checked or not item.injected or item.pointer_only:
+        if seen is None or not seen.anchors_checked or item.shown_at is None:
             continue
-        verdict = judge(
-            history, item.retrieved_at, seen.anchors_at, now, anchored=bool(item.anchors)
-        )
+        verdict = judge(history, item.shown_at, seen.anchors_at, now, anchored=bool(item.anchors))
         save_event_rule(conn, item.retrieval_id, verdict)
 
 

@@ -454,6 +454,7 @@ def _retrievals(conn: Connection, body: Body) -> Body:
                 "reported": item.reported,
                 "quoted_change": item.quoted_change,
                 "anchors": item.anchors,
+                "shown_at": item.shown_at.isoformat() if item.shown_at else None,
             }
             for item in items
         ]
