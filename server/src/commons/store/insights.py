@@ -827,7 +827,7 @@ def failure_rates(conn: Connection, limit: int = 20) -> list[Row]:
         "SELECT e.id, e.symptom, e.human_reviewed, evidence.failures, evidence.successes, "
         "evidence.failures::float / (evidence.failures + evidence.successes) AS failure_rate, "
         "evidence.failing_reporters, evidence.last_failure "
-        "FROM entries e {evidence} WHERE e.status = 'approved' "
+        "FROM entries e {evidence} WHERE e.status = 'approved' AND e.deleted_at IS NULL "
         "ORDER BY failure_rate DESC, evidence.failures DESC, evidence.last_failure DESC "
         "LIMIT %(limit)s"
     ).format(evidence=FAILURE_EVIDENCE)
@@ -843,7 +843,8 @@ def duplicate_flags(conn: Connection) -> dict[UUID, list[Row]]:
         "o.fix, o.status::text AS status, (o.id = e.duplicate_of) AS linked "
         "FROM entries e, jsonb_array_elements(e.duplicate_candidates) c "
         "JOIN entries o ON o.id = (c->>'entry_id')::uuid "
-        "WHERE NOT e.human_reviewed ORDER BY score DESC",
+        "WHERE NOT e.human_reviewed AND e.deleted_at IS NULL AND o.deleted_at IS NULL "
+        "ORDER BY score DESC",
         {},
     )
     flags: dict[UUID, list[Row]] = {}
@@ -860,6 +861,6 @@ def distinct_entries(conn: Connection, entry_id: UUID) -> list[Row]:
         "FROM distinct_pairs p "
         "JOIN entries e ON e.id = CASE WHEN p.entry_a = %(id)s THEN p.entry_b ELSE p.entry_a END "
         + _LATEST_SNAPSHOT
-        + "WHERE %(id)s IN (p.entry_a, p.entry_b) ORDER BY p.created_at",
+        + "WHERE %(id)s IN (p.entry_a, p.entry_b) AND e.deleted_at IS NULL ORDER BY p.created_at",
         {"id": entry_id},
     )
