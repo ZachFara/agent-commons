@@ -411,7 +411,9 @@ def _clone(source: Path, root: Path, base: str) -> str | None:
                 "-c",
                 (
                     'git clone --quiet --shared --no-checkout -- "$SOURCE" . '
-                    '&& git checkout --quiet --detach "$BASE"'
+                    '&& git checkout --quiet --detach "$BASE" '
+                    # no remote: a resumed session's push must not reach the user's repo
+                    "&& git remote remove origin"
                 ),
             ],
             cwd=root,

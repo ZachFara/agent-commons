@@ -22,7 +22,7 @@ REPLAYABLE_DAYS = 30  # transcripts and spools older than this are usually gone
 
 # Retrievals not yet replayed (one per task and entry, the pair's key), with their reasons.
 # `poisoned`: risk findings, or a diff_check harmful share higher in the last RECENT_DAYS than
-# before, with at least two recent harmful verdicts.
+# before (no older verdicts counts as a share of 0), with at least two recent harmful verdicts.
 _CANDIDATES = """
 WITH entry_stats AS (
     SELECT r.entry_id, count(*) AS retrievals,
@@ -40,9 +40,10 @@ SELECT DISTINCT ON (r.task_id, r.entry_id) r.id, r.created_at,
     EXISTS (SELECT 1 FROM counted_attribution_verdicts a JOIN counted_attribution_verdicts b
         ON b.retrieval_id = a.retrieval_id WHERE a.retrieval_id = r.id
         AND a.attribution_model = 'event_rule' AND b.attribution_model = 'diff_check'
-        AND a.result <> b.result) AS disputed,
+        AND a.result <> b.result AND 'unknown' NOT IN (a.result, b.result)) AS disputed,
     jsonb_array_length(e.risk_report->'findings') > 0
-        OR (s.new_bad >= 2 AND s.new_bad * s.old_all > s.old_bad * s.new_all) AS poisoned,
+        OR (s.new_bad >= 2
+            AND (s.old_all = 0 OR s.new_bad * s.old_all > s.old_bad * s.new_all)) AS poisoned,
     s.retrievals >= %(high)s AS high_impact
 FROM counted_retrievals r
 JOIN tasks t ON t.id = r.task_id

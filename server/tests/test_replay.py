@@ -117,28 +117,34 @@ def test_a_small_random_share_is_taken_with_no_other_reason() -> None:
     }
 
 
+def add_retrieval(
+    db: psycopg.Connection, reporter: uuid.UUID, entry: uuid.UUID, task: uuid.UUID | None = None
+) -> uuid.UUID:
+    task = task or uuid.uuid4()
+    db.execute(
+        "INSERT INTO tasks (id, session_id, reporter_id, privacy_mode) "
+        "VALUES (%s, %s, %s, 'entry') ON CONFLICT DO NOTHING",
+        (task, str(uuid.uuid4()), reporter),
+    )
+    return factories.insert(
+        db,
+        "retrievals",
+        {
+            "entry_id": entry,
+            "reporter_id": reporter,
+            "model_id": model_id(db, "claude-opus-5-5"),
+            "task_id": task,
+            "path": "failure",
+            "rank_position": 1,
+            "score_at_retrieval": 0.5,
+            "created_at": NOW,
+        },
+    )
+
+
 def test_candidates_carry_their_reasons(db: psycopg.Connection, reporter: uuid.UUID) -> None:
     def retrieval(entry: uuid.UUID, task: uuid.UUID | None = None) -> uuid.UUID:
-        task = task or uuid.uuid4()
-        db.execute(
-            "INSERT INTO tasks (id, session_id, reporter_id, privacy_mode) "
-            "VALUES (%s, %s, %s, 'entry') ON CONFLICT DO NOTHING",
-            (task, str(uuid.uuid4()), reporter),
-        )
-        return factories.insert(
-            db,
-            "retrievals",
-            {
-                "entry_id": entry,
-                "reporter_id": reporter,
-                "model_id": model_id(db, "claude-opus-5-5"),
-                "task_id": task,
-                "path": "failure",
-                "rank_position": 1,
-                "score_at_retrieval": 0.5,
-                "created_at": NOW,
-            },
-        )
+        return add_retrieval(db, reporter, entry, task)
 
     plain = factories.entry(db, reporter)
     disputed = retrieval(plain)
@@ -182,6 +188,64 @@ def test_candidates_carry_their_reasons(db: psycopg.Connection, reporter: uuid.U
     assert replayed not in found
     assert withheld not in found
     assert gone not in found
+
+
+def test_a_verdict_one_model_could_not_judge_is_no_dispute(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    unjudged = add_retrieval(db, reporter, factories.entry(db, reporter))
+    factories.insert(
+        db, "outcomes", {"retrieval_id": unjudged, "used": "yes", "outcome": "unknown"}
+    )
+    db.execute(
+        "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
+        "result) VALUES (%s, 'event_rule', 'v1', 'helpful')",
+        (unjudged,),
+    )
+
+    found = {item.retrieval_id: item.reasons for item in candidates(db, NOW)}
+
+    assert found[unjudged] == frozenset()
+
+
+def test_a_rising_harmful_share_marks_the_entry_poisoned(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    old = NOW - timedelta(days=20)
+
+    def judged(history: list[tuple[datetime, str]]) -> uuid.UUID:
+        """Return a retrieval of a new entry whose other retrievals got these outcomes."""
+        entry = factories.entry(db, reporter)
+        for at, outcome in history:
+            factories.insert(
+                db,
+                "outcomes",
+                {
+                    "retrieval_id": add_retrieval(db, reporter, entry),
+                    "used": "yes",
+                    "outcome": outcome,
+                    "created_at": at,
+                },
+            )
+        return add_retrieval(db, reporter, entry)
+
+    bad, good = "tests_failed", "tests_passed"
+    new_entry = judged([(NOW, bad), (NOW, bad)])  # no older verdicts: a share of 0 before
+    rising = judged([(old, bad), (old, good), (old, good), (old, good), (NOW, bad), (NOW, bad)])
+    flat = judged(
+        [
+            *[(old, bad), (old, bad), (old, good), (old, good)],
+            *[(NOW, bad), (NOW, bad), (NOW, good), (NOW, good)],
+        ]
+    )
+    one = judged([(NOW, bad)])  # one harmful verdict is not enough
+
+    found = {item.retrieval_id: item.reasons for item in candidates(db, NOW)}
+
+    assert found[new_entry] == {"poisoned"}
+    assert found[rising] == {"poisoned"}
+    assert found[flat] == frozenset()
+    assert found[one] == frozenset()
 
 
 def test_the_sample_stops_at_the_days_count_and_budget(
@@ -509,6 +573,7 @@ def test_the_scratch_copy_is_the_commit_and_is_removed_with_its_sessions(
     with replay.scratch(repo, head(repo)) as root:
         assert root != repo
         assert (root / "settings.ini").read_text(encoding="utf-8") == "region = eu-west\n"
+        assert git(root, "remote").strip() == ""  # a resumed session can't push to the user
         replay.project_dir(root).mkdir(parents=True)
         replay.project_dir(root / "sub").mkdir(parents=True)
 
