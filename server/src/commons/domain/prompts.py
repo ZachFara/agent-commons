@@ -5,9 +5,10 @@ import json
 from dataclasses import dataclass
 from typing import Literal
 
-# Mirrors the Postgres enum `prompt_kind`: text the MCP server serves, text the installed
-# hook client shows (MIT-609), or the templates that render pushed entries (MIT-950).
-PromptKind = Literal["server", "hooks", "injection"]
+# Mirrors the Postgres enum `prompt_kind`: text the MCP server serves, text the installed hook
+# client shows (MIT-609), and the surfaces in docs/text-surfaces.md that later tickets version:
+# capture prompts, injection templates, the fallback summarizer, an LLM judge (MIT-967).
+PromptKind = Literal["server", "hooks", "capture", "injection", "fallback", "judge"]
 
 
 @dataclass(frozen=True)

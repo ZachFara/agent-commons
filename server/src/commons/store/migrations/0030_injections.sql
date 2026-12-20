@@ -17,8 +17,7 @@ ALTER TABLE retrievals
     ADD COLUMN search_id uuid REFERENCES searches (id) ON DELETE SET NULL;
 CREATE INDEX retrievals_search_idx ON retrievals (search_id);
 
--- Injection templates are their own version kind: the server owns and renders them.
-ALTER TYPE prompt_kind ADD VALUE IF NOT EXISTS 'injection';
+-- Injection templates are their own version kind, `injection`, which 0046 (MIT-967) adds.
 
 -- counted_retrievals is SELECT *, whose columns froze when 0010 created it.
 CREATE OR REPLACE VIEW counted_retrievals AS SELECT * FROM retrievals WHERE NOT excluded;

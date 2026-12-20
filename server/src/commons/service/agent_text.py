@@ -9,6 +9,9 @@ INSTRUCTIONS; how to use one tool lives in that tool's description (decision 001
 Variants (decision 0023, T35): each experiment on what the agent sees is a named variant,
 selected with COMMONS_INSTRUCTIONS_VARIANT. "baseline" is what ships; a variant is adopted into
 the baseline only after it measurably helps on hold-out scenarios.
+
+Every text defined here is a row in docs/text-surfaces.md; `test_text_surfaces.py` fails on one
+that isn't (MIT-967).
 """
 
 import hashlib
