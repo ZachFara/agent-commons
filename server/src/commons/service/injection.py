@@ -101,11 +101,16 @@ def _fit(
 def _choose(
     hits: list[SearchHit], min_score: float, seen: frozenset[UUID], config: InjectionConfig
 ) -> list[SearchHit]:
-    """Hits over the path's threshold, not yet pushed this session, and safe to show."""
+    """Approved hits over the path's threshold, not yet pushed this session, and safe to show.
+
+    Search also returns retired entries to callers below their fix version (decision 0026);
+    a push injects only approved entries, so those are left to `search` (MIT-941 push §3).
+    """
     return [
         hit
         for hit in hits
-        if hit.score >= min_score
+        if hit.fixed_in is None
+        and hit.score >= min_score
         and not (config.once_per_entry_per_session and hit.entry_id in seen)
         and not (hit.risks and config.risky == "skip")
     ]

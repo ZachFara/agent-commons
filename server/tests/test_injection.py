@@ -16,12 +16,14 @@ from commons.cli.hooks import MAX_CONTEXT, ContextEvent, context_output
 from commons.cli.main import main
 from commons.domain.errors import InvalidInputError
 from commons.domain.injection import Cue, InjectionConfig, PathConfig, injection_config
+from commons.domain.lifecycle import FixedIn
 from commons.domain.search import SearchHit, SearchRequest
-from commons.service import agent_text, injection
+from commons.service import agent_text, injection, lifecycle
 from commons.service import search as search_service
 from commons.service.keys import create_key
 from commons.store.connection import Connection
 from commons.store.retention import fold_searches_before
+from commons.store.search import find_entries
 from commons.web.app import build_app
 
 DEFAULT = InjectionConfig()
@@ -253,6 +255,21 @@ def test_at_most_the_cap_of_entries_per_injection(
     assert len(shown.entry_ids) == 2
     assert len(shown.text.splitlines()) == 2
     assert len(rows(db, task_id)) == 2
+
+
+def test_a_retired_entry_is_never_pushed_even_below_its_fix_version(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    query = word()
+    entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
+    lifecycle.retire(db, entry_id, "fixed upstream", fixed_in=FixedIn.parse("Jinja2==3.1.0"))
+    older: dict[str, object] = {"libraries": {"jinja2": "3.0.3"}}
+    task_id = uuid.uuid4()
+
+    request = SearchRequest(query, task_id, older, injection.CANDIDATES)
+    assert [hit.entry_id for hit in find_entries(db, request)] == [entry_id]  # search shows it
+    assert injection.decide_injection(db, task_id, Cue("failure", query, older), DEFAULT) is None
+    assert rows(db, task_id) == []
 
 
 def test_risky_entries_are_skipped_or_shown_as_warnings(
