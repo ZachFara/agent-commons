@@ -429,7 +429,7 @@ def test_refresh_packages_stores_both_lists_at_most_daily(
         ),
         environments.NPM_TOP: "export const top = [\n  'semver',\n  '@types/node',\n]\n",
     }
-    monkeypatch.setattr(environments, "fetch_text", lambda url, _timeout=60: lists[url])
+    monkeypatch.setattr(environments, "fetch_text", lists.__getitem__)
     assert main(["admin", "refresh-packages", "--force"]) == 0
     assert "stored 4" in capsys.readouterr().out
     rows = sorted(db.execute("SELECT name, source FROM public_packages").fetchall())

@@ -1265,15 +1265,17 @@ def index_cue(root: Path) -> Cue:
 
 
 @pytest.fixture
-def registries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The registries' top lists as this client fetches them: no network in tests."""
+def registries(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The registries' top lists as this client's refresh fetched them: no network in tests."""
     lists = {
         environments.PYPI_TOP: json.dumps(
             {"rows": [{"project": "requests"}, {"project": "Acme_Billing"}]}
         ),
         environments.NPM_TOP: "export const top = [\n  'react',\n  'left-pad',\n]\n",
     }
-    monkeypatch.setattr(environments, "fetch_text", lambda url, _timeout=60: lists[url])
+    monkeypatch.setattr(environments, "fetch_text", lists.__getitem__)
+    hook_client.refresh_registries()
+    assert local_state.cached_public_packages(hook_client.REGISTRIES), state
 
 
 def publish(db: psycopg.Connection, *names: str) -> None:
@@ -1322,11 +1324,39 @@ def test_a_store_cannot_widen_the_clients_own_public_list(
     publish(db, "requests", "react", "acme-billing")
     lists = {environments.PYPI_TOP: json.dumps({"rows": [{"project": "requests"}]})}
     lists[environments.NPM_TOP] = ""  # the registries know requests only
-    monkeypatch.setattr(environments, "fetch_text", lambda url, _timeout=60: lists[url])
+    monkeypatch.setattr(environments, "fetch_text", lists.__getitem__)
+    hook_client.refresh_registries()
 
     sent = sent_libraries(app, key, "http://widening.test", write_repo(state.parent / "repo"))
 
     assert sent == {"requests": ">=2.31"}
+
+
+def test_a_missing_registry_list_neither_delays_a_push_nor_lets_a_name_leave(
+    app: Starlette, db: psycopg.Connection, state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turned_on = {"injection": {"session_index": {"enabled": True, "min_score": 0.3}}}
+    (state.parent / "config.json").write_text(json.dumps(turned_on), encoding="utf-8")
+    key = key_in_mode(db, "slow-registries", "entry")
+    publish(db, "requests", "react")
+
+    def slow_registry(_url: str) -> str:
+        time.sleep(hook_client.INJECT_TIMEOUT * 2)  # a slow link
+        return ""
+
+    monkeypatch.setattr(environments, "fetch_text", slow_registry)
+    launched: list[None] = []
+    monkeypatch.setattr(hook_client, "launch_registry_refresh", lambda: launched.append(None))
+    root = write_repo(state.parent / "repo")
+
+    started = time.monotonic()
+    first = sent_libraries(app, key, "http://slow.test", root)
+    second = sent_libraries(app, key, "http://slow.test", root)
+
+    assert time.monotonic() - started < hook_client.INJECT_TIMEOUT
+    assert first is None
+    assert second is None
+    assert len(launched) == 1  # one background refresh, not one per cue
 
 
 @pytest.mark.usefixtures("registries")

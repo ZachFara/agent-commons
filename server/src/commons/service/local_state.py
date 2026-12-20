@@ -156,6 +156,25 @@ def save_public_packages(source: str, names: frozenset[str]) -> None:
     path.write_text(json.dumps(sorted(names)), encoding="utf-8")
 
 
+REFRESH_RETRY = 600  # seconds between background refreshes of one public list
+
+
+def claim_refresh(source: str, now: float | None = None) -> bool:
+    """Return whether to start a refresh of `source`'s list: at most once per REFRESH_RETRY.
+
+    So a fetch that keeps failing isn't restarted by every cue (MIT-1003).
+    """
+    path = _public_packages_path(source).with_suffix(".refreshing")
+    try:
+        if (now if now is not None else time.time()) - path.stat().st_mtime < REFRESH_RETRY:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.touch()
+    return True
+
+
 def _libraries_path(session_id: str) -> Path:
     name = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
     return state_dir() / "sessions" / f"{name}.libraries.json"

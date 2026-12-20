@@ -7,6 +7,8 @@ sends only derived data to a backend: the local database, or a hosted server.
 import hashlib
 import json
 import re
+import subprocess
+import sys
 import tomllib
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -75,6 +77,7 @@ from commons.service.local_state import (
     cached_frequencies,
     cached_libraries,
     cached_public_packages,
+    claim_refresh,
     count_skipped_injection,
     install_key,
     prune_spools,
@@ -566,19 +569,32 @@ REGISTRIES = "registries"  # the client's own public list's cache, beside each s
 
 
 def registry_names() -> frozenset[str]:
-    """Return the registries' top lists as this client fetched them, daily; empty if it can't.
+    """Return the registries' top lists as this client last fetched them; empty until it has.
 
-    shortcut: a failed fetch isn't cached, so each cue retries it while offline; cache the
-    failure if pushes are seen waiting on it.
+    The download (about 1.3 MB) never runs inside a hook, which the agent waits on: a missing
+    or day-old cache starts a detached refresh and this cue shares no library name (MIT-1003).
     """
     if (cached := cached_public_packages(REGISTRIES)) is not None:
         return cached
-    try:
-        names = frozenset(registry_packages(INJECT_TIMEOUT))
-    except (httpx2.HTTPError, ValueError, KeyError, TypeError):
-        return frozenset()
-    save_public_packages(REGISTRIES, names)
-    return names
+    if claim_refresh(REGISTRIES):
+        launch_registry_refresh()
+    return frozenset()
+
+
+def launch_registry_refresh() -> None:
+    """Run refresh_registries in the background; the hook doesn't wait for it."""
+    subprocess.Popen(
+        [sys.executable, "-m", "commons.service.hook_client"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def refresh_registries() -> None:
+    """Fetch the registries' top lists into this client's cache, for registry_names."""
+    save_public_packages(REGISTRIES, frozenset(registry_packages()))
 
 
 def on_session_start(
@@ -1064,3 +1080,7 @@ def _error_message(response: httpx2.Response) -> str | None:
     except (ValueError, KeyError, TypeError):
         return None
     return message if isinstance(message, str) else None
+
+
+if __name__ == "__main__":  # launch_registry_refresh's detached process
+    refresh_registries()
