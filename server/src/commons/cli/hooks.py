@@ -9,10 +9,12 @@ import logging
 import os
 from collections.abc import Callable
 from typing import Any, TextIO
+from uuid import UUID
 
 from commons.domain.errors import NotInitializedError
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
-from commons.service import agent_text, hook_client
+from commons.domain.survival import SurvivalVerdict
+from commons.service import agent_text, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
 from commons.service.identity import hosted_server, store_label
@@ -47,6 +49,10 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
     if feedback := backend.feedback():  # off unless the store turns it on (decision 0035)
         context = f"{context} {feedback}"
+    try:
+        survival.check_daily(send_survival)  # model H, for earlier sessions
+    except Exception:
+        logger.exception("survival check failed")
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
@@ -99,6 +105,11 @@ def backend_for(session_id: str) -> HookBackend:
     if server is None:
         return LocalBackend(connect)
     return RemoteBackend(remote_client(*server))
+
+
+def send_survival(session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+    """Send a survival verdict to the store that session's hooks used."""
+    backend_for(session_id).survival(session_id, retrieval_id, verdict)
 
 
 def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
@@ -169,8 +180,12 @@ def _exit_code(payload: Payload, *, failed: bool) -> int | None:
 def _stop(payload: Payload) -> HookOutput:
     transcript = payload.get("transcript_path")
     session_id = str(payload["session_id"])
+    cwd = payload.get("cwd")
     result = hook_client.on_stop(
-        backend_for(session_id), session_id, str(transcript) if transcript else None
+        backend_for(session_id),
+        session_id,
+        str(transcript) if transcript else None,
+        cwd if isinstance(cwd, str) else None,
     )
     if result is None or payload.get("stop_hook_active"):
         return None
