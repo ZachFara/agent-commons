@@ -171,8 +171,13 @@ new ones once they have spent that many tokens (cache reads included), `max_turn
 bounds each arm, and `model` sets the arms' model (default: the session's own). Run
 `commons replay sample` when you want it to run (from cron, for example); it takes disputed
 entries first, then possibly poisoned ones, then often-shown ones, then a small random share.
-`commons replay run <retrieval id>` replays one retrieval now. The arms run with your normal
-Claude Code permissions plus `acceptEdits` inside the clone, and with Commons' tools denied.
+`commons replay run <retrieval id>` replays one retrieval now. The arms don't get your Claude
+Code setup: none of your settings files or permission rules, no MCP servers or claude.ai
+connectors, no web tools and no subagents. They read and edit files in the clone
+(`acceptEdits`), and their only Bash command is the failing check itself, run in Claude Code's
+sandbox (writes stay in the clone, no network). Where Claude Code's sandbox can't start (Linux
+without bubblewrap), the arms fail and the replay records `unknown`. The check that grades each
+arm runs outside that sandbox, in the clone, as it ran in your session.
 
 ## 5. Agent instructions
 

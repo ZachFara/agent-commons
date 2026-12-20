@@ -7,9 +7,10 @@ check that the command still fails there. Then, each in a fresh clone, resume a 
 transcript cut just after the entry (arm A) and just before it (arm B), moved to the clone so
 the arm never touches the user's files, and run the same command after each.
 
-The arms run with COMMONS_FORK=1 (every hook does nothing, as in a capture fork) and Commons'
-own tools denied, so neither arm gets another entry. Only a local store replays: the
-transcript and the repo are on this machine.
+The arms run with COMMONS_FORK=1 (every hook does nothing, as in a capture fork), no MCP
+server, none of the user's settings, and only file tools plus the check in Claude Code's
+sandbox (`arm_settings`), so neither arm gets another entry or reaches past the clone. Only
+a local store replays: the transcript and the repo are on this machine.
 """
 
 import json
@@ -151,7 +152,7 @@ def run(
     pair: Pair | None = None
     error: str | None = None
     try:
-        pair = replay(target, config, execute or _execute, check or _run_check)
+        pair = replay(target, config, execute or execute_arm, check or _run_check)
         error = next((arm.fork.error for arm in pair.arms() if not arm.counts()), None)
     except UnreplayableError as unreplayable:
         error = str(unreplayable)
@@ -253,7 +254,7 @@ def replay(target: ReplayTarget, config: ReplayConfig, execute: Execute, check: 
                 raise UnreplayableError(msg)
             session = str(uuid4())
             _write_session(here, session, arm_copy(plan.lines, last, session, roots))
-            fork = _fork(execute, arm_environment(session, config, target.model), here)
+            fork = _fork(execute, arm_environment(session, config, target.model, command), here)
             arms.append(Arm(check(command, here), fork))
     return Pair(arms[0], arms[1], target.check_key or "", plan.base, plan.test)
 
@@ -469,13 +470,51 @@ def _run_check(command: str, here: Path) -> bool:
 # ---------------------------------------------------------------- the arms
 
 
-def arm_environment(session_id: str, config: ReplayConfig, model: str | None) -> dict[str, str]:
-    """Return what `_execute`'s script reads; values travel in the environment, quoted."""
+# Deny by default (decision 2026-12-20-MIT-961-replay): the arm resumes text that can't be
+# trusted, unattended, so it gets only file tools and the session's own check, no MCP server
+# (Commons, claude.ai connectors or the user's), none of the user's settings, and Bash only
+# inside Claude Code's sandbox, which keeps writes in the clone and has no network.
+ARM_TOOLS = "Read,Glob,Grep,Edit,Write,Bash"
+ARM_MCP_CONFIG = '{"mcpServers": {}}'
+
+
+def arm_settings(command: str) -> dict[str, object]:
+    """Return the arm's only settings: everything the arm may do beyond reading and editing."""
+    return {
+        "permissions": {
+            # The whole check and each `&&` part, since agents drop a leading `cd`. shortcut:
+            # a part Claude Code can't read as one rule stays denied (the grading run doesn't
+            # need it); split on more operators if arms often can't run their check.
+            "allow": [f"Bash({part})" for part in dict.fromkeys([command, *_parts(command)])],
+            "deny": ["mcp__commons", "WebFetch", "WebSearch", "Task", "Agent"],
+            "disableBypassPermissionsMode": "disable",
+        },
+        "disableClaudeAiConnectors": True,
+        "sandbox": {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": False,
+        },
+    }
+
+
+def _parts(command: str) -> list[str]:
+    return [part.strip() for part in command.split("&&") if part.strip()]
+
+
+def arm_environment(
+    session_id: str, config: ReplayConfig, model: str | None, command: str
+) -> dict[str, str]:
+    """Return what `execute_arm`'s script reads; values travel in the environment, quoted."""
     return {
         FORK_ENV: "1",
+        "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
         "COMMONS_REPLAY_SESSION": session_id,
         "COMMONS_REPLAY_PROMPT": agent_text.REPLAY_PROMPT,
-        "COMMONS_REPLAY_SETTINGS": '{"permissions": {"deny": ["mcp__commons"]}}',
+        "COMMONS_REPLAY_SETTINGS": json.dumps(arm_settings(command)),
+        "COMMONS_REPLAY_TOOLS": ARM_TOOLS,
+        "COMMONS_REPLAY_MCP": ARM_MCP_CONFIG,
         "COMMONS_REPLAY_MODEL": config.model or model or "",
         "COMMONS_REPLAY_TURNS": str(config.max_turns),
     }
@@ -488,7 +527,8 @@ def _fork(execute: Execute, environment: dict[str, str], here: Path) -> ForkResu
         return ForkResult(f"{type(error).__name__}: {error}"[:200], {})
 
 
-def _execute(environment: dict[str, str], cwd: str) -> str:
+def execute_arm(environment: dict[str, str], cwd: str) -> str:
+    """Run one arm with Claude Code in the scratch copy; return its JSON output."""
     completed = subprocess.run(
         [
             "/usr/bin/env",
@@ -498,7 +538,9 @@ def _execute(environment: dict[str, str], cwd: str) -> str:
             (
                 'exec claude --resume="$COMMONS_REPLAY_SESSION" --output-format=json '
                 '--permission-mode=acceptEdits --max-turns="$COMMONS_REPLAY_TURNS" '
-                '--settings="$COMMONS_REPLAY_SETTINGS" '
+                '--strict-mcp-config --mcp-config="$COMMONS_REPLAY_MCP" '
+                '--setting-sources= --settings="$COMMONS_REPLAY_SETTINGS" '
+                '--tools="$COMMONS_REPLAY_TOOLS" '
                 '${COMMONS_REPLAY_MODEL:+"--model=$COMMONS_REPLAY_MODEL"} '
                 '-p "$COMMONS_REPLAY_PROMPT"'
             ),

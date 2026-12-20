@@ -685,9 +685,13 @@ def test_a_replay_where_only_the_arm_with_the_entry_passes_is_helpful(
         text = copy.read_text(encoding="utf-8")
         seen.append(text)
         assert environment["COMMONS_FORK"] == "1"
-        assert json.loads(environment["COMMONS_REPLAY_SETTINGS"]) == {
-            "permissions": {"deny": ["mcp__commons"]}
-        }
+        settings = json.loads(environment["COMMONS_REPLAY_SETTINGS"])
+        command = f'cd {here} && python3 -c "{CHECK}"'
+        assert settings["permissions"]["allow"] == [
+            f"Bash({command})",
+            f"Bash(cd {here})",
+            f'Bash(python3 -c "{CHECK}")',
+        ]
         assert (here / "notes.txt").read_text(encoding="utf-8") == "tried eu-west\n"
         if str(entry_id) in text:
             (here / "settings.ini").write_text(FIXED, encoding="utf-8")
@@ -798,9 +802,58 @@ def test_the_command_says_when_replay_is_off(
 
 
 def test_the_session_text_is_quoted_never_a_shell_word() -> None:
-    environment = replay.arm_environment("s; rm -rf ~", ReplayConfig(max_turns=7), "claude-x-1")
+    environment = replay.arm_environment(
+        "s; rm -rf ~", ReplayConfig(max_turns=7), "claude-x-1", "make check"
+    )
     assert environment["COMMONS_REPLAY_SESSION"] == "s; rm -rf ~"
     assert environment["COMMONS_REPLAY_TURNS"] == "7"
     assert environment["COMMONS_REPLAY_MODEL"] == "claude-x-1"
-    chosen = replay.arm_environment("s", ReplayConfig(model="claude-y-2"), "claude-x-1")
+    chosen = replay.arm_environment("s", ReplayConfig(model="claude-y-2"), "claude-x-1", "c")
     assert chosen["COMMONS_REPLAY_MODEL"] == "claude-y-2"
+
+
+def test_an_arm_gets_file_tools_and_its_check_and_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The arm's whole command line and settings: no MCP server, no user settings, no web."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claude"
+    fake.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n\' "$a"; done\n', encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    config = ReplayConfig(max_turns=9)
+    environment = replay.arm_environment("s1", config, "claude-x-1", "cd /x && make t")
+
+    argv = replay.execute_arm(environment, str(tmp_path)).splitlines()
+
+    settings = json.loads(environment["COMMONS_REPLAY_SETTINGS"])
+    assert argv == [
+        "--resume=s1",
+        "--output-format=json",
+        "--permission-mode=acceptEdits",
+        "--max-turns=9",
+        "--strict-mcp-config",
+        '--mcp-config={"mcpServers": {}}',
+        "--setting-sources=",
+        f"--settings={environment['COMMONS_REPLAY_SETTINGS']}",
+        "--tools=Read,Glob,Grep,Edit,Write,Bash",
+        "--model=claude-x-1",
+        "-p",
+        "Continue the task you were working on.",
+    ]
+    assert settings == {
+        "permissions": {
+            "allow": ["Bash(cd /x && make t)", "Bash(cd /x)", "Bash(make t)"],
+            "deny": ["mcp__commons", "WebFetch", "WebSearch", "Task", "Agent"],
+            "disableBypassPermissionsMode": "disable",
+        },
+        "disableClaudeAiConnectors": True,
+        "sandbox": {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": False,
+        },
+    }
+    assert environment["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
