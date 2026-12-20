@@ -235,7 +235,11 @@ def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
 
     # Entry mode (MIT-983): the program, a subcommand, a keyed hash; no description or its hash.
     secret = reporter_key(database_url, task_id)
-    assert command_runs(database_url, task_id) == [
+    runs = command_runs(database_url, task_id)
+    words = [run.pop("description_words", None) for run in runs]  # keyed hashes (MIT-946)
+    assert words[0] == words[1]
+    assert (len(words[0]), words[2]) == (6, None)
+    assert runs == [
         {
             "key": hashed_key(secret, "pytest", "pytest tests/a.py"),
             "key_version": 2,

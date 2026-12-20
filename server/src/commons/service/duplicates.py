@@ -66,7 +66,7 @@ def merge(conn: Connection, duplicate: UUID, into: UUID) -> None:
             # Superseded first: a merged duplicate isn't a harmful rejection (decision 0028).
             lifecycle.mark_superseded(conn, duplicate, into)
             reviews.review(conn, ReviewRequest(duplicate, "reject", reason, "human"))
-        store.add_alias(conn, into, found["symptom"])
+        store.add_alias(conn, into, found["symptom"], duplicate)
 
 
 def keep_both(conn: Connection, first: UUID, second: UUID, reason: str = "distinct") -> None:

@@ -781,8 +781,14 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
         run["description_sha256"] = keyed_hash(INTENT, secret)
     else:
         run["key"] = f"npm run <args:{keyed_hash('npm run build', secret)[:16]}>"
-    assert command_runs(db, task_id) == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
-    assert [body["command_run"]["key"] for body in sent] == [run["key"]] * 2  # as it left
+    runs = command_runs(db, task_id)
+    words = [found.pop("description_words") for found in runs]  # keyed hashes (MIT-946)
+    assert words[0] == words[1]
+    runs_sent = [body["command_run"] for body in sent if body.get("command_run")]
+    assert runs_sent  # sent beside command_run, whose keys older servers check exactly
+    assert all("description_words" not in run for run in runs_sent)
+    assert runs == [{**run, "exit_code": 1}, {**run, "exit_code": 0}]
+    assert [run["key"] for run in runs_sent] == [run["key"]] * 2  # as it left
     rows = json.dumps(
         db.execute(
             "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'", (task_id,)

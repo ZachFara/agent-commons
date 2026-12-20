@@ -12,8 +12,9 @@ _INSERT = (
     "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
     "rank_position, score_at_retrieval, relevance, version_factor, outcome_score, "
     "excluded, revision, prompt_version_id, search_id, path, injected, template_version_id, "
-    "tokens_injected, error_signature_hash, check_event_id, pointed_by) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "tokens_injected, error_signature_hash, check_event_id, pointed_by, holdout_rate) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+    "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 
@@ -60,6 +61,7 @@ def record_retrievals(
                     None,
                     None,
                     None,
+                    None,
                 )
                 for rank, hit in enumerate(hits, start=1)
             ],
@@ -73,6 +75,7 @@ class Push:
     hit: SearchHit
     tokens: int  # what it adds (or would have added) to the agent's context
     injected: bool
+    holdout_rate: float | None  # the rate it was drawn at; None when no draw was made
     check_event_id: UUID | None = None  # the failed command run that cued it (MIT-953)
 
 
@@ -80,7 +83,10 @@ class Push:
 class Pushed:
     """What the push paths already did in a task, for the per-session limits."""
 
-    entries: frozenset[UUID]  # every entry a push path chose, injected or held out
+    # every entry a push path chose, injected or held out, and every entry `search` showed:
+    # pushing one the agent already has would also put a shown push's holdout check on the
+    # earlier search row's arm (MIT-958)
+    entries: frozenset[UUID]
     tokens: int  # tokens actually injected
     signatures: frozenset[str]  # error signatures the failure paths answered
 
@@ -114,6 +120,7 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
                     log.signature,
                     push.check_event_id,
                     None,
+                    push.holdout_rate,
                 )
                 for rank, push in enumerate(pushes, start=1)
             ],
@@ -121,15 +128,17 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
 
 
 def pushed_in_task(conn: Connection, task_id: UUID) -> Pushed:
-    """Return the entries the push paths chose in this task and the tokens they injected."""
+    """Return the entries already retrieved in this task and the tokens pushes injected."""
     rows = conn.execute(
-        "SELECT entry_id, injected, coalesce(tokens_injected, 0), error_signature_hash "
-        "FROM retrievals WHERE task_id = %s AND path = ANY(%s)",
-        (task_id, [*PUSH_PATHS, "fallback"]),
+        "SELECT entry_id, CASE WHEN injected AND path = ANY(%(paths)s) "
+        "THEN coalesce(tokens_injected, 0) ELSE 0 END, "
+        "CASE WHEN path = ANY(%(paths)s) THEN error_signature_hash END "
+        "FROM retrievals WHERE task_id = %(task)s",
+        {"task": task_id, "paths": [*PUSH_PATHS, "fallback"]},
     ).fetchall()
     return Pushed(
         entries=frozenset(entry for entry, *_ in rows),
-        tokens=sum(tokens for _, injected, tokens, _ in rows if injected),
+        tokens=sum(tokens for _, tokens, _ in rows),
         signatures=frozenset(signature for *_, signature in rows if signature is not None),
     )
 
@@ -195,5 +204,6 @@ def record_get(conn: Connection, get: Get, searcher: Searcher) -> None:
             None,
             None,
             get.pointed_by,
+            None,
         ),
     )

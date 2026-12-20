@@ -25,8 +25,10 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
+from commons.domain.event_rule import anchors_touched_at
 from commons.domain.injection import Cue
 from commons.domain.lockfiles import is_lockfile, parse_lockfile
+from commons.domain.matcher import description_words
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
     MAX_TOKENS,
@@ -54,7 +56,7 @@ from commons.privacy.error_signatures import error_signature
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
-from commons.service import agent_text, contributors, hooks, survival
+from commons.service import agent_text, capture, contributors, hooks, survival
 from commons.service.hooks import StopResult
 from commons.service.identity import (
     configured_capture,
@@ -75,6 +77,7 @@ from commons.service.local_state import (
     read_spool,
     save_frequencies,
     save_libraries,
+    session_salt,
 )
 from commons.store.connection import Connection
 from commons.store.task_events import TaskRetrieval
@@ -180,9 +183,14 @@ class LocalBackend:
             seen = hooks.TurnSeen(
                 cost=cost,
                 fixed_failing_command=fixed_failing_command is True,
-                capture=configured_capture(),
+                capture=configured_capture().for_session(session_id),
             )
             return hooks.finish_turn(conn, session_id, model, used, seen)
+
+    def fork_recoveries(self, task_id: UUID, session_id: str, cwd: str | None) -> None:
+        """Start a capture fork for the task's new recoveries, if the session's config says so."""
+        config = configured_capture().for_session(session_id)
+        capture.fork_at_stop(self._connection, task_id, cwd, config)
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
@@ -296,9 +304,7 @@ class RemoteBackend:
             body["doc_lookup"] = asdict(doc_lookup)
         # Servers from before MIT-942 never read the key; with no whole install key, no run.
         if command_run is not None and (secret := install_key()) is not None:
-            # Outside full_trace the key goes as a keyed hash, the description not at all.
-            mode = bound_privacy_mode(session_id)
-            body["command_run"] = shared_command_run(command_run, mode, secret)
+            body.update(_command_run_fields(session_id, command_run, secret))
         if agent is not None:
             body["agent_id"] = agent
         self._post("tool-use", body)
@@ -314,6 +320,8 @@ class RemoteBackend:
                 retrieved_at=datetime.fromisoformat(item["retrieved_at"]),
                 reported=item["reported"],
                 quoted_change=item.get("quoted_change"),  # absent from servers before MIT-962
+                anchors=item.get("anchors", []),  # absent from servers before MIT-959
+                shown_at=datetime.fromisoformat(item["shown_at"]) if item.get("shown_at") else None,
             )
             for item in items
         ]
@@ -346,6 +354,11 @@ class RemoteBackend:
                 for retrieval, seen in used.items()
                 if seen.quote_match is not None
             },
+            "anchors_at": {
+                str(retrieval): seen.anchors_at.isoformat() if seen.anchors_at else None
+                for retrieval, seen in used.items()
+                if seen.anchors_checked
+            },
             "cost": {
                 str(retrieval): {
                     "tokens_in": spent.tokens_in,
@@ -357,7 +370,8 @@ class RemoteBackend:
         }
         if fixed_failing_command is not None:
             body["fixed_failing_command"] = fixed_failing_command
-        body["capture"] = asdict(configured_capture())  # servers before MIT-945 ignore it
+        # Servers before MIT-945 ignore it; only a local store forks, so the server gets detection.
+        body["capture"] = configured_capture().for_session(session_id).detection()
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -451,6 +465,23 @@ class RemoteBackend:
         frequencies = ArtifactFrequencies(int(result["entries"]), dict(result["counts"]))
         save_frequencies(frequencies)
         return frequencies
+
+
+def _command_run_fields(
+    session_id: str, command_run: dict[str, object], secret: bytes
+) -> dict[str, object]:
+    """Return a command run's body fields as the session's privacy mode keeps them.
+
+    Outside full_trace the key goes as a keyed hash, the description not at all (MIT-983).
+    Older servers check command_run's keys exactly, so the description's word hashes go
+    beside it (MIT-946).
+    """
+    run = {k: v for k, v in command_run.items() if k != "description_words"}
+    mode = bound_privacy_mode(session_id)
+    fields: dict[str, object] = {"command_run": shared_command_run(run, mode, secret)}
+    if "description_words" in command_run:
+        fields["description_words"] = command_run["description_words"]
+    return fields
 
 
 def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
@@ -561,6 +592,9 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | N
         description = scrub(use.description)
         command_run["description_sha256"] = keyed_hash(description, secret)
         command_run["description"] = cut_words(description, MAX_COMMAND_LENGTH)
+        # keyed word hashes, in every mode: the matcher's description overlap (MIT-946)
+        words = description_words(use.description, session_salt(use.session_id))
+        command_run["description_words"] = words
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
     return test_run, command_run
@@ -739,6 +773,8 @@ def on_stop(
         if used[item.retrieval_id].used in {"yes", "partial"}
     }
     survival.remember(session_id, cwd, fixes)
+    if result is not None and isinstance(backend, LocalBackend):
+        backend.fork_recoveries(result.task_id, session_id, cwd)
     return result
 
 
@@ -748,9 +784,18 @@ TURN_END = "turn_end"
 def _observe(
     item: TaskRetrieval, records: list[dict[str, object]], frequencies: ArtifactFrequencies
 ) -> UseObservation:
-    """Whether the entry's fix was used and, if the agent quoted a change, whether it was made."""
+    """Observe what the agent did with the entry after it was retrieved.
+
+    Whether its fix was used, when its anchors were first touched after it was shown (model A)
+    and, if the agent quoted a change, whether it was made.
+    """
     evidence = _evidence(records, item.retrieved_at)
-    seen = observe_use(item.fix, evidence, frequencies)
+    shown = _evidence(records, item.shown_at) if item.shown_at else []
+    seen = replace(
+        observe_use(item.fix, evidence, frequencies),
+        anchors_at=anchors_touched_at(item.anchors, shown),
+        anchors_checked=True,
+    )
     if item.quoted_change is None:
         return seen
     return replace(seen, quote_match=quote_match(item.quoted_change, evidence))

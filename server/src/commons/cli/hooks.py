@@ -19,7 +19,7 @@ from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
 from commons.domain.survival import SurvivalVerdict
 from commons.privacy.redaction import scrub
-from commons.service import agent_text, hook_client, survival
+from commons.service import agent_text, capture, hook_client, survival
 from commons.service.hook_client import HookBackend, LocalBackend, RemoteBackend, remote_client
 from commons.service.hooks import StopResult
 from commons.service.identity import configured_injection, hosted_server, store_label
@@ -321,7 +321,9 @@ HANDLERS: dict[str, Callable[[Payload], HookOutput]] = {
 
 
 def run_hook(event: str, stdin: TextIO, stdout: TextIO) -> int:
-    """Handle one hook event from stdin. Always returns 0."""
+    """Handle one hook event from stdin. Always returns 0; in a capture fork, does nothing."""
+    if capture.in_fork():  # the fork must not record, inject or fork again (MIT-947)
+        return 0
     _log_to_state_dir()
     try:
         output = HANDLERS[event](_read_payload(stdin))

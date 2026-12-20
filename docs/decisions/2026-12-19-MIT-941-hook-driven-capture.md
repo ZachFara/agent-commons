@@ -49,3 +49,29 @@ reuses the parent's prompt cache in practice, whether a non-zero Bash exit fires
 PostToolUseFailure, and the two-week capture-only count of recoveries ("Curia and Commons
 Trigger Design" §5) that says whether a shared commons is viable or this stays personal memory.
 Revisit the thresholds once that count exists. Built in milestone M1 (Recovery capture).
+
+Results (MIT-947, 2026-12-20): step 3 is built (`service/capture.py`, off by default:
+`capture.trigger = fork`). Stop claims new recoveries within a daily budget and starts a
+detached `commons capture run <recovery id>`, which resumes the session with
+`--fork-session` and the capture prompt (`agent_text.CAPTURE_PROMPT`, prompt kind `capture`,
+recorded as `recoveries.capture_prompt_version_id`). The copy proposes under its own task id;
+its entries get `trigger_type = fork` (migration 0054), its cost and the recovery's
+difficulty, and the recovery becomes `captured`, `declined` or `failed`. Only a local store
+forks; hosted recoveries stay `pending`. Measured so far:
+- Cache: `--disallowedTools` changes the tool list and missed the parent's cache entirely
+  (Haiku, 18,508 tokens created, none read), while the same denials as settings permission
+  rules read all 18,508 from cache, so the fork denies edits and commands through
+  `--settings`. In the one eval smoke fork (Sonnet, `docs/eval/README.md`), 28,635 input
+  tokens came from cache and 28,974 were written, so about half; why is open.
+- Tools (MIT-995): the denylist left web, subagent and every other MCP server's tools open to a
+  prompt injection in the transcript, so the fork now runs deny by default (`capture.FORK_FLAGS`):
+  no built-in tools, only the commons server, no settings files, `dontAsk` with `search`,
+  `propose` and `report` allowed. That gives up the cache: forking a 21,210-token Haiku session
+  wrote 22,512 tokens to the cache and read 29,654 over three calls.
+- Cost: a fork's `total_cost_usd` and `modelUsage` include the parent session's, so only the
+  run's `usage` is recorded in `capture_cost`.
+- Behavior: in the smoke run the fork answered the checklist one line each and declined
+  because the agent had already proposed the same fix, which is the intended answer.
+- The written eval scenarios are solved at the first fix by current models, so no session
+  had two failed attempts; the eval's capture condition counts one fixed failure as a
+  recovery. The comparison with agent-driven `propose` on the multi-turn set is still to run.
