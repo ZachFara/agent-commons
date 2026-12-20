@@ -662,7 +662,7 @@ def test_entry_mode_keeps_internal_names_in_the_error_line_home(
     for outbound in (query, turn, str(symptom)):
         assert "acme" not in outbound.lower()
         assert "LedgerError" not in outbound
-    assert "version mismatch with numpy.core.multiarray" in query
+    assert "version mismatch with numpy" in query
 
 
 def test_entry_mode_terms_keep_plain_words_builtins_codes_and_public_names() -> None:
@@ -673,6 +673,18 @@ def test_entry_mode_terms_keep_plain_words_builtins_codes_and_public_names() -> 
     assert term_roots(terms) == {
         "typeerror", "foo", "e0432", "err-require-esm", "numpy", "acme-core"
     }  # fmt: skip
+
+
+def test_entry_mode_terms_keep_only_the_public_root_and_drop_hosts_and_custom_codes() -> None:
+    """Later parts of a public name, hostnames and custom ERR_ codes can name a company."""
+    terms = (
+        "failed in requests.acme_internal.billing calling numpy.corp.example.com: "
+        "ERR_ACME_BILLING ERR_REQUIRE_ESM from requests::Session at db.local localhost:5432"
+    )
+    kept = generalize_terms(terms, {"requests", "numpy"})
+    assert kept == "failed in requests calling ERR_REQUIRE_ESM from requests at"
+    for leaked in ("acme", "corp", "example", "billing", "local", "5432"):
+        assert leaked not in kept.lower()
 
 
 def test_a_hosted_lookup_is_never_shown_to_another_tenant(
