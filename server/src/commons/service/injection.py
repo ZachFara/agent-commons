@@ -42,6 +42,8 @@ from commons.store.task_events import (
 CANDIDATES = 10  # hits considered per cue, before the path's threshold and the limits
 _RECORD_CHARS = 60  # "helped 7 of 9 times on <library> <version>"
 _TITLE_CHARS = 80  # an entry's title in the SessionStart index: its symptom, clipped
+# An edit's path is untrusted: its suffixes all go to SQL, so keep their number and size bounded.
+MAX_EDIT_PATH_PARTS = 16
 
 
 @dataclass(frozen=True)
@@ -156,12 +158,12 @@ def _anchored(conn: Connection, cue: Cue) -> list[SearchHit]:
     An install's cue is its command key: entries anchored to that command, or to a package it
     installs (at the requested version). An edit's is the file's repo-relative path, matched
     against file anchors as any of its trailing parts: `alembic.ini` matches
-    `server/alembic.ini`.
+    `server/alembic.ini`. Only the last MAX_EDIT_PATH_PARTS parts count (MIT-998).
     """
     libraries = (cue.environment or {}).get("libraries")
     versions = dict(libraries) if isinstance(libraries, dict) else {}
     if cue.path == "edit":
-        parts = PurePosixPath(cue.query.strip()).parts
+        parts = PurePosixPath(cue.query.strip()).parts[-MAX_EDIT_PATH_PARTS:]
         files = ["/".join(parts[start:]) for start in range(len(parts))]
         return anchored_hits(conn, versions, files=files)
     planned = planned_install(cue.query)
