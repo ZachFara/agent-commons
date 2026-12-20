@@ -110,6 +110,8 @@ class ObservedRun:
     exit_code: int
     at: datetime
     client_at: datetime | None = None
+    failed_tests: frozenset[str] = frozenset()  # ids the output named failed (MIT-944)
+    passed_tests: frozenset[str] = frozenset()
 
 
 def merge_observation(existing: OutcomeRecord | None, run: ObservedRun | None) -> OutcomeRecord:
