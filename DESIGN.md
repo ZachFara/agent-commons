@@ -105,7 +105,7 @@ Rules in every mode:
 - Reporters are pseudonymous, never anonymous. Repo names, paths and writing style identify people.
 - A reporter consents for their own work only: full_trace drops to entry when the session touches code another author wrote.
 - Traces are never returned by search or exported by default. Server logs never hold queries or entry text. Searches, doc lookups and pushes are logged under the task's privacy mode (decision 0024); a push keeps its cue text only in full_trace.
-- An entry's environment is generalized when written to a shared store (language, tool and public libraries at major.minor, OS family; the fix's library exact; paths, hosts and internal packages dropped), and shown whole in hosted search, the hosted dashboard and exports only once `COMMONS_MIN_CONTRIBUTORS` (default 3) distinct reporters share it; otherwise as language and OS family (decision 2026-12-19-MIT-970).
+- An entry's environment is generalized when written to a shared store (language, tool and public libraries at major.minor, OS family; the fix's library exact; paths, hosts and internal packages dropped), and shown whole in hosted search, the hosted dashboard and exports only once `COMMONS_MIN_CONTRIBUTORS` (default 3) distinct trusted reporters (not suspended, a non-test key, at least 30 days old) share it in approved, live entries; otherwise as language and OS family. Only public languages are kept (decisions 2026-12-19-MIT-970, 2026-12-20-MIT-984).
 
 **Planned** (M5): private pools for companies; deletion of a contributor's or a company's entries, keeping outcomes only in anonymized aggregate.
 

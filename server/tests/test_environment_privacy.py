@@ -5,6 +5,7 @@ import json
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -14,6 +15,7 @@ from starlette.testclient import TestClient
 
 import factories
 from commons.cli.main import main
+from commons.domain.keys import KeyOptions
 from commons.mcp.server import build_server
 from commons.privacy.environment import (
     coarsen,
@@ -23,8 +25,9 @@ from commons.privacy.environment import (
     shown_environment,
 )
 from commons.service import environments
-from commons.service.keys import create_key
+from commons.service.keys import create_key, issue_key
 from commons.store.connection import Connection
+from commons.store.environments import reporters_per_environment
 from commons.store.reporters import upsert_reporter
 from commons.web.app import build_app
 from mcp_client import call
@@ -118,6 +121,21 @@ def test_an_uncommon_tool_is_dropped_even_alone() -> None:
     }
 
 
+def test_only_public_languages_are_kept() -> None:
+    assert generalize_environment({"language": "acmescript 2.1"}, PUBLIC) == {}
+    # Trailing text after a glued version, or a wide tool-style name, doesn't parse as a language.
+    assert generalize_environment({"language": "python3.12-acme"}, PUBLIC) == {}
+    assert generalize_environment({"language": "acme.lang 1.0"}, PUBLIC) == {}
+    assert generalize_environment({"language": "python 3.12 acme-fork"}, PUBLIC) == {
+        "language": "python 3.12"
+    }
+    assert generalize_environment({"language": "TypeScript 5.4"}, PUBLIC) == {
+        "language": "typescript 5.4"
+    }
+    # The coarse view, also shown for entries stored before generalization, has the same gate.
+    assert coarsen({"language": "acmescript 2.1", "os": "linux"}) == {"os": "linux"}
+
+
 def test_fix_library_is_the_one_named_first_in_the_fix() -> None:
     names = ["numpy", "jinja2", "markupsafe"]
     assert fix_library("Pin MarkupSafe below 2.1; jinja2 3.0 needs it.", names) == "markupsafe"
@@ -150,8 +168,17 @@ def unique_env(library: str = "") -> dict[str, object]:
     }
 
 
-def reporters(db: psycopg.Connection, count: int) -> list[uuid.UUID]:
-    return [upsert_reporter(db, f"k-{uuid.uuid4().hex[:8]}", "entry") for _ in range(count)]
+def reporters(
+    db: psycopg.Connection, count: int, *, test: bool = False, age: timedelta = timedelta(days=60)
+) -> list[uuid.UUID]:
+    """Reporters with a track record by default: an agent key (or only a test key) and `age`."""
+    made = []
+    for _ in range(count):
+        pseudonym = f"k-{uuid.uuid4().hex[:8]}"
+        made.append(upsert_reporter(db, pseudonym, "entry"))
+        issue_key(db, pseudonym, "agent", KeyOptions(test=test))
+    db.execute("UPDATE reporters SET created_at = now() - %s WHERE id = ANY(%s)", (age, made))
+    return made
 
 
 def test_reporters_are_counted_per_environment(db: psycopg.Connection) -> None:
@@ -166,6 +193,31 @@ def test_reporters_are_counted_per_environment(db: psycopg.Connection) -> None:
         {"language": "python"},
         {"language": "python"},
     ]
+
+
+def test_junk_entries_from_fresh_keys_dont_raise_the_count(db: psycopg.Connection) -> None:
+    env = unique_env()
+    first, second = reporters(db, 2)
+    for who in (first, second):
+        factories.entry(db, who, environment=env)
+    fresh = reporters(db, 3, age=timedelta(days=1))
+    test_only = reporters(db, 1, test=True)
+    suspended = reporters(db, 1)
+    db.execute("UPDATE reporters SET suspended_at = now() WHERE id = %s", (suspended[0],))
+    for who in [*fresh, *test_only, *suspended]:
+        factories.entry(db, who, environment=env)
+    # A trusted reporter's entries that aren't approved and live don't count either.
+    [third] = reporters(db, 1)
+    for status in ("pending", "rejected", "retired"):
+        factories.entry(db, third, environment=env, status=status)
+    successor = factories.entry(db, first)
+    factories.entry(db, third, environment=env, superseded_by=successor)
+    gone = datetime.now(UTC)
+    factories.entry(db, third, environment=env, deleted_at=gone, symptom="", cause="", fix="")
+    assert reporters_per_environment(db, [env], timedelta(days=30)) == [2]
+    assert environments.shown(db, [env]) == [{"language": "python"}]
+    factories.entry(db, third, environment=env)
+    assert environments.shown(db, [env]) == [env]
 
 
 @pytest.fixture

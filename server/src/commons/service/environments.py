@@ -33,6 +33,8 @@ from commons.store.environments import (
 PYPI_TOP = "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json"
 NPM_TOP = "https://raw.githubusercontent.com/wooorm/npm-high-impact/main/lib/top.js"
 REFRESH_AFTER = timedelta(hours=24)
+# A reporter counts toward k only once this old (decision 2026-12-20-MIT-984).
+MIN_REPORTER_AGE = timedelta(days=30)
 _QUOTED = re.compile(r"'([^']+)'")
 
 
@@ -73,9 +75,9 @@ def for_sharing(conn: Connection, proposal: Proposal) -> Proposal:
 
 
 def shown(conn: Connection, environments: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Return each environment as it may be shown: whole once k reporters share it, else coarser."""
+    """Return each environment as it may be shown: whole once k trusted reporters share it."""
     k = min_contributors()
-    counts = reporters_per_environment(conn, environments)
+    counts = reporters_per_environment(conn, environments, MIN_REPORTER_AGE)
     return [shown_environment(env, n, k) for env, n in zip(environments, counts, strict=True)]
 
 
