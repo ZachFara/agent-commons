@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from commons.domain.injection import PUSH_PATHS, PullPath, PushPath
@@ -89,7 +90,7 @@ class PushLog:
     """Where a push path's retrievals rows go and what they share."""
 
     task_id: UUID
-    path: PushPath
+    path: PushPath | Literal["fallback"]  # the fallback on a miss shares the push limits
     # the redacted cue in full_trace, else None: a push's cue is local session text (a
     # command's output, a prompt), kept only where traces are shared (DESIGN.md §6)
     query: str | None
@@ -124,7 +125,7 @@ def pushed_in_task(conn: Connection, task_id: UUID) -> Pushed:
     rows = conn.execute(
         "SELECT entry_id, injected, coalesce(tokens_injected, 0), error_signature_hash "
         "FROM retrievals WHERE task_id = %s AND path = ANY(%s)",
-        (task_id, list(PUSH_PATHS)),
+        (task_id, [*PUSH_PATHS, "fallback"]),
     ).fetchall()
     return Pushed(
         entries=frozenset(entry for entry, *_ in rows),

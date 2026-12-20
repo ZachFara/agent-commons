@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from commons.ranking.reliability import reliability
 from commons.ranking.score import score
+from commons.service.fallback import promote
 from commons.service.trust import confirm_by_outcomes, update_trust_levels
 from commons.store.connection import Connection
 from commons.store.ranking import (
@@ -30,6 +31,7 @@ def rank(conn: Connection) -> int:
         set_reliabilities(conn, {reporter: reliability(p) for reporter, p in pairs.items()})
         update_trust_levels(conn)
         confirm_by_outcomes(conn)
+        promote(conn)  # fallback entries that earned a review (MIT-966)
         samples = outcome_samples(conn)
         stats = entry_stats(conn)
         for entry_id, retrievals_30d, used_rate in stats:

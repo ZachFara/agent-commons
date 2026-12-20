@@ -104,6 +104,29 @@ names are sent. Against a hosted server a push that takes over 1.5 seconds is sk
 agent never waits on it; `~/.local/state/agent-commons/injection-timeouts.json` counts the
 skips per path.
 
+When a failure matches no entry, the hook can ask outside instead (decision
+`2026-12-20-MIT-966-fallback-router`): runtime, build and environment errors go to the
+package's GitHub issues and release notes, and API errors to Context7 docs if you switch that
+on. A cheap model (`claude-haiku-5-5`) summarizes the answer, and the agent sees the summary,
+labeled as unverified outside info, with a link. It needs `ANTHROPIC_API_KEY` in the hook's
+environment and is off without it; `GH_TOKEN` or `GITHUB_TOKEN`, if set, lifts GitHub's limit of
+10 unauthenticated searches a minute. What leaves the machine is the package name and the
+error's last line with paths and numbers taken out. Set it in the `fallback` object:
+
+```json
+"fallback": {
+  "enabled": true,
+  "context7": false,
+  "promote_helpful": 3,
+  "promote_reporters": 2
+}
+```
+
+`context7` costs money, so it is off. A summary stays out of search and out of the review queue
+until `promote_helpful` helpful verdicts from `promote_reporters` reporters send it to review.
+`commons fallback "<error text>"` previews the lookup without storing anything, and
+`commons fallback-sources` shows how each kind of source has done.
+
 ## 5. Agent instructions
 
 Nothing to do. The `commons` server sends its own instructions (search first, propose on

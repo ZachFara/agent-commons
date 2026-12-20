@@ -23,12 +23,13 @@ filled in later never make a new version (decision `2026-11-07-MIT-566-prompt-ve
 | `hooks` | what the installed hook client shows: SessionStart, Stop reminder, start line, nudge | `tasks.hook_prompt_version_id` |
 | `capture` | capture fork prompt and checklist | `entries.capture_config.capture_prompt_version` and `checklist_version` (`MIT-947`, `MIT-948`) |
 | `injection` | the template each push path renders entries into | `retrievals.template_version_id` (`MIT-950`) |
-| `fallback` | the summarizer prompt over outside text | the fallback entry it wrote (`MIT-966`) |
+| `fallback` | the summarizer prompt over outside text | `entries.prompt_version_id` of the fallback entry it wrote (`MIT-966`) |
 | `judge` | an LLM judge's prompt | the verdict's `model_version` (`MIT-957`, `MIT-962`) |
 
-`retrievals.template_version_id` arrived with `MIT-950`, which writes `injection` versions. The
-`capture`, `fallback` and `judge` columns arrive with the tickets that build those surfaces;
-until then nothing writes those kinds.
+`retrievals.template_version_id` arrived with `MIT-950`, which writes `injection` versions;
+`MIT-966` writes `fallback` versions on the entries its summarizer writes. The `capture` and
+`judge` columns arrive with the tickets that build those surfaces; until then nothing writes
+those kinds.
 
 ## Read by the working agent (built)
 
@@ -45,9 +46,10 @@ until then nothing writes those kinds.
 | Session feedback line (off) | `session_feedback` in `service/contributors.py` | Us plus counts | Working agent, in SessionStart | Low | `server` (`session_feedback` marker) | `test_switched_on_extras_are_part_of_the_version_and_its_label` |
 | SessionStart context | `agent_text.SESSION_START`, `agent_text.START_LINE`, `agent_text.START_LINES`, `agent_text.STORE_LINE`, `agent_text._STORE_START_LINE` | Us | Working agent, once per session | Always in context | `hooks` | `hook_texts.json`; `test_hook_texts.py` |
 | Stop reminder and nudge | `agent_text.REPORT_REMINDER`, `agent_text.NUDGE`; released pairs `agent_text.RELEASED_HOOK_TEXTS` | Us | Working agent, as a Stop block | An order at the end of a task | `hooks` | `hook_texts.json`; `test_hook_texts.py` |
-| Pushed entries (the framework every push path renders through) | `agent_text.INJECTION_ENTRY`, `agent_text.INJECTION_WARNING` (at most `agent_text.MAX_INJECTED_ENTRY` characters an entry) | Us plus other agents (symptom, cause, fix) | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` (`retrievals.template_version_id`) | `test_injection.py`: the untrusted label survives clipping, risky entries render only as warnings |
+| Pushed entries (the framework every push path renders through) | `agent_text.INJECTION_ENTRY`, `agent_text.INJECTION_WARNING` (at most `agent_text.MAX_INJECTED_ENTRY` characters an entry), `agent_text.FALLBACK_INJECTION` (a fallback summary, labeled as unverified outside info) | Us plus other agents (symptom, cause, fix) | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` (`retrievals.template_version_id`) | `test_injection.py`: the untrusted label survives clipping, risky entries render only as warnings |
 | Entry pointers: the SessionStart index, the Stop pointer | `agent_text.SESSION_INDEX`, `agent_text.SESSION_INDEX_ITEM` (titles are symptoms clipped to 80 characters), `agent_text.STOP_POINTER` (ids only); the prompt path and the re-injection after a compaction render through the pushed-entry templates above | Us plus other agents (titles) | Working agent, in SessionStart and as a Stop block | **Highest** for titles: third-party text at session start | `injection` (`retrievals.template_version_id`) | `test_push_paths.py`: rendering per path, every red-team case keeps the untrusted label after the content on one line |
 | Skill | `client/plugin/skills/agent-commons/SKILL.md` | Us | Working agent, by its description | Wording decides whether it triggers | none yet: the server never sees the plugin; eval ledger lines say only `"skill": true` | `test_eval_skill.py`; `test_no_example_names_a_scenarios_cause`; `test_pull_paths.py` (it shows the injection frame) |
+| Fallback summarizer (MIT-966) | `agent_text.FALLBACK_SUMMARIZER` (system prompt), `agent_text.FALLBACK_REQUEST` and `agent_text.FALLBACK_SOURCE` (the user turn: the error line and each outside source, fenced) | Us, over GitHub issues, release notes and Context7 docs | A cheap model (`service/fallback.py` `SUMMARIZER_MODEL`); its summary then reaches the working agent through `FALLBACK_INJECTION` | Reads untrusted outside text that could steer it | `fallback` (`entries.prompt_version_id`) | `test_fallback.py`: every `injection_cases.json` case planted in an issue stays inside its fence, and a summary repeating it is never stored or shown; answers with links, copied runs of 8 words or no source are dropped |
 | `commons-researcher` subagent, `/commons` command | `client/plugin/agents/commons-researcher.md`, `client/plugin/commands/commons.md` | Us | A subagent the main agent delegates to; the agent when a person runs `/commons` | The subagent's prompt drives its whole behavior | none, like the skill: plugin text the server never sees. The subagent's retrievals carry `path = subagent` | `test_pull_paths.py` (layout, read-only tools, the marker); left out of eval skill sessions |
 | Opt-in CLAUDE.md block | `agent_text.CLAUDE_MD_LINE` between `agent_text.CLAUDE_MD_MARKERS`, written by `commons install-hooks --claude-md` | Us | Working agent, always in context | Always in context | none: the client doesn't report whether it is installed | `test_pull_paths.py`: idempotent install and remove, other content untouched |
 
@@ -62,7 +64,6 @@ tests in the last column.
 | Capture fork prompt and yes/no checklist | `MIT-947` | Us | The forked session | Models over-approve; decides what enters Commons; the session it reads holds tool output | `capture` | labeled checklist cases; rendering snapshot; red-team cases in the episode |
 | Contribution drafting template, correction-entry prompt | `MIT-947`, `MIT-966` | Us | The forked session | Decides what is stored and how findable it is | `capture` | rendering snapshot |
 | Injection templates, one per push path (failure, test output, install, edit) | `MIT-951`, `MIT-952` | Us plus contribution content | Working agent, next to a tool result | **Highest**: framing decides whether an entry reads as data or as an order | `injection` | rendering snapshot per path; every red-team case; the untrusted label after the content |
-| Fallback summarizer prompt and its injected summary | `MIT-966` | Us, over GitHub issues, changelogs, docs | A cheap model, then the working agent | Reads untrusted outside text that could steer it | `fallback` | red-team cases planted in issue text; output never quotes the source |
 | LLM judge prompt (model G) | `MIT-962` | Us over a session excerpt | A judge model | A model judging text meant to fool models; self-preference | `judge` | rendering with the author model hidden; red-team cases in the excerpt |
 | Verifiable self-report schema text (model E) | `MIT-962` | Us | Working agent, in `report`'s schema | Self-report bias; only answers checkable against the diff count | `server` (`report`'s description and schema) | quote verification tests |
 

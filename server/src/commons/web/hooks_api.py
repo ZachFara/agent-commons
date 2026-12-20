@@ -57,7 +57,7 @@ from commons.privacy.error_signatures import (
 )
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, fallback, hooks, imports
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
@@ -473,6 +473,8 @@ def _inject(conn: Connection, body: Body) -> Body:
     # The client's settings may only tighten the server's defaults, never loosen them.
     config = stricter(injection_config(body.get("injection")), InjectionConfig())
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
+        injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}
     return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
