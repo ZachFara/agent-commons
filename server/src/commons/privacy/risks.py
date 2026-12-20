@@ -117,19 +117,13 @@ def scan_proposal(proposal: Proposal) -> tuple[Proposal, dict[str, object]]:
     cleaned: dict[str, str | None] = {}
     for field in _SCANNED:
         value = getattr(proposal, field)
-        if value is None:
-            cleaned[field] = None
-            continue
-        text, invisible = strip_invisible(value)
-        cleaned[field] = text
-        if invisible:
-            counts[f"{field}:invisible_unicode"] += invisible
-        for kind, count in scan_text(text).items():
-            counts[f"{field}:{kind}"] += count
+        cleaned[field] = None if value is None else _scan_text(value, counts, field)
     environment = _scan_values(proposal.environment, counts)
+    failed = tuple(_scan_text(a, counts, "failed_approaches") for a in proposal.failed_approaches)
     stripped = replace(
         proposal,
         environment=environment,
+        failed_approaches=failed,
         symptom=cleaned["symptom"] or "",
         cause=cleaned["cause"] or "",
         fix=cleaned["fix"] or "",
@@ -142,6 +136,16 @@ def scan_proposal(proposal: Proposal) -> tuple[Proposal, dict[str, object]]:
     return stripped, {"scanned": True, "findings": findings}
 
 
+def _scan_text(value: str, counts: Counter[str], field: str) -> str:
+    """Strip invisible characters from one text and count its risks under `field`."""
+    text, invisible = strip_invisible(value)
+    if invisible:
+        counts[f"{field}:invisible_unicode"] += invisible
+    for kind, count in scan_text(text).items():
+        counts[f"{field}:{kind}"] += count
+    return text
+
+
 def _scan_values(environment: dict[str, object], counts: Counter[str]) -> dict[str, object]:
     """Strip and scan every string in the environment (search returns it to agents too)."""
     return {key: _scan_value(value, counts) for key, value in environment.items()}
@@ -149,12 +153,7 @@ def _scan_values(environment: dict[str, object], counts: Counter[str]) -> dict[s
 
 def _scan_value(value: object, counts: Counter[str]) -> object:
     if isinstance(value, str):
-        text, invisible = strip_invisible(value)
-        if invisible:
-            counts["environment:invisible_unicode"] += invisible
-        for kind, count in scan_text(text).items():
-            counts[f"environment:{kind}"] += count
-        return text
+        return _scan_text(value, counts, "environment")
     if isinstance(value, dict):
         return {key: _scan_value(item, counts) for key, item in value.items()}
     if isinstance(value, list):

@@ -151,6 +151,11 @@ class Dashboard:
         )
         return self._render(request, "prompts.html", "prompts", data)
 
+    async def paths(self, request: Request) -> Response:
+        """Render per querying path what it fired, cost and earned over 30 days (MIT-955)."""
+        data = await self._load(lambda conn: {"paths": insights.path_report(conn)})
+        return self._render(request, "paths.html", "paths", data)
+
     async def mine(self, request: Request) -> Response:
         """Render the caller's own entries and what happened to them (decision 0035)."""
         data = await self._load(
@@ -591,6 +596,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
         ("/activity", pages.activity, "GET", "admin"),
         ("/searches", pages.searches, "GET", "admin"),
         ("/prompts", pages.prompts, "GET", "admin"),
+        ("/paths", pages.paths, "GET", "admin"),
         ("/people", pages.people, "GET", "admin"),
         ("/entries/{entry_id:uuid}/review", pages.review, "POST", "review"),
         ("/keys", pages.create_key, "POST", "admin"),

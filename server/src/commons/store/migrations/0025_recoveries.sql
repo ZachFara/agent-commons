@@ -6,7 +6,7 @@
 -- session's recoveries never leave the machine.
 
 -- A user prompt starts a new segment of the task: attempts never span two prompts.
-ALTER TYPE task_event_kind ADD VALUE 'prompt';
+ALTER TYPE task_event_kind ADD VALUE IF NOT EXISTS 'prompt';
 
 CREATE TYPE recovery_check_kind AS ENUM ('test', 'command');
 -- How the failing and passing runs were matched to the same check, most reliable first.

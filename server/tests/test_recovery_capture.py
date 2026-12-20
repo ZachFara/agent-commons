@@ -133,7 +133,7 @@ def test_a_user_prompt_splits_the_attempts(local: LocalBackend, db: psycopg.Conn
     task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
     hook_client.on_tool_use(local, bash(session, "pytest", 1))
     hook_client.on_tool_use(local, edit(session, "first try"))
-    local.prompt(session)
+    hook_client.on_prompt(local, session, "try another way")
     hook_client.on_tool_use(local, bash(session, "pytest", 1))
     hook_client.on_tool_use(local, edit(session, "second try"))
     hook_client.on_tool_use(local, bash(session, "pytest", 0))
@@ -182,7 +182,9 @@ def test_the_user_prompt_hook_marks_the_prompt_and_reads_no_text(
             "WHERE t.session_id = %s",
             (session,),
         ).fetchall()
-    assert rows == [("prompt", {})]
+    assert [kind for kind, _ in rows] == ["prompt"]
+    assert sorted(rows[0][1]) == ["at", "prompt_sha256"]
+    assert "refund" not in json.dumps(rows)
 
 
 @pytest.fixture
@@ -217,7 +219,7 @@ def test_a_subagents_recovery_over_http(app: Starlette, db: psycopg.Connection) 
     task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
     fail_twice_then_pass(backend, session, agent="a1b2c3")
     hook_client.on_tool_use(backend, bash(session, "pytest tests/test_billing.py", 0))
-    backend.prompt(session)
+    hook_client.on_prompt(backend, session, "next task")
     hook_client.on_stop(backend, session, None)
 
     [found] = recoveries(db, task_id)
@@ -248,7 +250,6 @@ def test_the_server_checks_what_the_client_sends(app: Starlette, db: psycopg.Con
 
     assert client.post("/api/hooks/tool-use", json=bad_agent).status_code == 400
     assert client.post("/api/hooks/stop", json=bad_capture).status_code == 400
-    assert client.post("/api/hooks/prompt", json={"session_id": session}).status_code == 200
 
 
 def test_a_test_keys_recoveries_are_kept_out_of_the_counts(

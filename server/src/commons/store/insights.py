@@ -6,6 +6,7 @@ from uuid import UUID
 from psycopg import sql
 from psycopg.rows import dict_row
 
+from commons.domain.injection import PUSH_PATHS
 from commons.domain.outcomes import SUCCESS_OUTCOMES
 from commons.store.connection import Connection
 from commons.store.entries import WRITTEN_HERE
@@ -740,6 +741,53 @@ ORDER BY first_seen, v.hash
 def hook_prompt_versions(conn: Connection) -> list[Row]:
     """Tasks and distinct reporters per hook version, oldest first."""
     return _rows(conn, _HOOK_PROMPT_VERSIONS, {})
+
+
+# Every value of the retrievals `path` check (migration 0030), in the report's order.
+QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
+
+# Per querying path over 30 days (MIT-955). A firing is one task's rows written in one
+# transaction (one search, or one push). Verdicts count only credited attribution models.
+# Net tokens saved: the mean task cost after a held-out retrieval minus the mean after an
+# injected one, times the injected retrievals with a cost; NULL until both sides have one.
+# The task cost already includes the injected text, so this is net of tokens_injected.
+_PATH_REPORT = """
+WITH r AS (
+    SELECT * FROM counted_retrievals WHERE created_at > now() - interval '30 days'
+), fired AS (
+    SELECT path, count(DISTINCT (task_id, created_at)) AS fired,
+           count(*) FILTER (WHERE injected) AS injected,
+           count(*) FILTER (WHERE NOT injected) AS held_out,
+           coalesce(sum(tokens_injected) FILTER (WHERE injected), 0) AS tokens_injected
+    FROM r GROUP BY path
+), verdicts AS (
+    SELECT r.path, count(*) FILTER (WHERE v.result = 'helpful') AS helpful,
+           count(*) FILTER (WHERE v.result = 'harmful') AS harmful,
+           count(*) FILTER (WHERE v.result = 'ignored') AS ignored
+    FROM r JOIN counted_attribution_verdicts v ON v.retrieval_id = r.id
+    WHERE v.used_for_credit GROUP BY r.path
+), costs AS (
+    SELECT r.path, round(
+        (avg(o.tokens_in + o.tokens_out) FILTER (WHERE NOT r.injected)
+         - avg(o.tokens_in + o.tokens_out) FILTER (WHERE r.injected))
+        * count(*) FILTER (WHERE r.injected)
+    )::bigint AS net_tokens
+    FROM r JOIN counted_outcomes o ON o.retrieval_id = r.id
+    WHERE o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL GROUP BY r.path
+)
+SELECT p.path, coalesce(f.fired, 0) AS fired, coalesce(f.injected, 0) AS injected,
+       coalesce(f.held_out, 0) AS held_out, coalesce(f.tokens_injected, 0) AS tokens_injected,
+       coalesce(v.helpful, 0) AS helpful, coalesce(v.harmful, 0) AS harmful,
+       coalesce(v.ignored, 0) AS ignored, c.net_tokens
+FROM unnest(%(paths)s::text[]) WITH ORDINALITY AS p (path, n)
+LEFT JOIN fired f USING (path) LEFT JOIN verdicts v USING (path) LEFT JOIN costs c USING (path)
+ORDER BY p.n
+"""
+
+
+def path_report(conn: Connection) -> list[Row]:
+    """Per querying path over 30 days: fired, injected, held out, tokens, verdicts, net tokens."""
+    return _rows(conn, _PATH_REPORT, {"paths": list(QUERYING_PATHS)})
 
 
 def _rows(conn: Connection, query: str | sql.Composed, params: dict[str, Any]) -> list[Row]:

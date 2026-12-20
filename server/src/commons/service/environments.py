@@ -10,7 +10,7 @@ import httpx2
 
 from commons.domain.entries import Proposal, validate_proposal
 from commons.domain.errors import InvalidInputError
-from commons.domain.search import SearchHit
+from commons.domain.search import SearchHit, SearchRequest
 from commons.privacy.environment import (
     DEFAULT_MIN_CONTRIBUTORS,
     family_version,
@@ -28,11 +28,14 @@ from commons.store.environments import (
     replace_packages,
     reporters_per_environment,
 )
+from commons.store.search import CANDIDATES, find_entries
 
 # The registries' most-downloaded packages: PyPI's top 15,000 and npm's high-impact list.
 PYPI_TOP = "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json"
 NPM_TOP = "https://raw.githubusercontent.com/wooorm/npm-high-impact/main/lib/top.js"
 REFRESH_AFTER = timedelta(hours=24)
+# A reporter counts toward k only once this old (decision 2026-12-20-MIT-984).
+MIN_REPORTER_AGE = timedelta(days=30)
 _QUOTED = re.compile(r"'([^']+)'")
 
 
@@ -73,18 +76,38 @@ def for_sharing(conn: Connection, proposal: Proposal) -> Proposal:
 
 
 def shown(conn: Connection, environments: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Return each environment as it may be shown: whole once k reporters share it, else coarser."""
+    """Return each environment as it may be shown: whole once k trusted reporters share it."""
     k = min_contributors()
-    counts = reporters_per_environment(conn, environments)
+    counts = reporters_per_environment(conn, environments, MIN_REPORTER_AGE)
     return [shown_environment(env, n, k) for env, n in zip(environments, counts, strict=True)]
 
 
+def find_shared(conn: Connection, request: SearchRequest) -> list[SearchHit]:
+    """Find entries as `find_entries` does, under the minimum-contributors rule when hosted.
+
+    A hosted store ranks every candidate against the environment it may show before cutting
+    to the limit, so neither a hit's score nor whether it made the cut reveals a coarsened
+    environment's versions (MIT-984).
+    """
+    if not is_hosted():
+        return find_entries(conn, request)
+    hits = shared_hits(conn, find_entries(conn, replace(request, limit=CANDIDATES)))
+    return hits[: request.limit]
+
+
 def shared_hits(conn: Connection, hits: list[SearchHit]) -> list[SearchHit]:
-    """Apply the minimum-contributors rule to search results from a shared store."""
+    """Apply the minimum-contributors rule to search results from a shared store, best first."""
     if not is_hosted() or not hits:
         return hits
     environments = shown(conn, [hit.environment for hit in hits])
-    return [replace(hit, environment=env) for hit, env in zip(hits, environments, strict=True)]
+    # A coarsened environment has no libraries, so its version factor against any query is 1.0.
+    hits = [
+        replace(hit, environment=env)
+        if env == hit.environment
+        else replace(hit, environment=env, version_factor=1.0)
+        for hit, env in zip(hits, environments, strict=True)
+    ]
+    return sorted(hits, key=lambda hit: hit.score, reverse=True)
 
 
 def export_entries(conn: Connection) -> list[dict[str, object]]:

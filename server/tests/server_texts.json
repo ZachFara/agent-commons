@@ -10,7 +10,8 @@
       "domains": "1-16 topic tags, e.g. ['python', 'packaging'].",
       "task_id": "The current task id.",
       "repro": "Minimal failing case that passes with the fix.",
-      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown."
+      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown.",
+      "failed_approaches": "Optional. Fixes you tried that did not work."
     }
   },
   "tool/search": {
@@ -20,7 +21,8 @@
       "task_id": "The current task id.",
       "environment": "Optional. environment.language (e.g. 'python 3.12') filters.",
       "limit": "Results to return, 1-20.",
-      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown."
+      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown.",
+      "via": "Omit. Only the commons-researcher subagent passes 'subagent'."
     }
   },
   "tool/report": {
@@ -55,6 +57,15 @@
   "tool/status": {
     "description": "Store statistics: entries by status, 30-day activity, top entries by success rate.",
     "arguments": {}
+  },
+  "tool/commons_get": {
+    "description": "Return one entry in full by its id, such as the id in a pushed \"Commons C-...\" line.\n\nGives its symptom, environment, cause, fix, repro and how it has held up.",
+    "arguments": {
+      "entry_id": "The entry's id.",
+      "task_id": "The current task id.",
+      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown.",
+      "via": "Omit. Only the commons-researcher subagent passes 'subagent'."
+    }
   },
   "prompt/record": {
     "description": "Review this session and record what to share.",

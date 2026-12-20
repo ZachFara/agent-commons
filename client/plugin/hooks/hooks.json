@@ -41,7 +41,7 @@
           {
             "type": "command",
             "command": "\"commons\" hook user-prompt-submit",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       }

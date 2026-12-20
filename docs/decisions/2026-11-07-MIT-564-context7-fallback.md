@@ -1,6 +1,16 @@
 # Context7 lookups and the fallback question
-Status: Proposed
+Status: Partly superseded by `2026-12-20-MIT-966-fallback-router.md`
 Date: 2026-11-07
+
+Status update (2026-12-20, MIT-966): Zach decided against relying on Context7 (its API costs
+money, and it covers API errors, not the bugs and environment problems Commons mostly stores).
+The fallback is now built from the hook, not offered to the agent: item 8 is answered by the
+fallback router, which sends runtime, build and environment errors to GitHub issues and release
+notes, and API errors to Context7 only when `fallback.context7` is on (default off). Item 2 is
+kept: no outside text is stored, only a model's summary in its own words plus a link. Item 4 is
+answered by randomizing the fallback with the injection holdout, which avoids the selection
+effect without hiding Commons results. Item 1 stands: the doc-lookup pointers are unchanged.
+Items 3, 5, 6 and 7 stay open as written here.
 
 Context: An empty Commons gives agents nothing. A new store has no entries, so every search is
 a miss. Agents already consult Context7 for

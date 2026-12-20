@@ -106,12 +106,15 @@ def record_tool_use(
             add_task_event(conn, task_id, "command_run", command_run)
 
 
-def record_prompt(conn: Connection, session_id: str) -> None:
-    """Mark that the user sent a prompt: attempts at a check never span one (MIT-945)."""
+def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
+    """Record a submitted prompt (its hash and time) as a task-segment boundary (MIT-953).
+
+    The prompt's text never reaches a task event, in any privacy mode.
+    """
     with conn.transaction():
         task_id = task_for_session(conn, session_id, current_reporter(conn))
         if task_id is not None:
-            add_task_event(conn, task_id, "prompt", {})
+            add_task_event(conn, task_id, "prompt", prompt)
 
 
 def retrievals_to_judge(conn: Connection, session_id: str) -> list[TaskRetrieval]:
@@ -218,7 +221,8 @@ def finish_turn(
             save_recoveries(conn, task_id, found, excluded=test_traffic())
     return StopResult(
         task_id,
-        [item.entry_id for item in retrieved if not item.reported],
+        # an entry only pointed at was never seen, so there is nothing to report on it
+        [item.entry_id for item in retrieved if not item.reported and not item.pointer_only],
         fixed_failing_tests=fixed_failing_tests(runs),
         fixed_test_ids=fixed_test_ids(runs),
         searched=bool(retrieved),

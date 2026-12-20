@@ -28,7 +28,13 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
-from commons.domain.injection import Cue, injection_config, push_path
+from commons.domain.injection import (
+    Cue,
+    InjectionConfig,
+    injection_config,
+    push_path,
+    stricter,
+)
 from commons.domain.keys import KeyHolder
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -52,7 +58,7 @@ from commons.privacy.error_signatures import (
 )
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, fallback, hooks, imports
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
@@ -67,6 +73,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
 MAX_TEST_IDS = 1000
 MAX_TEST_ID_LENGTH = 1000
+# An inject cue: a 4,000-character output tail plus its command; Postgres parses it per push.
+MAX_QUERY_LENGTH = 8000
 _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
@@ -79,13 +87,13 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "ping": lambda _conn, _body: {},  # answered with the key's scope
         "session-start": _session_start,
         "tool-use": _tool_use,
-        "prompt": _prompt,
         "retrievals": _retrievals,
         "stop": _stop,
         "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
         "inject": _inject,
+        "prompt": _prompt,
         "mine": _mine,
         "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
@@ -219,11 +227,6 @@ def _session_start(conn: Connection, body: Body) -> Body:
     # The client sends a doc lookup's query only in full_trace; this tells it the mode.
     mode = privacy_mode(conn, current_reporter(conn), task_id)
     return {"task_id": str(task_id), "privacy_mode": mode}
-
-
-def _prompt(conn: Connection, body: Body) -> Body:
-    hooks.record_prompt(conn, _session_id(body))
-    return {}
 
 
 def _tool_use(conn: Connection, body: Body) -> Body:
@@ -457,17 +460,47 @@ def _retrievals(conn: Connection, body: Body) -> Body:
 
 
 def _inject(conn: Connection, body: Body) -> Body:
-    """Render a push path's injection on the server, which owns the templates (MIT-950)."""
-    query, environment = body["query"], body.get("environment")
-    if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
-        msg = "query must be a string and environment an object."
+    """Render a push path's injection on the server, which owns the templates (MIT-950).
+
+    `check` (since MIT-953) is the command key of the failing check that cued it, cut and
+    redacted as a command run's key is, so the two match.
+    """
+    query, environment, check = body["query"], body.get("environment"), body.get("check")
+    if not (
+        isinstance(query, str)
+        and len(query) <= MAX_QUERY_LENGTH
+        and (environment is None or isinstance(environment, dict))
+        and (check is None or isinstance(check, str))
+    ):
+        msg = (
+            f"query must be a string of at most {MAX_QUERY_LENGTH} characters, "
+            "environment an object and check a string."
+        )
         raise InvalidInputError(msg)
-    cue = Cue(push_path(body["path"]), query, environment)
-    config = injection_config(body.get("injection"))
+    hashed = body.get("signature")  # the failure paths' error signature hash (MIT-951)
+    if hashed is not None and not (isinstance(hashed, str) and _SIGNATURE_HASH.fullmatch(hashed)):
+        msg = "signature must be an error signature hash, 16 hex digits."
+        raise InvalidInputError(msg)
+    check = None if check is None else scrub(check[:MAX_KEY_LENGTH])
+    cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
+    # The client's settings may only tighten the server's defaults, never loosen them.
+    config = stricter(injection_config(body.get("injection")), InjectionConfig())
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
+        injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}
     return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
+
+
+def _prompt(conn: Connection, body: Body) -> Body:
+    """Record a submitted prompt as a task-segment boundary: its hash and time, never its text."""
+    if not _is_sha256(body.get("prompt_sha256")):
+        msg = "prompt_sha256 must be a SHA-256 hex digest."
+        raise InvalidInputError(msg)
+    at = _aware_time(body.get("at"), "at").isoformat()
+    hooks.record_prompt(conn, _session_id(body), {"prompt_sha256": body["prompt_sha256"], "at": at})
+    return {}
 
 
 def _mine(conn: Connection, _body: Body) -> Body:

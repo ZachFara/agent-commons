@@ -59,3 +59,7 @@ Update (MIT-950): the framework every push path shares is built; see decision
 (INSTALL.md). Migration 0030 adds `path`, `injected`, `template_version_id`, `tokens_injected`
 and `search_id` to `retrievals`, and lets push rows leave `query` empty outside full_trace.
 The per-path hooks are still to build.
+
+Update (MIT-954): the pull paths are built; see decision `2026-12-20-MIT-954-pull-paths`.
+`commons_get` logs `path = mcp_get` and links to the push that named the entry; the
+`commons-researcher` subagent marks its calls `path = subagent`.
