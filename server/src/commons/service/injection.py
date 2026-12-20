@@ -7,9 +7,10 @@ left, and logs a retrieval for each entry it chose, including ones the holdout w
 
 import hashlib
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
-from commons.domain.injection import Cue, InjectionConfig, clip
+from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.redaction import scrub
 from commons.service import agent_text
@@ -70,7 +71,7 @@ def decide_injection(
         pushes = _fit(chosen, pushed.tokens, task_id, config)
         if not pushes:
             return None
-        _log(conn, request, cue, [push for push, _ in pushes])
+        log_pushes(conn, PushCue(task_id, cue.path, cue.query), [push for push, _ in pushes])
     shown = {push.hit.entry_id: line for push, line in pushes if push.injected}
     if not shown:
         return None
@@ -116,7 +117,17 @@ def _choose(
     ]
 
 
-def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push]) -> None:
+@dataclass(frozen=True)
+class PushCue:
+    """Where a push's retrievals go: its task, the path that fired and the text it saw."""
+
+    task_id: UUID
+    path: PushPath | Literal["fallback"]
+    text: str
+
+
+def log_pushes(conn: Connection, cue: PushCue, pushes: list[Push]) -> None:
+    """Write one retrieval per entry a push chose, held out or not."""
     reporter_id = current_reporter(conn)
     searcher = Searcher(
         reporter_id=reporter_id,
@@ -129,9 +140,9 @@ def _log(conn: Connection, request: SearchRequest, cue: Cue, pushes: list[Push])
         msg = "the injection templates have no version"
         raise RuntimeError(msg)
     # The cue is local session text, so like a doc lookup's query it is kept only in full_trace.
-    full = privacy_mode(conn, reporter_id, request.task_id) == "full_trace"
-    query = scrub(request.query) if full else None
-    record_pushes(conn, PushLog(request.task_id, cue.path, query, version_id), pushes, searcher)
+    full = privacy_mode(conn, reporter_id, cue.task_id) == "full_trace"
+    query = scrub(cue.text) if full else None
+    record_pushes(conn, PushLog(cue.task_id, cue.path, query, version_id), pushes, searcher)
 
 
 def render(hit: SearchHit) -> str:

@@ -38,6 +38,9 @@ def no_machine_identity(
     isolated = tmp_path_factory.mktemp("machine")
     monkeypatch.setenv("COMMONS_CONFIG", str(isolated / "config.json"))
     monkeypatch.setenv("COMMONS_STATE_DIR", str(isolated / "state"))
+    # The fallback on a miss (MIT-966) calls out only with a summarizer key: never in tests.
+    for key in ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture(scope="session")

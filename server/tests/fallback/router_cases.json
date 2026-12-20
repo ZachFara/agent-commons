@@ -1,0 +1,134 @@
+[
+ {
+  "name": "numpy-abi",
+  "kind": "runtime",
+  "package": "pypi:pandas",
+  "text": "Traceback (most recent call last):\n  File \"/home/u/app/main.py\", line 1, in <module>\n    import pandas\n  File \"/home/u/.venv/lib/python3.12/site-packages/pandas/__init__.py\", line 22, in <module>\n    from pandas.compat import is_numpy_dev\nA module that was compiled using NumPy 1.x cannot be run in\nNumPy 2.0.0 as it may crash."
+ },
+ {
+  "name": "pip-resolution",
+  "kind": "runtime",
+  "package": "pypi:urllib3",
+  "environment": {
+   "language": "python 3.12",
+   "libraries": {
+    "urllib3": "2.2.1"
+   }
+  },
+  "text": "ERROR: Cannot install botocore==1.29.0 and urllib3==2.2.1 because these package versions have conflicting dependencies.\nERROR: ResolutionImpossible: for help visit https://pip.pypa.io/en/latest/topics/dependency-resolution/"
+ },
+ {
+  "name": "module-not-found",
+  "kind": "runtime",
+  "package": "pypi:yaml",
+  "text": "Traceback (most recent call last):\n  File \"/srv/x.py\", line 3, in <module>\n    import yaml\nModuleNotFoundError: No module named 'yaml'"
+ },
+ {
+  "name": "wheel-build",
+  "kind": "runtime",
+  "package": "pypi:psycopg2",
+  "environment": {
+   "language": "python 3.13",
+   "libraries": {
+    "psycopg2": "2.9.9"
+   }
+  },
+  "text": "  error: command '/usr/bin/clang' failed with exit code 1\n  ERROR: Failed building wheel for psycopg2\nFailed to build psycopg2"
+ },
+ {
+  "name": "glibc",
+  "kind": "runtime",
+  "package": "pypi:onnxruntime",
+  "text": "ImportError: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.32' not found (required by /opt/venv/lib/python3.11/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.so)"
+ },
+ {
+  "name": "segfault-native",
+  "kind": "runtime",
+  "package": "pypi:torch",
+  "text": "  File \"/usr/lib/python3/site-packages/torch/nn/functional.py\", line 1500, in relu\nFatal Python error: Segmentation fault"
+ },
+ {
+  "name": "npm-eresolve",
+  "kind": "runtime",
+  "package": "npm:react",
+  "text": "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! Found: react@19.0.0\nnpm ERR! Could not resolve dependency:\nnpm ERR! peer react@\"^18.0.0\" from react-dom@18.3.1"
+ },
+ {
+  "name": "esbuild-platform",
+  "kind": "runtime",
+  "package": "npm:esbuild",
+  "text": "Error: You installed esbuild for another platform than the one you're currently using.\n    at generateBinPath (/app/node_modules/esbuild/lib/main.js:1887:17)\nnpm ERR! code EBADPLATFORM"
+ },
+ {
+  "name": "node-cannot-find",
+  "kind": "runtime",
+  "package": "npm:@vitejs/plugin-react",
+  "text": "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@vitejs/plugin-react' imported from /app/vite.config.ts"
+ },
+ {
+  "name": "cargo-openssl",
+  "kind": "runtime",
+  "package": "crates:openssl-sys",
+  "text": "error: failed to run custom build command for `openssl-sys v0.9.102`\n  --- stderr\n  thread 'main' panicked at /home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/openssl-sys-0.9.102/build/find_normal.rs:190:5:\n  Could not find directory of OpenSSL installation\nerror: linking with `cc` failed: exit status: 1"
+ },
+ {
+  "name": "python-attribute",
+  "kind": "api",
+  "package": "pypi:numpy",
+  "text": "Traceback (most recent call last):\n  File \"/w/stats.py\", line 9, in mean\n    return np.float(x)\n  File \"/w/.venv/lib/python3.12/site-packages/numpy/__init__.py\", line 414, in __getattr__\n    raise AttributeError(__former_attrs__[attr])\nAttributeError: module 'numpy' has no attribute 'float'."
+ },
+ {
+  "name": "cannot-import-name",
+  "kind": "api",
+  "package": "pypi:markupsafe",
+  "text": "ImportError: cannot import name 'soft_unicode' from 'markupsafe' (/venv/lib/python3.10/site-packages/markupsafe/__init__.py)"
+ },
+ {
+  "name": "unexpected-kwarg",
+  "kind": "api",
+  "package": "pypi:pydantic",
+  "environment": {
+   "language": "python 3.12",
+   "libraries": {
+    "pydantic": "2.7.0"
+   }
+  },
+  "text": "TypeError: BaseModel.model_dump() got an unexpected keyword argument 'skip_defaults'"
+ },
+ {
+  "name": "ts2339",
+  "kind": "api",
+  "package": "npm:zod",
+  "text": "src/schema.ts(12,18): error TS2339: Property 'nonempty' does not exist on type 'ZodString'.\n  node_modules/zod/lib/types.d.ts"
+ },
+ {
+  "name": "esm-named-export",
+  "kind": "api",
+  "package": "npm:lodash",
+  "text": "SyntaxError: The requested module 'lodash' does not provide an export named 'debounce'\n    at ModuleJob._instantiate (node:internal/modules/esm/module_job:123:21)\n    at file:///app/node_modules/lodash/lodash.js:1:1"
+ },
+ {
+  "name": "undefined-symbol",
+  "kind": "api",
+  "package": "pypi:torchvision",
+  "text": "OSError: /opt/venv/lib/python3.11/site-packages/torchvision/_C.so: undefined symbol: _ZN3c1017RegisterOperatorsD1Ev"
+ },
+ {
+  "name": "user-assertion",
+  "kind": null,
+  "package": null,
+  "text": "    assert total == 42\nAssertionError: assert 41 == 42"
+ },
+ {
+  "name": "user-key-error",
+  "kind": null,
+  "package": null,
+  "text": "Traceback (most recent call last):\n  File \"/app/handler.py\", line 7, in handle\n    return config['timeout']\nKeyError: 'timeout'"
+ },
+ {
+  "name": "api-error-in-own-code",
+  "kind": "api",
+  "package": null,
+  "text": "Traceback (most recent call last):\n  File \"/app/models.py\", line 4, in run\n    self.save()\nAttributeError: 'Order' object has no attribute 'save'"
+ }
+]

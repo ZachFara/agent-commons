@@ -44,7 +44,7 @@ from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, deletions, events, hooks, imports
+from commons.service import agent_text, contributors, deletions, events, fallback, hooks, imports
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
@@ -398,6 +398,8 @@ def _inject(conn: Connection, body: Body) -> Body:
     cue = Cue(push_path(body["path"]), query, environment)
     config = injection_config(body.get("injection"))
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
+    if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
+        injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
     if injection is None:
         return {"context": None, "entry_ids": []}
     return {"context": injection.text, "entry_ids": [str(e) for e in injection.entry_ids]}
