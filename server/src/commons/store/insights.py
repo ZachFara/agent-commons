@@ -780,8 +780,9 @@ QUERYING_PATHS = ("search", *PUSH_PATHS, "mcp_get", "subagent")
 
 # Per querying path over 30 days (MIT-955). A firing is one task's rows written in one
 # transaction (one search, or one push). Verdicts count each retrieval's credited one (0038).
-# Net tokens saved: the mean task cost after a held-out retrieval minus the mean after an
-# injected one, times the injected retrievals with a cost; NULL until both sides have one.
+# Net tokens saved: the mean task cost after a held-out retrieval (its holdout check's tokens:
+# held-out rows have no counted outcome, MIT-991) minus the mean after an injected one (its
+# outcome's cost), times the injected retrievals with a cost; NULL until both sides have one.
 # The task cost already includes the injected text, so this is net of tokens_injected.
 _PATH_REPORT = """
 WITH r AS (
@@ -799,12 +800,14 @@ WITH r AS (
     FROM r JOIN credited_verdicts v ON v.retrieval_id = r.id GROUP BY r.path
 ), costs AS (
     SELECT r.path, round(
-        (avg(o.tokens_in + o.tokens_out) FILTER (WHERE NOT r.injected)
-         - avg(o.tokens_in + o.tokens_out) FILTER (WHERE r.injected))
-        * count(*) FILTER (WHERE r.injected)
+        (avg(v.tokens_after) FILTER (WHERE NOT r.injected)
+         - avg(o.tokens_in + o.tokens_out))
+        * count(o.tokens_in + o.tokens_out)
     )::bigint AS net_tokens
-    FROM r JOIN counted_outcomes o ON o.retrieval_id = r.id
-    WHERE o.tokens_in IS NOT NULL AND o.tokens_out IS NOT NULL GROUP BY r.path
+    FROM r LEFT JOIN counted_outcomes o ON o.retrieval_id = r.id
+    LEFT JOIN counted_attribution_verdicts v
+        ON v.retrieval_id = r.id AND v.attribution_model = 'holdout'
+    GROUP BY r.path
 )
 SELECT p.path, coalesce(f.fired, 0) AS fired, coalesce(f.injected, 0) AS injected,
        coalesce(f.held_out, 0) AS held_out, coalesce(f.tokens_injected, 0) AS tokens_injected,
