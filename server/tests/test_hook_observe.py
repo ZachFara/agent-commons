@@ -1,3 +1,4 @@
+import hashlib
 import json
 import stat
 import uuid
@@ -54,18 +55,26 @@ def bash_failed(
     }
 
 
-def events(database_url: str, task_id: str) -> list[tuple[str, dict[str, Any]]]:
+def events(
+    database_url: str, task_id: str, kinds: tuple[str, ...] = ("test_run", "file_change")
+) -> list[tuple[str, dict[str, Any]]]:
+    """The task's events of these kinds; every Bash call's command_run is left out by default."""
     with psycopg.connect(database_url) as conn:
         rows = conn.execute(
-            "SELECT kind::text, data FROM task_events WHERE task_id = %s ORDER BY created_at",
-            (task_id,),
+            "SELECT kind::text, data FROM task_events WHERE task_id = %s "
+            "AND kind::text = ANY(%s) ORDER BY created_at",
+            (task_id, list(kinds)),
         ).fetchall()
     return [(kind, untimed(kind, data)) for kind, data in rows]
 
 
+def command_runs(database_url: str, task_id: str) -> list[dict[str, Any]]:
+    return [data for _, data in events(database_url, task_id, ("command_run",))]
+
+
 def untimed(kind: str, data: dict[str, Any]) -> dict[str, Any]:
-    """The event without the hook's time of a test run, which every run must carry."""
-    if kind == "test_run":
+    """The event without the hook's time of a run, which every run must carry."""
+    if kind in {"test_run", "command_run"}:
         assert datetime.fromisoformat(data.pop("at")).tzinfo is not None
     return data
 
@@ -109,8 +118,13 @@ def test_a_piped_test_run_is_judged_by_its_summary_not_the_pipe(
     env.run("post-tool-use", bash(session_id, piped, "2 passed in 0.1s"))
     env.run("post-tool-use", bash(session_id, piped, ""))  # no summary: not recorded
 
+    named = {
+        "failed_tests": ["sha256:" + hashlib.sha256(b"t.py::x").hexdigest()],
+        "passed_tests": [],
+        "tests_truncated": False,
+    }
     assert events(database_url, task_id) == [
-        ("test_run", {"command": piped, "exit_code": 1}),
+        ("test_run", {"command": piped, "exit_code": 1, **named}),
         ("test_run", {"command": piped, "exit_code": 0}),
     ]
     assert "failed in" not in json.dumps(spool(session_id))  # output is never kept
@@ -165,8 +179,87 @@ def test_configured_test_runners_count(
     settings = json.loads(config.read_text(encoding="utf-8"))
     config.write_text(json.dumps({**settings, "test_runners": [r"\./check\.sh"]}), encoding="utf-8")
     session_id, task_id = session
-    env.run("post-tool-use", bash(session_id, "./check.sh"))
+    env.run("post-tool-use", bash(session_id, "./check.sh && git status"))
     assert [kind for kind, _ in events(database_url, task_id)] == ["test_run"]
+    (run,) = command_runs(database_url, task_id)
+    assert (run["key"], run["is_test"]) == ("check.sh", True)
+
+
+# Every Bash call as a command run with a normalized key (MIT-942).
+
+PROJECT = "/Users/jdoe/app"
+INTENT = "Run the auth tests for jdoe"
+PASSING = f"cd {PROJECT} && API_TOKEN={TOKEN} uv run pytest {PROJECT}/tests/a.py -q 2>&1 | tail -5"
+FAILING = f"cd {PROJECT} && npm run build --color=always > /tmp/build-1a2b3c4.log"
+
+
+def described(payload: dict[str, Any], description: str = INTENT) -> dict[str, Any]:
+    """The payload with the agent's description of the command and the session's cwd."""
+    tool_input = {**payload["tool_input"], "description": description}
+    return {**payload, "tool_input": tool_input, "cwd": PROJECT}
+
+
+def started(env: HookEnv) -> tuple[str, str]:
+    session_id = str(uuid.uuid4())
+    output = env.run("session-start", {"session_id": session_id, "source": "startup"})
+    assert output is not None
+    return session_id, output["hookSpecificOutput"]["additionalContext"].split("session: ")[1][:36]
+
+
+def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
+    env: HookEnv, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    session_id, task_id = started(env)
+    env.run("post-tool-use", described(bash(session_id, PASSING, "1 passed in 0.1s")))
+    env.run("post-tool-use-failure", described(bash_failed(session_id, FAILING, "Exit code 1")))
+    env.run("post-tool-use-failure", bash_failed(session_id, "ls", "Interrupted", interrupted=True))
+
+    intent_sha = hashlib.sha256(INTENT.encode()).hexdigest()
+    assert command_runs(database_url, task_id) == [
+        {
+            "key": "pytest tests/a.py",
+            "key_version": 1,
+            "exit_code": 0,
+            "is_test": True,
+            "description_sha256": intent_sha,
+        },
+        {
+            "key": "npm run build",
+            "key_version": 1,
+            "exit_code": 1,
+            "is_test": False,
+            "description_sha256": intent_sha,
+        },
+        {"key": "ls", "key_version": 1, "exit_code": None, "is_test": False},
+    ]
+    with psycopg.connect(database_url) as conn:
+        rows = json.dumps(
+            conn.execute(
+                "SELECT data FROM task_events WHERE task_id = %s AND kind = 'command_run'",
+                (task_id,),
+            ).fetchall()
+        )
+    for private in ("jdoe", "auth tests", TOKEN, "API_TOKEN", "tail", "build-1a2b"):
+        assert private not in rows
+    records = [r for r in spool(session_id) if "command" in r]
+    assert [r.get("description") for r in records] == [INTENT, INTENT, None]
+    assert records[1]["command"] == FAILING.replace("jdoe", "<user>")  # scrubbed, but whole
+    assert "failed" not in env.log()
+
+
+def test_full_trace_keeps_the_redacted_description(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = HookEnv(database_url, tmp_path, monkeypatch)
+    env.init(privacy="full_trace")
+    session_id, task_id = started(env)
+
+    env.run("post-tool-use", described(bash(session_id, "make lint"), f"lint with {TOKEN}"))
+
+    (run,) = command_runs(database_url, task_id)
+    assert run["description"] == "lint with [REDACTED:github_token]"
+    assert run["key"] == "make lint"
 
 
 def test_tool_use_outside_a_known_session_reaches_no_task(env: HookEnv, database_url: str) -> None:
@@ -288,3 +381,32 @@ def test_full_trace_keeps_the_redacted_query(
     assert lookups(database_url, task_id) == [
         ("/mongodb/docs", "", "auth with [REDACTED:github_token]", "full_trace", False)
     ]
+
+
+def hashed(test_id: str) -> str:
+    return "sha256:" + hashlib.sha256(test_id.encode()).hexdigest()
+
+
+def test_test_ids_come_from_a_failures_error_text_and_a_cut_output(
+    env: HookEnv, session: tuple[str, str], database_url: str
+) -> None:
+    """A failed Bash call's output is in `error`; a long one is cut and marked truncated."""
+    session_id, task_id = session
+    outputs = Path(__file__).parent / "test_output"
+    failed = "Exit code 1\n" + (outputs / "pytest_single_fail.txt").read_text(encoding="utf-8")
+    env.run("post-tool-use-failure", bash_failed(session_id, "pytest -q", failed))
+    long = (outputs / "pytest_v_long.txt").read_text(encoding="utf-8")
+    env.run("post-tool-use", bash(session_id, "pytest -v 2>&1 | tail", long))
+
+    (_, first), (_, second) = events(database_url, task_id)
+    assert first == {
+        "command": "pytest -q",
+        "exit_code": 1,
+        "failed_tests": [hashed("tests/test_calc.py::test_divides")],
+        "passed_tests": [],
+        "tests_truncated": False,
+    }
+    assert second["exit_code"] == 1  # the summary, as before
+    assert second["failed_tests"] == [hashed("tests/test_many.py::test_row[117]")]
+    assert hashed("tests/test_many.py::test_row[119]") in second["passed_tests"]
+    assert second["tests_truncated"] is True

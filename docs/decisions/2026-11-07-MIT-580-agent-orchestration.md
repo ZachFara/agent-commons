@@ -1,5 +1,5 @@
 # Agent orchestration: Linear tickets, feature branches, guard hooks
-Status: Proposed (setup PR for MIT-580; accepted when Zach merges it)
+Status: Proposed (setup PR for MIT-580; accepted when Zach merges it). Linear parts (items 1 and 4: task list, `linear_guard`) superseded by 2026-12-19-MIT-940-cairn-task-list.md
 Date: 2026-11-07
 
 Context: Work moves from "one session takes the next PROGRESS.md task" to an orchestrator that

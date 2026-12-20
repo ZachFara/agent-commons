@@ -11,7 +11,7 @@ outcome report (did the fix get used, did tests pass, which model, what cost), a
 computed from those outcomes rather than votes.
 
 `DESIGN.md` is the source of truth for what to build. Read the section relevant to your task.
-Decisions about how to build it are in `docs/decisions/`. Linear is the task list (below);
+Decisions about how to build it are in `docs/decisions/`. Cairn is the task list (below);
 `PROGRESS.md` is only a short summary.
 
 ## Architecture
@@ -56,7 +56,7 @@ server/tests/        tests
 scripts/             test-db.sh, snapshot.sh, restore.sh (see "Data isolation")
 tools/               repo tooling: check.py, check_structure.py, check_commit_msg.py, agent_hooks/
 .scratch/            gitignored; ALL throwaway scripts and experiments go here
-.agents/             gitignored hook state (owned-issues.txt); never committed
+.agents/             gitignored hook state (cairn-owned-issues.txt, claimed-issues.txt); never committed
 ```
 
 Files anywhere else fail the check. To add a top-level directory or root file, raise a
@@ -98,14 +98,20 @@ by `uv run commons migrate`. Never edit a migration that has been merged.
 
 ## Agent workflow
 
-Decision record: `docs/decisions/2026-11-07-MIT-580-agent-orchestration.md`.
+Decision records: `docs/decisions/2026-11-07-MIT-580-agent-orchestration.md`, and
+`docs/decisions/2026-12-19-MIT-940-cairn-task-list.md` (Cairn replaces Linear).
 
-- **Tickets.** Zach's Linear project "Commons" (P-MIT-27) is read only for every agent. He
-  delegates a ticket by moving it to Delegated, and agents also act on its Backlog tickets
-  (Zach, 2026-11-07). Agents write only in "Commons Agent Project"
-  (P-MIT-29): agent tickets (Next, In Progress, In Review, Done, Canceled), one "Final:
-  MIT-<n>" ticket per delegated ticket (a working branch's Final tickets all track its one PR
-  into main), and "Question: ..." tickets in Inbox for Zach.
+- **Tickets.** The task list is Cairn, Zach's task app, through its MCP server
+  (`mcp__cairn__*`: `list_issues`, `get_issue`, `similar_issues`, `create_issue`,
+  `update_issue`, `add_comment`, `add_relation`, `guide`). Agents never use Linear. Everything
+  lives in one Cairn project, "Commons". Zach's tickets labelled For AI in Backlog, Next or
+  Delegated are workable. Agents never change his tickets, except moving one they work on to
+  In Progress and commenting on it (the PR link when done). Agent tickets go in the same
+  project with `parent_id` set to Zach's ticket and labels By AI and For AI, and agents move
+  them (Next, In Progress, In Review, Done, Canceled). Each worked ticket gets one child
+  "Final: MIT-<n>" ticket (a working branch's Final tickets all track its one PR into main;
+  In Review when it opens). "Question: ..." tickets go to Inbox with label By AI and a
+  `related` relation to the ticket that raised them. Run `similar_issues` before filing.
 - **Branches.** The repo has `main` and one working branch at a time (Zach, 2026-11-08):
   `feature/<slug>`, cut from main, with no issue ID in the name. Every Commons ticket the
   orchestrator takes on joins it unless Zach asks otherwise; no Commons ticket gets a
@@ -117,16 +123,20 @@ Decision record: `docs/decisions/2026-11-07-MIT-580-agent-orchestration.md`.
   merges, and the next working branch is cut fresh from main.
 - **Roles** (`.claude/agents/`): `commons-orchestrator` (run it with
   `claude --agent commons-orchestrator`), `planner`, `researcher`, `coder` (own worktree, no
-  Linear), `reviewer`.
-- **Guards** (`.claude/settings.json`; logic and tests in `tools/agent_hooks/`): `linear_guard`
-  keeps Linear writes in the agent project and on agent-created issues (`.agents/owned-issues.txt`,
-  kept by `record_issue`). `bash_guard` blocks merges into anything but `feature/`, pushes to
+  Cairn), `reviewer`.
+- **Guards** (`.claude/settings.json`; logic and tests in `tools/agent_hooks/`): `cairn_guard`
+  lets agents create issues only in Commons with label By AI, change, label, link and comment
+  on only the issues they created (`.agents/cairn-owned-issues.txt`, kept by `record_issue`), and on
+  Zach's tickets only set In Progress (which `record_issue` notes in
+  `.agents/claimed-issues.txt`) and then comment; it denies every other Cairn write (delete,
+  archive, bulk update, undo, `api_call`). Linear's MCP tools are denied outright.
+  `bash_guard` blocks merges into anything but `feature/`, pushes to
   main, force pushes, hook bypasses, settings-changing `gh` calls, reads of live Commons
   credentials, git aliases it can't expand or config it can't read (`include.*`, and
   `--git-dir`, `--work-tree`, `--bare`, `GIT_CONFIG*`, `GIT_DIR` or `HOME` before a subcommand
   git doesn't ship; those variables before `git commit`, `push` or `merge`, also set with `+=`,
-  `printf -v`, `read` or a `source`d file), and issue IDs agents don't own in commit messages,
-  PR text and new or pushed branch names (plus text it can't read: shell substitution in
+  `printf -v`, `read` or a `source`d file), and issue keys agents neither created nor claimed in
+  commit messages, PR text and new or pushed branch names (plus text it can't read: shell substitution in
   messages, `--head`, push arguments and `gh api graphql`; brace or glob expansion in push
   refspecs and `--head`; stdin unless a heredoc feeds that same command; message files that
   aren't regular files of at most 1 MiB; `gh pr create --fill`; `env -S` values with `\` or
@@ -205,8 +215,7 @@ from the Learned sections of merged PRs.
 - In a linked worktree, git sets `GIT_DIR` (and related variables) for its hooks, and they override `git -C`. Any code or test that runs git against another repo from inside a hook must drop them (`tools/agent_hooks/state.py` `git_environment()`).
 - Agent worktrees refuse compound git commands (`&&`, `;`, `$(...)` around git), bare `git stash` (the stash is shared across sessions) and sourcing `. ./.env.agent`. Run one git command per call, use `git restore --staged` or a named stash, and pass env variables inline.
 - The repository allows squash merges only. Feature branches are protected, so they are updated through a PR, never by deleting and re-creating them.
-- Linear's GitHub integration is connected: it links a PR to every issue ID in its title, body or head branch name (not its base), and moves that issue to In Progress when the PR opens and to Done when it merges. `bash_guard` denies IDs agents don't own in commits, PR text and branch names, so write that text without Commons IDs.
-- Linear turns any issue ID in agent-written text into a mention. Write Commons IDs in code spans so nothing appears on Zach's tickets.
+- Cairn has no GitHub integration (Linear's moved tickets when a PR opened or merged): nothing moves a ticket but an agent or Zach, so the orchestrator moves its own tickets. `bash_guard` still denies keys agents neither created nor claimed in commits, PR text and branch names: claim a ticket (In Progress) before naming it, or write the text without its key.
 - Custom agent types in `.claude/agents/` load at session start only. In a session where they were added later, use the built-in `Plan` (read only) and `general-purpose` (with `isolation: worktree`) agents pointed at the role files.
 - Parallel coder branches each claim migration numbers up front (recorded in the run log), so two branches never add the same `NNNN_`.
 - "Awaiting review" means `store.reviews.IN_QUEUE`, everywhere. New counts of waiting entries use it, not `NOT human_reviewed`.
