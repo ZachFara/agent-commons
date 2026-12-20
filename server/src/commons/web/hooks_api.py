@@ -32,6 +32,7 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
+from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
@@ -63,6 +64,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "tool-use": _tool_use,
         "retrievals": _retrievals,
         "stop": _stop,
+        "survival": _survival,
         "artifact-frequencies": _artifact_frequencies,
         "similar": _similar,
         "mine": _mine,
@@ -417,6 +419,22 @@ def _stop(conn: Connection, body: Body) -> Body:
         "searched": result.searched,
         "nudge": result.nudge,
     }
+
+
+def _survival(conn: Connection, body: Body) -> Body:
+    """Store a survival verdict (model H): three values, never code or commit ids."""
+    landed, reverted, days = body["landed"], body["reverted"], body["survived_days"]
+    shaped = isinstance(landed, bool) and isinstance(reverted, bool)
+    counted = days is None or (isinstance(days, int) and not isinstance(days, bool) and days >= 0)
+    if not shaped or not counted or (reverted and not landed) or (landed != (days is not None)):
+        msg = (
+            "landed and reverted must be booleans (reverted only if landed), and survived_days "
+            "a non-negative integer when landed, else null."
+        )
+        raise InvalidInputError(msg)
+    verdict = SurvivalVerdict(landed=landed, reverted=reverted, survived_days=days)
+    retrieval_id = UUID(str(body["retrieval_id"]))
+    return {"recorded": hooks.record_survival(conn, _session_id(body), retrieval_id, verdict)}
 
 
 def _cost(value: object) -> dict[UUID, TaskCost]:

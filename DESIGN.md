@@ -120,7 +120,7 @@ Attribution (**planned**, M3; decision `2026-12-19-MIT-941-layered-attribution`)
 - E. Verifiable self-report: the entry id and the quoted changed line, checked against the diff.
 - F. Plain self-report or votes.
 - G. LLM judge from another model family, blind to the author.
-- H. Survival: the change landed and wasn't reverted after about 14 days.
+- H. Survival: the change landed and wasn't reverted after about 14 days. Built (decision `2026-12-20-MIT-960-survival`): the hook client follows a used fix's commits and line hashes locally, `commons survival check` (daily from SessionStart) judges them after `survival_days`, and only landed, reverted and survived_days reach the store, as a `survival` verdict that isn't credited yet.
 
 First version, the layered setup: A plus B on every retrieval; C always on; H when available; D on disputed, high-impact or possibly poisoned entries; E only as a checked tiebreaker; F and G recorded, never credited. Scores read only outcome rows with `used_for_credit`. A comparison report shows how often each model agrees with the holdout and replay.
 

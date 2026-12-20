@@ -28,11 +28,18 @@ from commons.domain.observations import (
 )
 from commons.domain.prompts import PromptVersion
 from commons.domain.retries import CommandRun, fixed_failing_command
+from commons.domain.survival import SurvivalVerdict, fix_lines
 from commons.domain.test_results import parse_test_results
-from commons.domain.usage import ArtifactFrequencies, Evidence, UseObservation, observe_use
+from commons.domain.usage import (
+    ArtifactFrequencies,
+    Evidence,
+    UseObservation,
+    is_prose,
+    observe_use,
+)
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
-from commons.service import agent_text, contributors, hooks
+from commons.service import agent_text, contributors, hooks, survival
 from commons.service.hooks import StopResult
 from commons.service.identity import configured_test_runners
 from commons.service.local_state import (
@@ -87,6 +94,10 @@ class HookBackend(Protocol):
         """How common each fix artifact is across the store (decision 0036)."""
         ...
 
+    def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+        """Store a retrieval's survival verdict (model H)."""
+        ...
+
     def feedback(self) -> str | None:
         """Return a "since your last session" line, when the store turned that on (0035)."""
         ...
@@ -138,6 +149,11 @@ class LocalBackend:
         """Count artifacts across the store's approved fixes."""
         with self._connection() as conn:
             return hooks.artifact_frequencies(conn)
+
+    def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+        """Store a retrieval's survival verdict (model H)."""
+        with self._connection() as conn:
+            hooks.record_survival(conn, session_id, retrieval_id, verdict)
 
     def feedback(self) -> str | None:
         """Ask the local store for a feedback line (off unless enabled here)."""
@@ -274,6 +290,17 @@ class RemoteBackend:
             fixed_test_ids=frozenset(result.get("fixed_test_ids") or ()),  # since MIT-944
         )
 
+    def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
+        """Send a retrieval's survival verdict (model H): its three values only."""
+        body = {
+            "session_id": session_id,
+            "retrieval_id": str(retrieval_id),
+            "landed": verdict.landed,
+            "reverted": verdict.reverted,
+            "survived_days": verdict.survived_days,
+        }
+        self._post("survival", body)
+
     def feedback(self) -> str | None:
         """Ask the server for a feedback line; None from servers without it."""
         try:
@@ -394,10 +421,13 @@ def _scrubbed(lookup: DocLookup | None) -> DocLookup | None:
     return replace(lookup, query=scrub(lookup.query))
 
 
-def on_stop(backend: HookBackend, session_id: str, transcript: str | None) -> StopResult | None:
+def on_stop(
+    backend: HookBackend, session_id: str, transcript: str | None, cwd: str | None = None
+) -> StopResult | None:
     """Compute `used` from the local spool and cost from the transcript; record the turn.
 
-    Only the derived numbers leave the machine (decision 0016). Under
+    Only the derived numbers leave the machine (decision 0016). Used fixes' work in the git
+    repo at `cwd` is remembered here, to judge its survival later (model H). Under
     COMMONS_TURN_NUDGE=commands only (an eval condition, MIT-652), so does whether a command
     failed and later worked in this turn: what the spool holds after the last turn's end,
     which this then marks.
@@ -420,9 +450,19 @@ def on_stop(backend: HookBackend, session_id: str, transcript: str | None) -> St
         for item in retrieved
         if (spent := _cost_after(messages, item.retrieved_at)) is not None
     }
-    return backend.stop(
+    result = backend.stop(
         session_id, _observed_model(lines), used, cost, fixed_failing_command=retried
     )
+    fixes = {
+        item.retrieval_id: (
+            item.retrieved_at,
+            fix_lines(item.fix, _code_written(records, item.retrieved_at), frequencies),
+        )
+        for item in retrieved
+        if used[item.retrieval_id].used in {"yes", "partial"}
+    }
+    survival.remember(session_id, cwd, fixes)
+    return result
 
 
 TURN_END = "turn_end"
@@ -466,6 +506,17 @@ def _evidence(records: list[dict[str, object]], retrieved_at: datetime) -> list[
         for record in after
         for key in ("command", "text", "removed")
         if (part := record.get(key))
+    ]
+
+
+def _code_written(records: list[dict[str, object]], retrieved_at: datetime) -> list[str]:
+    """Text written into code (not prose) files after the retrieval."""
+    return [
+        str(record["text"])
+        for record in records
+        if "text" in record
+        and _spooled_after(record, retrieved_at)
+        and not is_prose(_text(record.get("path")))
     ]
 
 

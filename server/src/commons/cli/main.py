@@ -11,7 +11,7 @@ from typing import cast
 from uuid import UUID
 
 from commons.cli import onboarding
-from commons.cli.hooks import HANDLERS, run_hook
+from commons.cli.hooks import HANDLERS, run_hook, send_survival
 from commons.domain.corrections import (
     CORRECTION_FIELDS,
     CORRECTION_TABLES,
@@ -45,6 +45,7 @@ from commons.service import (
     retention,
     reviews,
     seeds,
+    survival,
     trust,
 )
 from commons.service import search as search_service
@@ -603,6 +604,18 @@ def _hook(args: argparse.Namespace) -> int:
     return run_hook(event, sys.stdin, sys.stdout)
 
 
+def _survival_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("action", choices=["check"], help="Judge records old enough now.")
+
+
+def _survival(_args: argparse.Namespace) -> int:
+    sent = survival.check(send_survival)
+    landed = sum(verdict.landed for verdict in sent)
+    reverted = sum(verdict.reverted for verdict in sent)
+    sys.stdout.write(f"sent {len(sent)} survival verdicts: {landed} landed, {reverted} reverted\n")
+    return 0
+
+
 def _install_hooks_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--settings", type=Path, default=None, help="Claude Code settings.json to update."
@@ -663,6 +676,11 @@ COMMANDS: dict[str, Command] = {
     ),
     "retain": Command("Apply data retention (runs nightly in production).", _retain),
     "hook": Command("Run a Claude Code hook (used by hooks.json).", _hook, _hook_arguments),
+    "survival": Command(
+        "Check whether used fixes landed and stayed (SessionStart runs it daily).",
+        _survival,
+        _survival_arguments,
+    ),
     "install-hooks": Command(
         "Add Agent Commons hooks to Claude Code settings.", _install_hooks, _install_hooks_arguments
     ),
