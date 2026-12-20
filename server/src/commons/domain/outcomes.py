@@ -40,6 +40,14 @@ DECISIVE_RESULTS: tuple[VerdictResult, ...] = ("helpful", "harmful")
 
 
 @dataclass(frozen=True)
+class Applied:
+    """The agent's checkable claim (attribution model E): the entry and a line it changed."""
+
+    entry_id: UUID
+    quoted_change: str
+
+
+@dataclass(frozen=True)
 class Report:
     """The agent's post-hoc report on one retrieved entry (DESIGN.md §4 report)."""
 
@@ -48,6 +56,7 @@ class Report:
     agent_assessment: str
     outcome: OutcomeKind | None
     evidence: dict[str, object] | None
+    applied: Applied | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,9 @@ def validate_report(report: Report) -> None:
     if not report.agent_assessment.strip():
         msg = "agent_assessment must not be empty: say whether the entry helped and why."
         raise InvalidInputError(msg)
+    if report.applied is not None and not report.applied.quoted_change.strip():
+        msg = "applied.quoted_change must quote a line you changed or a command you ran."
+        raise InvalidInputError(msg)
 
 
 def merge_report(existing: OutcomeRecord | None, report: Report) -> OutcomeRecord:
@@ -77,7 +89,9 @@ def merge_report(existing: OutcomeRecord | None, report: Report) -> OutcomeRecor
     The assessment is always stored. The agent's outcome is used only when no hook has
     observed one; observed outcomes are never overwritten. Agent evidence is kept under
     `evidence.agent`, apart from hook payloads, and the agent's claimed outcome under
-    `evidence.agent_outcome` so self-report accuracy can be measured (decision 0017).
+    `evidence.agent_outcome` so self-report accuracy can be measured (decision 0017). A claim
+    of what was applied goes under `evidence.applied`, replacing any earlier claim and its
+    check, for the Stop hook to check against the session's edits (model E).
     """
     evidence = dict(existing.evidence) if existing else {}
     outcome: OutcomeKind = existing.outcome if existing else "unknown"
@@ -85,6 +99,11 @@ def merge_report(existing: OutcomeRecord | None, report: Report) -> OutcomeRecor
         evidence["agent"] = report.evidence
     if report.outcome is not None:
         evidence["agent_outcome"] = report.outcome
+    if report.applied is not None:
+        evidence["applied"] = {
+            "entry_id": str(report.applied.entry_id),
+            "quoted_change": report.applied.quoted_change,
+        }
     observed = existing is not None and existing.outcome_source() == "hook"
     if report.outcome is not None and not observed:
         outcome = report.outcome

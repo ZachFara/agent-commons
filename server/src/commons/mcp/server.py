@@ -12,10 +12,11 @@ from fastmcp import FastMCP
 from fastmcp.prompts import Prompt
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.tools import Tool
-from pydantic import Field
+from fastmcp.utilities.json_schema import dereference_refs
+from pydantic import BaseModel, Field
 
 from commons.domain.entries import Proposal
-from commons.domain.outcomes import OutcomeKind, Report
+from commons.domain.outcomes import Applied, OutcomeKind, Report
 from commons.domain.prompts import PromptVersion, prompt_version
 from commons.domain.reviews import PendingEntry, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
@@ -42,6 +43,17 @@ SERVICE = "commons-mcp"
 
 TaskIdArg = Annotated[uuid.UUID, Field(description="The current task id.")]
 EntryIdArg = Annotated[uuid.UUID, Field(description="The entry's id.")]
+
+
+class AppliedArg(BaseModel):
+    """`report`'s optional claim of what was applied (attribution model E)."""
+
+    entry_id: uuid.UUID = Field(description="The id of the entry you applied.")
+    quoted_change: str = Field(
+        description="One line you changed or command you ran because of it, quoted exactly."
+    )
+
+
 ModelArg = Annotated[
     str | None,
     Field(description="Your exact model id, e.g. claude-opus-5-5. Omit if unknown."),
@@ -131,6 +143,15 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             dict[str, Any] | None,
             Field(description="Optional supporting facts, e.g. the test command and its result."),
         ] = None,
+        applied: Annotated[
+            AppliedArg | None,
+            Field(
+                description=(
+                    "Optional, if you applied the entry: its id and a line you changed, "
+                    "checked against what you edited and ran."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         request = Report(
             task_id=task_id,
@@ -138,6 +159,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             agent_assessment=agent_assessment,
             outcome=outcome,
             evidence=evidence,
+            applied=None if applied is None else Applied(applied.entry_id, applied.quoted_change),
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             result = reports.report(conn, request)
@@ -261,7 +283,9 @@ def _prompt_version(
     }
     for tool in tools:
         surfaces[f"tool/{tool.name}/description"] = tool.description or ""
-        surfaces[f"tool/{tool.name}/input_schema"] = json.dumps(tool.parameters, sort_keys=True)
+        # FastMCP serves schemas with `$ref`s inlined (dereference_schemas), so hash them so.
+        served = dereference_refs(tool.parameters)
+        surfaces[f"tool/{tool.name}/input_schema"] = json.dumps(served, sort_keys=True)
         surfaces[f"tool/{tool.name}/_meta"] = json.dumps(tool.get_meta(), sort_keys=True)
     for prompt in prompts:
         surfaces[f"prompt/{prompt.name}/description"] = prompt.description or ""

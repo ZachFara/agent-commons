@@ -75,3 +75,12 @@ def set_used(conn: Connection, retrieval_id: UUID, used: Usage | None) -> None:
         "  AND c.target_id = outcomes.id AND c.field = 'used' AND c.undone_at IS NULL)",
         (used, retrieval_id),
     )
+
+
+def set_quote_match(conn: Connection, retrieval_id: UUID, share: float) -> None:
+    """Record how much of the agent's quoted change the hooks saw it make (model E)."""
+    conn.execute(
+        "UPDATE outcomes SET evidence = jsonb_set(evidence, '{applied,matched}', to_jsonb(%s)) "
+        "WHERE retrieval_id = %s AND evidence->'applied' IS NOT NULL",
+        (share, retrieval_id),
+    )
