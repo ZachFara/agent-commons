@@ -65,6 +65,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
 MAX_TEST_IDS = 1000
 MAX_TEST_ID_LENGTH = 1000
+# An inject cue: a 4,000-character output tail plus its command; Postgres parses it per push.
+MAX_QUERY_LENGTH = 8000
 _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
@@ -398,8 +400,13 @@ def _retrievals(conn: Connection, body: Body) -> Body:
 def _inject(conn: Connection, body: Body) -> Body:
     """Render a push path's injection on the server, which owns the templates (MIT-950)."""
     query, environment = body["query"], body.get("environment")
-    if not isinstance(query, str) or not (environment is None or isinstance(environment, dict)):
-        msg = "query must be a string and environment an object."
+    if not (isinstance(query, str) and len(query) <= MAX_QUERY_LENGTH) or not (
+        environment is None or isinstance(environment, dict)
+    ):
+        msg = (
+            f"query must be a string of at most {MAX_QUERY_LENGTH} characters "
+            "and environment an object."
+        )
         raise InvalidInputError(msg)
     cue = Cue(push_path(body["path"]), query, environment)
     # The client's settings may only tighten the server's defaults, never loosen them.

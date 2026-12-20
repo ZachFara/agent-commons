@@ -31,6 +31,7 @@ from commons.store.connection import Connection
 from commons.store.retention import fold_searches_before
 from commons.store.search import find_entries
 from commons.web.app import build_app
+from commons.web.hooks_api import MAX_QUERY_LENGTH
 
 DEFAULT = InjectionConfig()
 
@@ -446,6 +447,9 @@ def test_the_hosted_api_renders_the_injection(db: psycopg.Connection) -> None:
     assert http.post("/api/hooks/inject", json=off).json() == {"context": None, "entry_ids": []}
     refused = http.post("/api/hooks/inject", json={**body, "path": "anywhere"})
     assert refused.status_code == 400
+    too_long = {**body, "query": "x" * (MAX_QUERY_LENGTH + 1)}
+    assert http.post("/api/hooks/inject", json=too_long).status_code == 400
+    assert len(rows(db, task_id)) == 1  # the refused cue was never searched
 
 
 def test_a_hosted_client_cannot_loosen_the_servers_limits(db: psycopg.Connection) -> None:
