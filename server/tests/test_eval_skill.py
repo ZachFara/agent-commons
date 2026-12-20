@@ -115,8 +115,10 @@ def test_the_plugin_is_copied_into_the_session_without_its_hooks(tmp_path: Path)
     assert (copy / SKILL_FILE).read_bytes() == (runner.PLUGIN / SKILL_FILE).read_bytes()
     manifest = Path(".claude-plugin") / "plugin.json"
     assert (copy / manifest).read_bytes() == (runner.PLUGIN / manifest).read_bytes()
-    assert not (copy / "hooks").exists()
-    assert (runner.PLUGIN / "hooks" / "hooks.json").exists()  # the repo's plugin keeps them
+    # the repo's plugin keeps them; the subagent and command are pull paths of their own
+    for left_out in ("hooks", "agents", "commands"):
+        assert not (copy / left_out).exists()
+        assert (runner.PLUGIN / left_out).is_dir()
 
 
 def test_the_skill_name_is_the_plugins_name_and_skill_directory() -> None:

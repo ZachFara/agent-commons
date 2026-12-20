@@ -81,6 +81,9 @@ _ENTRY_HITS = (
     "SELECT" + _HIT_COLUMNS + "\nFROM entries e" + _HIT_JOINS + "WHERE e.id = ANY(%(ids)s)"
 )
 
+# One entry by id, if search could show it: `commons_get` never reveals pending or deleted ones.
+_SEARCHABLE_HIT = (_ENTRY_HITS + "\n  AND {searchable}").replace("{searchable}", _SEARCHABLE)
+
 _QUERY_WORDS = """
 SELECT tsvector_to_array(to_tsvector('english', %(query)s)),
        tsvector_to_array(to_tsvector('english', %(generic)s)),
@@ -143,6 +146,14 @@ def entry_hits(conn: Connection, entry_ids: list[UUID]) -> dict[UUID, SearchHit]
         cursor.execute(_ENTRY_HITS, {"ids": entry_ids, **OUTCOME_STATS_PARAMS})
         rows = cursor.fetchall()
     return {row["entry_id"]: _hit(row, relevance=1.0, version_factor=1.0) for row in rows}
+
+
+def searchable_hit(conn: Connection, entry_id: UUID) -> SearchHit | None:
+    """Return the entry as a full match on any version, or None if search can't show it."""
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(_SEARCHABLE_HIT, {"ids": [entry_id], **OUTCOME_STATS_PARAMS})
+        row = cursor.fetchone()
+    return None if row is None else _hit(row, relevance=1.0, version_factor=1.0)
 
 
 def _hit(row: dict[str, Any], *, relevance: float, version_factor: float) -> SearchHit:

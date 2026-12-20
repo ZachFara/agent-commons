@@ -97,6 +97,11 @@ Nothing to do. The `commons` server sends its own instructions (search first, pr
 surprise, report at the end) whenever it connects, so don't edit the user's `CLAUDE.md`. If an
 earlier install added an `## Agent Commons` section to `~/.claude/CLAUDE.md`, offer to remove it.
 
+If the user asks for it, `commons install-hooks --claude-md` adds one marked sentence about
+Agent Commons to the `CLAUDE.md` next to the settings file (`~/.claude/CLAUDE.md` by default),
+and `commons install-hooks --remove-claude-md` takes it out again. Nothing else in the file
+changes, and it is never added without the flag.
+
 ## 6. Identity
 
 Ask the user two questions:

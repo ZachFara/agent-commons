@@ -6,7 +6,7 @@ import os
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
 from fastmcp.prompts import Prompt
@@ -58,6 +58,10 @@ class AppliedArg(BaseModel):
 ModelArg = Annotated[
     str | None,
     Field(description="Your exact model id, e.g. claude-opus-5-5. Omit if unknown."),
+]
+ViaArg = Annotated[
+    Literal["subagent"] | None,
+    Field(description="Omit. Only the commons-researcher subagent passes 'subagent'."),
 ]
 
 
@@ -122,12 +126,16 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         ] = None,
         limit: Annotated[int, Field(description=f"Results to return, 1-{MAX_LIMIT}.")] = 5,
         model: ModelArg = None,
+        via: ViaArg = None,
     ) -> dict[str, Any]:
         request = SearchRequest(query=query, task_id=task_id, environment=environment, limit=limit)
         with structured_errors(), calling_reporter(), connection() as conn:
-            hits = search_service.search(conn, request, model, prompt=version)
-        note = UNTRUSTED_NOTE if hits else empty_note
-        return {"note": note, "data": [hit.as_json() for hit in hits], "store": _store()}
+            hits = search_service.search(conn, request, model, prompt=version, path=via or "search")
+        return {
+            "note": UNTRUSTED_NOTE if hits else empty_note,
+            "data": [hit.as_json() for hit in hits],
+            "store": _store(),
+        }
 
     def report(
         *,
@@ -208,7 +216,8 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             result = status_service.status(conn)
         return _status_json(result)
 
-    tools = _tools(shown, propose, search, report, approve, reject, pending, status)
+    others = (approve, reject, pending, status, _commons_get(connection, lambda: version))
+    tools = _tools(shown, propose, search, report, *others)
     prompts = _prompts()
     version = _prompt_version(shown, tools, prompts, empty_note)  # read by search and propose
     server = FastMCP(
@@ -220,6 +229,31 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         tools=tools,
     )
     return _with_prompts(server, prompts)
+
+
+def _commons_get(
+    connection: ConnectionFactory, served: Callable[[], PromptVersion]
+) -> Callable[..., dict[str, Any]]:
+    """Build `commons_get`; `served` returns the server's prompt version, hashed after the tools."""
+
+    def commons_get(
+        *,
+        entry_id: EntryIdArg,
+        task_id: TaskIdArg,
+        model: ModelArg = None,
+        via: ViaArg = None,
+    ) -> dict[str, Any]:
+        """Return one entry in full by its id, such as the id in a pushed "Commons C-..." line.
+
+        Gives its symptom, environment, cause, fix, repro and how it has held up.
+        """
+        path = via or "mcp_get"
+        with structured_errors(), calling_reporter(), connection() as conn:
+            hit = search_service.get(conn, entry_id, task_id, model, prompt=served(), path=path)
+        entry = {**hit.as_json(), "used_outcomes": hit.used_outcomes, "successes": hit.successes}
+        return {"note": UNTRUSTED_NOTE, "data": [entry], "store": _store()}
+
+    return commons_get
 
 
 def _tools(
