@@ -4,14 +4,15 @@ from uuid import UUID
 from commons.domain.injection import PUSH_PATHS, PushPath
 from commons.domain.search import SearchHit, SearchRequest
 from commons.store.connection import Connection
+from commons.store.search import _SEARCHABLE
 from commons.store.searches import Searcher
 
 _INSERT = (
     "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
     "rank_position, score_at_retrieval, relevance, version_factor, outcome_score, "
     "excluded, revision, prompt_version_id, search_id, path, injected, template_version_id, "
-    "tokens_injected) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "tokens_injected, error_signature_hash, check_event_id) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 
@@ -54,6 +55,8 @@ def record_retrievals(
                     True,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 for rank, hit in enumerate(hits, start=1)
             ],
@@ -67,6 +70,7 @@ class Push:
     hit: SearchHit
     tokens: int  # what it adds (or would have added) to the agent's context
     injected: bool
+    check_event_id: UUID | None = None  # the failed command run that cued it (MIT-953)
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,7 @@ class Pushed:
 
     entries: frozenset[UUID]  # every entry a push path chose, injected or held out
     tokens: int  # tokens actually injected
+    signatures: frozenset[str]  # error signatures the failure paths answered
 
 
 @dataclass(frozen=True)
@@ -87,6 +92,7 @@ class PushLog:
     # command's output, a prompt), kept only where traces are shared (DESIGN.md §6)
     query: str | None
     template_version_id: UUID
+    signature: str | None = None  # the error signature hash a failure push answered
 
 
 def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: Searcher) -> None:
@@ -102,6 +108,8 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
                     push.injected,
                     log.template_version_id,
                     push.tokens,
+                    log.signature,
+                    push.check_event_id,
                 )
                 for rank, push in enumerate(pushes, start=1)
             ],
@@ -111,11 +119,37 @@ def record_pushes(conn: Connection, log: PushLog, pushes: list[Push], searcher: 
 def pushed_in_task(conn: Connection, task_id: UUID) -> Pushed:
     """Return the entries the push paths chose in this task and the tokens they injected."""
     rows = conn.execute(
-        "SELECT entry_id, injected, coalesce(tokens_injected, 0) FROM retrievals "
-        "WHERE task_id = %s AND path = ANY(%s)",
+        "SELECT entry_id, injected, coalesce(tokens_injected, 0), error_signature_hash "
+        "FROM retrievals WHERE task_id = %s AND path = ANY(%s)",
         (task_id, list(PUSH_PATHS)),
     ).fetchall()
     return Pushed(
-        entries=frozenset(entry for entry, _, _ in rows),
-        tokens=sum(tokens for _, injected, tokens in rows if injected),
+        entries=frozenset(entry for entry, *_ in rows),
+        tokens=sum(tokens for _, injected, tokens, _ in rows if injected),
+        signatures=frozenset(signature for *_, signature in rows if signature is not None),
     )
+
+
+# Entries a push showed in full in this task, with the failed run that cued each, while the
+# latest run of that command in the task still fails and the entry is still approved. The Stop
+# pointer showed only ids, so its rows are left out.
+_STILL_FAILING = """
+SELECT DISTINCT ON (r.entry_id) r.entry_id, r.check_event_id, r.created_at
+FROM retrievals r
+JOIN task_events c ON c.id = r.check_event_id
+JOIN entries e ON e.id = r.entry_id
+WHERE r.task_id = %(task)s AND r.injected AND r.path <> 'stop' AND e.status = 'approved'
+  AND {searchable}
+  AND (
+      SELECT (l.data->>'exit_code')::int FROM task_events l
+      WHERE l.task_id = %(task)s AND l.kind = 'command_run' AND l.data->>'key' = c.data->>'key'
+      ORDER BY l.created_at DESC LIMIT 1
+  ) <> 0
+ORDER BY r.entry_id, r.created_at
+""".replace("{searchable}", _SEARCHABLE)
+
+
+def still_failing_pushes(conn: Connection, task_id: UUID) -> list[tuple[UUID, UUID]]:
+    """Entries pushed in this task whose check still fails, with that check, first pushed first."""
+    rows = conn.execute(_STILL_FAILING, {"task": task_id}).fetchall()
+    return [(entry, check) for entry, check, _ in sorted(rows, key=lambda row: row[2])]

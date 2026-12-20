@@ -43,10 +43,17 @@ class InjectionConfig:
     max_entries_per_injection: int = 2
     once_per_entry_per_session: bool = True
     risky: RiskyMode = "skip"
+    session_index_size: int = 3  # titles in the SessionStart index; 0 turns it off
 
 
 _SETTINGS = frozenset(
-    {"session_token_budget", "max_entries_per_injection", "once_per_entry_per_session", "risky"}
+    {
+        "session_token_budget",
+        "max_entries_per_injection",
+        "once_per_entry_per_session",
+        "risky",
+        "session_index_size",
+    }
 )
 
 
@@ -83,6 +90,32 @@ def injection_config(raw: object) -> InjectionConfig:
             raw.get("once_per_entry_per_session", default.once_per_entry_per_session),
         ),
         risky=cast("RiskyMode", risky),
+        session_index_size=_count(raw, "session_index_size", default.session_index_size, 0),
+    )
+
+
+def stricter(client: InjectionConfig, server: InjectionConfig) -> InjectionConfig:
+    """Each setting at whichever of the two bounds injection more (MIT-982).
+
+    A hosted client may tighten the server's settings but never loosen them.
+    """
+    return InjectionConfig(
+        paths={
+            path: PathConfig(
+                enabled=limit.enabled and client.paths[path].enabled,
+                min_score=max(limit.min_score, client.paths[path].min_score),
+            )
+            for path, limit in server.paths.items()
+        },
+        session_token_budget=min(client.session_token_budget, server.session_token_budget),
+        max_entries_per_injection=min(
+            client.max_entries_per_injection, server.max_entries_per_injection
+        ),
+        once_per_entry_per_session=(
+            client.once_per_entry_per_session or server.once_per_entry_per_session
+        ),
+        risky="skip" if "skip" in {client.risky, server.risky} else "warn",
+        session_index_size=min(client.session_index_size, server.session_index_size),
     )
 
 
@@ -118,11 +151,16 @@ class Cue:
     """What a push path saw that might call for an entry: its text and the environment.
 
     `query` is matched the way `search` matches (error text, a package name, a prompt).
+    `signature` is a failure's error signature hash: entries with that signature go first,
+    and a session is pushed entries for it once, however often it fails (MIT-951).
+    `check` is the command key of the failing check that cued it, if one did.
     """
 
     path: PushPath
     query: str
     environment: dict[str, object] | None = None
+    signature: str | None = None
+    check: str | None = None
 
 
 def push_path(value: object) -> PushPath:

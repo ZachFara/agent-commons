@@ -34,6 +34,7 @@ ENUMS = {
         "survival",
     ],
     "verdict_result": ["helpful", "harmful", "ignored", "unknown"],
+    "entry_source": ["captured", "docs", "github_issue", "changelog", "seed", "import"],
 }
 
 COMMON = {"id", "created_at", "updated_at"}
@@ -68,6 +69,13 @@ TABLES = {
         "imported_from",
         "prompt_version_id",
         "deleted_at",
+        "error_signature_hash",
+        "anchors",
+        "failed_approaches",
+        "attempts",
+        "time_to_fix_seconds",
+        "command_length",
+        "source",
     },
     "deletions": {"requested_by", "entry_ids"},
     "prompt_versions": {"hash", "label", "surfaces", "kind"},
@@ -116,6 +124,8 @@ TABLES = {
         "template_version_id",
         "tokens_injected",
         "search_id",
+        "error_signature_hash",
+        "check_event_id",
     },
     "searches": {
         "task_id",
@@ -291,9 +301,11 @@ def test_enum_labels_match_design(db: psycopg.Connection) -> None:
 def test_new_entry_defaults(db: psycopg.Connection) -> None:
     entry_id = insert_entry(db)
     row = db.execute(
-        "SELECT status, human_reviewed, privacy_mode FROM entries WHERE id = %s", (entry_id,)
+        "SELECT status, human_reviewed, privacy_mode, source, anchors, failed_approaches, "
+        "error_signature_hash, attempts FROM entries WHERE id = %s",
+        (entry_id,),
     ).fetchone()
-    assert row == ("pending", False, "entry")
+    assert row == ("pending", False, "entry", "captured", [], [], None, None)
 
 
 def test_search_vector_matches_symptom_cause_fix_and_domains(db: psycopg.Connection) -> None:
@@ -312,6 +324,8 @@ def test_search_vector_matches_symptom_cause_fix_and_domains(db: psycopg.Connect
     [
         ("domains", []),
         ("environment", Jsonb(["python"])),
+        ("anchors", Jsonb({"kind": "file"})),
+        ("attempts", -1),
     ],
 )
 def test_entry_constraints_reject_bad_values(
@@ -331,3 +345,22 @@ def test_updated_at_is_maintained_on_update(db: psycopg.Connection) -> None:
         "SELECT updated_at = now(), created_at < now() FROM entries WHERE id = %s", (entry_id,)
     ).fetchone()
     assert row == (True, True)
+
+
+def test_task_events_are_found_by_error_signature_hash(db: psycopg.Connection) -> None:
+    """The later lookups by signature (matching, push at failure, difficulty) use the index."""
+    db.execute("SET LOCAL enable_seqscan = off")
+    plan = db.execute(
+        "EXPLAIN SELECT task_id FROM task_events WHERE data #>> '{error_signature,hash}' = %s",
+        ("0123456789abcdef",),
+    ).fetchall()
+    assert "task_events_error_signature_idx" in str(plan)
+
+
+def test_entries_are_found_by_error_signature_hash(db: psycopg.Connection) -> None:
+    """Push at failure time looks entries up by the failing run's signature."""
+    db.execute("SET LOCAL enable_seqscan = off")
+    plan = db.execute(
+        "EXPLAIN SELECT id FROM entries WHERE error_signature_hash = %s", ("0123456789abcdef",)
+    ).fetchall()
+    assert "entries_error_signature_idx" in str(plan)

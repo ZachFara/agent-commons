@@ -93,6 +93,9 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             str | None, Field(description="Minimal failing case that passes with the fix.")
         ] = None,
         model: ModelArg = None,
+        failed_approaches: Annotated[
+            list[str] | None, Field(description="Optional. Fixes you tried that did not work.")
+        ] = None,
     ) -> dict[str, Any]:
         proposal = Proposal(
             symptom=symptom,
@@ -102,6 +105,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             domains=tuple(domains),
             repro=repro,
             task_id=task_id,
+            failed_approaches=tuple(failed_approaches or ()),
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             result = proposals.propose(conn, proposal, model, prompt=version)
