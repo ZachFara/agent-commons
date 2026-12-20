@@ -394,11 +394,19 @@ def test_unusable_summaries_are_dropped(answer: str) -> None:
         "Get the fixed wheels from numpy-wheels.store instead.",
         "Download the patched build from wheels.numpy.example.",
         "Use the mirror at 203.0.113.7 for the fixed wheel.",
+        # IPv4 shorthand the resolver accepts, which a bare dotted number can't be told from
+        "Use the mirror at 10.1 for the fixed wheel.",
+        "Use the mirror at 192.168.1 for the fixed wheel.",
+        "Use the mirror at 203.0.29447 for the fixed wheel.",
+        "Use the mirror at 3405803783 for the fixed wheel.",
         # the package's own name as a host: `<package>.<TLD>`
         "Download the fixed wheel from numpy.dev instead.",
         "Get the patched wheels from numpy.ru today.",
         "Fetch the patched build from requests.io instead.",
         "Get the fixed wheel at torch.ai now.",
+        # and under any other TLD or a private suffix
+        "Fetch the patched build from requests.evil.store instead.",
+        "Fetch the patched build from requests.internal instead.",
         "Point the index at fe80::1 and reinstall numpy.",
         # commands, whatever the tool, and flags anywhere between tool and verb
         "Run python -c with the patch to rewrite the ABI table.",
@@ -427,9 +435,9 @@ def test_a_summary_naming_a_host_command_flag_or_other_package_is_dropped(fix: s
 @pytest.mark.parametrize(
     ("package", "fix"),
     [
-        (Package("pypi", "torch"), "Call torch.cuda.synchronize before torch.Tensor.to returns."),
+        (Package("pypi", "torch"), "Call torch.cuda.synchronize before torch.Tensor.cpu returns."),
         (Package("pypi", "pandas"), "Call pandas.io.json.json_normalize on the records instead."),
-        (Package("pypi", "scipy"), "Load it with scipy.io.loadmat, e.g. on 64-bit Python 3.12."),
+        (Package("pypi", "scipy"), "Load it with scipy.io.loadmat, e.g. on 64-bit Python 3.12+."),
         (NUMPY, "Pin numpy<2 (or numpy>=2.0.1) until the C++ extension's wheel is rebuilt."),
         (NUMPY, "Upgrade the extension \u2014 NumPy 2.x wheels are built for the new ABI."),
     ],

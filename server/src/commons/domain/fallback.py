@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from commons.domain.errors import InvalidInputError
+from commons.domain.tlds import TLDS
 
 ErrorKind = Literal["api", "runtime"]
 # Mirrors the Postgres enum fallback_source.
@@ -288,7 +289,8 @@ def _commands(text: str) -> bool:
 # What a summary's words may be, token by token (MIT-1006); anything else drops it. A host, an
 # address, a flag, a file or a module path (`setup.py`, `evil.store`, `10.0.0.5`, `-c`) is
 # shaped like none of these, so it is dropped whatever its TLD or tool.
-_VERSION = r"[<>=!~^]*v?\d+(?:\.(?:\d+|x|\*)){0,2}(?:(?:a|b|rc|\.?dev|\.?post)\d*)?\+?"
+# Each part at most 4 digits, so `3405803783` and `203.0.29447` are not versions.
+_VERSION = r"[<>=!~^]*v?\d{1,4}(?:\.(?:\d{1,4}|x|\*)){0,2}(?:(?:a|b|rc|\.?dev|\.?post)\d*)?\+?"
 _PROSE = re.compile(
     # words, with inner hyphens or apostrophes and a C++ or C# suffix; `e.g.`; `64-bit`
     r"[a-z][a-z0-9]*(?:['\u2019-][a-z0-9]+)*(?:\+\+|#)?|[a-z](?:\.[a-z])+|\d+(?:-[a-z]+)+"
@@ -304,12 +306,30 @@ _PROGRAMS = frozenset({
 _OPEN = "\"'(\u201c\u2018"
 _CLOSE = "\"')\u201d\u2019,;:!?."
 _DASHES = ("", "-", "\u2013", "\u2014")
-# A module path ending in one of these is a host (`numpy.dev`, `torch.ai`); one that goes on
-# past it is a module path (`pandas.io.json`).
-_TLDS = frozenset({
-    "com", "net", "org", "io", "dev", "sh", "co", "ai", "xyz", "ru", "cn", "gg", "ly", "biz",
-    "cc", "tk", "top",
-})  # fmt: skip
+# A module path ending in a TLD or a private suffix is a host (`numpy.dev`, `requests.evil.store`,
+# `requests.internal`); one that goes on past it is a module path (`pandas.io.json`).
+_BYTE = 256
+_HOST_ENDS = TLDS | {
+    "corp", "example", "home", "internal", "intranet", "invalid", "lan", "local", "localdomain",
+    "localhost", "onion", "test",
+}  # fmt: skip
+
+
+def _address(word: str) -> bool:
+    """Whether a resolver reads the dotted number as an IPv4 address (`10.1`, `192.168.1`).
+
+    inet_aton's rules: 2 to 4 parts, a leading 0 means octal, every part but the last is one
+    byte and the last fills the bytes left. A bare number is never one here: `_VERSION` caps it
+    at 4 digits, which as an address is not routable.
+    """
+    parts = word.split(".")
+    if len(parts) not in (2, 3, 4) or not all(part.isdecimal() for part in parts):
+        return False
+    try:
+        *head, last = [int(part, 8 if part[0] == "0" else 10) for part in parts]
+    except ValueError:  # `09`: not octal, so inet_aton refuses it too
+        return False
+    return all(n < _BYTE for n in head) and last < _BYTE ** (5 - len(parts))
 
 
 def _allowed(token: str, package: Package) -> bool:
@@ -320,11 +340,15 @@ def _allowed(token: str, package: Package) -> bool:
     """
     word = token.lstrip(_OPEN).rstrip(_CLOSE)
     own = re.fullmatch(
-        rf"{re.escape(package.name)}((?:\.\w+)*)(?:[<>=!~^]{_VERSION})?", word, re.IGNORECASE
+        rf"{re.escape(package.name)}((?:\.\w+)*)(?:[<>=!~^]{_VERSION})?",
+        word,
+        re.IGNORECASE | re.ASCII,
     )
-    if word in _DASHES or (own and own[1].rpartition(".")[2].lower() not in _TLDS):
+    if word in _DASHES or (own and own[1].rpartition(".")[2].lower() not in _HOST_ENDS):
         return True
-    return _PROSE.fullmatch(word) is not None and word.lower() not in _PROGRAMS
+    return (
+        _PROSE.fullmatch(word) is not None and word.lower() not in _PROGRAMS and not _address(word)
+    )
 
 
 def _copies(text: str, findings: list[Finding]) -> bool:
