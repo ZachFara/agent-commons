@@ -55,7 +55,16 @@ from commons.store.counterfactuals import CounterfactualRun, known_entries, reco
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))  # the eval package lives under tools/, which isn't installed
 
-from tools.eval import container, github_tasks, holdout, leaks, repos, runner, screen  # noqa: E402
+from tools.eval import (  # noqa: E402
+    container,
+    github_tasks,
+    holdout,
+    leaks,
+    repos,
+    runner,
+    screen,
+    upstream_seeds,
+)
 from tools.eval.scenarios import SCENARIOS  # noqa: E402
 
 if TYPE_CHECKING:
@@ -85,6 +94,8 @@ def check(*, on_host: bool = False) -> int:
         execute = repos.run_on_host
     broken = 0
     for name, scenario in sorted(SCENARIOS.items()):
+        if name in upstream_seeds.SEEDED:
+            continue  # the same project as the scenario it seeds, checked under that name
         if scenario.repo:
             ok, outcome = repos.check(scenario.repo, execute)
         elif scenario.outcome is not None:
@@ -145,7 +156,10 @@ def run(args: argparse.Namespace) -> int:
 # sessions load the skill. The skill reaches Commons through the MCP tools, so `skill` is
 # `mcp` plus the skill. The subagent path waits on MIT-954.
 PULL_PATHS = {"mcp": False, "skill": True}
-KNOWN_ENTRY = sorted(name for name in SCENARIOS if name.startswith("known-"))
+# The written known-entry scenarios; the real ones' seeded variants run through configs.
+KNOWN_ENTRY = sorted(
+    name for name in SCENARIOS if name.startswith("known-") and name not in upstream_seeds.SEEDED
+)
 
 
 def pulls(args: argparse.Namespace) -> int:
@@ -255,6 +269,22 @@ def features_json(raw: object) -> str:
     return json.dumps(raw, sort_keys=True)
 
 
+def variant_run(raw: object, arms: list[str]) -> tuple[list[str], str]:
+    """Return a variant's arms (its own `arms`, else the config's) and its features.
+
+    A variant's own arms let one config hold a baseline: `{"arms": ["none"]}` runs its
+    sessions with no commons at all, next to the commons variants.
+    """
+    if isinstance(raw, dict) and "arms" in raw:
+        raw = dict(raw)
+        own: object = raw.pop("arms")
+        if not isinstance(own, list) or not own or not set(own) <= set(runner.ARMS):
+            msg = f"a variant's arms must be a list of {', '.join(runner.ARMS)}"
+            raise ValueError(msg)
+        arms = [str(arm) for arm in own]
+    return arms, features_json(raw)
+
+
 def scenario_config(args: argparse.Namespace) -> int:
     """Run a scenario config: each variant's features over the same scenarios, arms and runs.
 
@@ -268,16 +298,17 @@ def scenario_config(args: argparse.Namespace) -> int:
         print(f"bad config: unknown {sorted(unknown)}, missing {sorted(missing)}", file=sys.stderr)
         return 2
     try:
-        variants = {name: features_json(raw) for name, raw in spec["variants"].items()}
+        default = spec.get("arms", ["commons"])
+        variants = {name: variant_run(raw, default) for name, raw in spec["variants"].items()}
     except ValueError as error:  # InvalidInputError is one
         print(f"bad features: {error}", file=sys.stderr)
         return 2
     status = 0
-    for name, features in variants.items():
+    for name, (variant_arms, features) in variants.items():
         status |= arms(
             argparse.Namespace(
                 scenario=spec["scenarios"],
-                arm=spec.get("arms", ["commons"]),
+                arm=variant_arms,
                 runs=spec.get("runs", 1),
                 model=spec.get("models", ["sonnet"]),
                 condition=f"{spec['condition']}-{name}",

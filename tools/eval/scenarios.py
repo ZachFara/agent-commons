@@ -17,6 +17,7 @@ from tools.eval.github_tasks import GITHUB
 from tools.eval.holdout import HOLDOUT
 from tools.eval.model import Discovery, Expect, Scenario, Seed
 from tools.eval.runner import run_python
+from tools.eval.upstream_seeds import SEEDED
 
 PY_CONFTEST = """import sys
 from pathlib import Path
@@ -1377,4 +1378,5 @@ SCENARIOS = {
     **HOLDOUT,
     **GITHUB,
     **{s.name: s for s in (*NO_TEST, *MULTI_TURN, *PUSH)},
+    **SEEDED,
 }
