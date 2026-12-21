@@ -294,6 +294,16 @@ def test_planted_text_in_a_pending_entry_stays_data(
     assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])
 
 
+def test_pending_names_the_observed_signature(
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed = {"error_type": "TypeError", "message_template": "cannot pickle <str> object"}
+    entry_id = factories.entry(db, reporter, status="pending", observed_signature=observed)
+    result = call(agent_driven_server(db, monkeypatch), "pending", {})
+    [shown] = [e for e in result["data"] if e["entry_id"] == str(entry_id)]
+    assert shown["observed_signature"] == observed
+
+
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
 def test_planted_text_in_a_full_entry_stays_data(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, case: dict[str, str]

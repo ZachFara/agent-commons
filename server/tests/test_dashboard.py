@@ -711,6 +711,20 @@ def test_queue_shows_what_a_correction_says_the_docs_say(
     assert queued[entry_id].docs_say == claim
 
 
+def test_queue_and_entry_page_show_the_observed_signature_an_entry_is_pushed_on(
+    client: TestClient, db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    """Capture's signature is what failure pushes match, so the reviewer sees it (MIT-1043)."""
+    observed = {"error_type": "TypeError", "message_template": "cannot pickle <str> object"}
+    entry_id = factories.entry(db, reporter, status="pending", observed_signature=observed)
+    shown = "TypeError: cannot pickle &lt;str&gt; object"
+
+    assert shown in client.get("/queue").text
+    assert shown in client.get(f"/entries/{entry_id}").text
+    queued = {e.entry_id: e for e in pending_entries(db, 50)}
+    assert queued[entry_id].observed_signature == observed
+
+
 def test_after_a_review_you_return_to_the_page_you_were_on(
     client: TestClient, db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:

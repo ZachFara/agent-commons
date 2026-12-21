@@ -15,6 +15,7 @@ _ERASE_ENTRIES = """
 UPDATE entries SET deleted_at = coalesce(deleted_at, now()),
     symptom = '', cause = '', fix = '', repro = NULL, aliases = '{}',
     failed_approaches = '{}', anchors = '[]', error_signature_hash = NULL,
+    observed_signature = NULL,
     applies_to_versions = NULL, verification = NULL, author_agent = NULL, docs_say = NULL,
     environment = jsonb_strip_nulls(jsonb_build_object('language',
         substring(environment->>'language' from '^\\S+ \\d+(?:\\.\\d+)?')))

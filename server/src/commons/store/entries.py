@@ -64,16 +64,21 @@ def set_derived(
 ) -> None:
     """Store what code derives from the entry's text: anchors, error signature, versions.
 
-    A fork's entry keeps the signature its recovery's hooks observed (MIT-1043), whatever the
-    text says now.
+    An entry with an observed signature (capture, MIT-1043) keeps that hash; `drop_observed`
+    first gives it the symptom's.
     """
     conn.execute(
         "UPDATE entries SET anchors = %(anchors)s, applies_to_versions = %(applies)s, "
-        "error_signature_hash = CASE WHEN trigger_type = 'fork' "
-        " THEN coalesce(error_signature_hash, %(signature)s) ELSE %(signature)s END "
+        "error_signature_hash = CASE WHEN observed_signature IS NOT NULL "
+        " THEN error_signature_hash ELSE %(signature)s END "
         "WHERE id = %(id)s",
         {"anchors": Jsonb(anchors), "applies": applies_to, "signature": signature, "id": entry_id},
     )
+
+
+def drop_observed(conn: Connection, entry_id: UUID) -> None:
+    """Forget the entry's observed signature, so the next `set_derived` stores the symptom's."""
+    conn.execute("UPDATE entries SET observed_signature = NULL WHERE id = %s", (entry_id,))
 
 
 def derivable_entries(conn: Connection) -> list[dict[str, Any]]:
@@ -81,7 +86,7 @@ def derivable_entries(conn: Connection) -> list[dict[str, Any]]:
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
             "SELECT id, symptom, fix, environment, anchors, error_signature_hash, "
-            "applies_to_versions, trigger_type::text FROM entries "
+            "applies_to_versions, observed_signature IS NOT NULL AS observed FROM entries "
             "WHERE deleted_at IS NULL ORDER BY created_at, id FOR UPDATE"
         )
         return cursor.fetchall()

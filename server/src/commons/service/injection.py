@@ -219,7 +219,7 @@ def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Cand
         found = shared_hits(conn, _anchored(conn, cue))  # MIT-970 k rule, as in search
     else:
         found = find_shared(conn, request)  # MIT-970 k rule, ranked before the cut (MIT-984)
-        found = _signature_first(conn, found, cue)
+        found = _signature_first(conn, request, found, cue.signature)
     check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
     return [(hit, check) for hit in found]
 
@@ -287,18 +287,19 @@ def _fit(
     return fitted
 
 
-def _signature_first(conn: Connection, hits: list[SearchHit], cue: Cue) -> list[SearchHit]:
+def _signature_first(
+    conn: Connection, request: SearchRequest, hits: list[SearchHit], signature: str | None
+) -> list[SearchHit]:
     """Put entries with the failure's error signature first, as full matches; then text hits.
 
     The failure cue is the top fixes for the error signature (the note's Querying section), so
-    they are found by the stored signature, whatever the entry's wording (MIT-1043).
+    they are found by the stored signature, whatever the entry's wording (MIT-1043), among the
+    entries search would match the cue's language and text to at all.
     """
-    if cue.signature is None:
+    if signature is None:
         return hits
-    libraries = (cue.environment or {}).get("libraries")
-    versions = libraries if isinstance(libraries, dict) else {}
     # MIT-970 k rule, as in search
-    exact = shared_hits(conn, signature_hits(conn, cue.signature, versions))
+    exact = shared_hits(conn, signature_hits(conn, request, signature))
     ids = {hit.entry_id for hit in exact}
     return exact + [hit for hit in hits if hit.entry_id not in ids]
 

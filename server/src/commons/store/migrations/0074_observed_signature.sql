@@ -1,0 +1,35 @@
+-- A fork's entry is pushed on the error signature its recovery's hooks observed (MIT-1043).
+-- observed_signature: that signature's error type and message template, set when capture
+--   (store/recoveries.py finish_capture) took error_signature_hash from the recovery instead
+--   of the symptom; NULL when the hash is the symptom's own. Review pages show it, so a
+--   reviewer sees what the entry is pushed on. An edit that changes the symptom clears it.
+-- The hash is a key a hosted client reports, so it is taken only when consistent with the
+-- entry: the error type appears in the symptom and, when the event has a message template,
+-- every word of the template (placeholders dropped) is a word of the symptom and the hash is
+-- the one those fields give. finish_capture applies the same rule.
+ALTER TABLE entries
+    ADD COLUMN observed_signature jsonb CHECK (jsonb_typeof(observed_signature) = 'object');
+
+-- Existing fork entries, from their linked recovery's last failure (kinds compared as text:
+-- a fresh database adds enum values in this same transaction).
+UPDATE entries e SET error_signature_hash = o.sig->>'hash',
+    observed_signature = jsonb_build_object('error_type', o.sig->>'error_type',
+        'message_template', coalesce(o.sig->>'message_template', ''))
+FROM recoveries r
+CROSS JOIN LATERAL (
+    SELECT f.data->'error_signature' AS sig FROM task_events f
+    WHERE f.task_id = r.task_id AND f.kind::text = 'test_run' AND f.created_at <= r.passed_at
+      AND f.data->'error_signature'->>'hash' = ANY(r.error_signature_hashes)
+    ORDER BY f.created_at DESC LIMIT 1
+) o
+WHERE r.captured_entry_id = e.id AND e.trigger_type::text = 'fork' AND e.deleted_at IS NULL
+  AND coalesce(o.sig->>'error_type', '') <> ''
+  AND strpos(e.symptom, o.sig->>'error_type') > 0
+  AND (coalesce(o.sig->>'message_template', '') = '' OR (
+      tsvector_to_array(to_tsvector('english',
+          regexp_replace(o.sig->>'message_template', '<\w+>', ' ', 'g')))
+        <@ tsvector_to_array(to_tsvector('english', e.symptom))
+      AND left(encode(sha256(convert_to(concat_ws(E'\n', o.sig->>'error_type',
+          o.sig->>'message_template', coalesce(o.sig->>'library', '')), 'UTF8')), 'hex'), 16)
+        = o.sig->>'hash'
+  ));

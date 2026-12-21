@@ -48,7 +48,7 @@ def applies_to(fix: str, environment: Mapping[str, object]) -> str | None:
 def store_derived(
     conn: Connection, entry_id: UUID, symptom: str, fix: str, environment: Mapping[str, object]
 ) -> None:
-    """Derive and store the entry's anchors and signature."""
+    """Derive and store the entry's anchors and signature (an observed signature stays)."""
     derived = derive(symptom, fix, environment)
     set_derived(conn, entry_id, derived.anchors, derived.signature, derived.applies_to)
 
@@ -90,6 +90,6 @@ def backfill(conn: Connection, *, apply: bool) -> list[Backfilled]:
 def _backfilled(row: dict[str, Any]) -> Backfilled | None:
     before = Derived(row["anchors"], row["error_signature_hash"], row["applies_to_versions"])
     after = derive(row["symptom"], row["fix"], row["environment"])
-    if row["trigger_type"] == "fork" and before.signature:  # observed, as `set_derived` keeps it
+    if row["observed"]:  # the recovery's, which `set_derived` keeps (MIT-1043)
         after = replace(after, signature=before.signature)
     return None if after == before else Backfilled(row["id"], before, after)

@@ -50,6 +50,19 @@ LEFT JOIN LATERAL (
 LEFT JOIN ({stats}) o ON o.entry_id = e.id
 """.replace("{stats}", OUTCOME_STATS)
 
+# The words relevance scores an entry by (decision 0025): its symptom, aliases and domains, and
+# its cause and fix.
+_TEXT_WORDS = """
+    tsvector_to_array(to_tsvector('english', e.symptom || ' ' || array_to_string(e.aliases, ' ')
+        || ' ' || array_to_string(e.domains, ' '))) AS symptom_words,
+    tsvector_to_array(to_tsvector('english', e.cause || ' ' || e.fix)) AS body_words"""
+# The caller's language, if it gave one, against the entry's.
+_LANGUAGE = """(
+      %(language)s::text IS NULL
+      OR e.environment->>'language' IS NULL
+      OR lower(split_part(e.environment->>'language', ' ', 1)) = %(language)s
+  )"""
+
 # Decision 0025, replacing 0012's ordering. Candidates share at least one stemmed word with
 # the query (OR of plainto_tsquery lexemes); `relevance` then scores each by rarity-weighted
 # coverage, drops those under MIN_RELEVANCE, and the score is relevance x version factor x the
@@ -57,26 +70,20 @@ LEFT JOIN ({stats}) o ON o.entry_id = e.id
 _CANDIDATES = (
     """
 WITH q AS (SELECT replace(plainto_tsquery('english', %(query)s)::text, '&', '|') AS text)
-SELECT"""
-    + _HIT_COLUMNS
-    + """,
-    tsvector_to_array(to_tsvector('english', e.symptom || ' ' || array_to_string(e.aliases, ' ')
-        || ' ' || array_to_string(e.domains, ' '))) AS symptom_words,
-    tsvector_to_array(to_tsvector('english', e.cause || ' ' || e.fix)) AS body_words
-FROM q, entries e"""
-    + _HIT_JOINS
-    + """WHERE q.text <> ''
+SELECT {columns},{words}
+FROM q, entries e {joins}
+WHERE q.text <> ''
   AND {searchable}
   AND e.search_vector @@ q.text::tsquery
-  AND (
-      %(language)s::text IS NULL
-      OR e.environment->>'language' IS NULL
-      OR lower(split_part(e.environment->>'language', ' ', 1)) = %(language)s
-  )
+  AND {language}
 ORDER BY ts_rank_cd(e.search_vector, q.text::tsquery) DESC, e.created_at DESC
 LIMIT %(candidates)s
-"""
-).replace("{searchable}", _SEARCHABLE)
+""".replace("{columns}", _HIT_COLUMNS)
+    .replace("{words}", _TEXT_WORDS)
+    .replace("{joins}", _HIT_JOINS)
+    .replace("{searchable}", _SEARCHABLE)
+    .replace("{language}", _LANGUAGE)
+)
 
 _ENTRY_HITS = (
     "SELECT" + _HIT_COLUMNS + "\nFROM entries e" + _HIT_JOINS + "WHERE e.id = ANY(%(ids)s)"
@@ -102,10 +109,9 @@ _HIT_FIELDS = {f.name for f in fields(SearchHit)}
 
 def find_entries(conn: Connection, request: SearchRequest) -> list[SearchHit]:
     """Return approved entries relevant to the request, best first."""
-    row = conn.execute(_QUERY_WORDS, {"query": request.query, "generic": GENERIC_WORDS}).fetchone()
-    if row is None or not row[0]:
+    words = _query_words(conn, request.query)
+    if words is None:
         return []
-    query, generic, total = frozenset(row[0]), frozenset(row[1]), row[2]
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
             _CANDIDATES,
@@ -117,28 +123,48 @@ def find_entries(conn: Connection, request: SearchRequest) -> list[SearchHit]:
             },
         )
         candidates = cursor.fetchall()
-    words = set(query).union(*(c["symptom_words"] + c["body_words"] for c in candidates))
-    frequency: dict[str, int] = dict(conn.execute(_FREQUENCY, {"words": list(words)}).fetchall())
     asked_libraries = (request.environment or {}).get("libraries")
     hits = []
-    for candidate in candidates:
+    for candidate, fit in zip(candidates, _fits(conn, words, candidates), strict=True):
         retired = candidate["status"] == "retired"
         if retired and not shown_despite_fix(candidate["fixed_in"], asked_libraries):
             continue  # retired, and the caller is on a fixed version (decision 0026)
-        lexemes = Lexemes(
-            query=query,
-            symptom=frozenset(candidate["symptom_words"]),
-            body=frozenset(candidate["body_words"]),
-            frequency=frequency,
-            entries=total,
-            generic=generic,
-        )
-        fit = relevance(lexemes)
         if fit >= MIN_RELEVANCE:
             versions = version_factor(asked_libraries, candidate["environment"].get("libraries"))
             hits.append(_hit(candidate, relevance=fit, version_factor=versions))
     hits.sort(key=lambda hit: hit.score, reverse=True)
     return hits[: request.limit]
+
+
+_QueryWords = tuple[frozenset[str], frozenset[str], int]  # the query's, the generic, entries
+
+
+def _query_words(conn: Connection, query: str) -> _QueryWords | None:
+    """Return the query's stemmed words, the generic ones and how many entries can show."""
+    row = conn.execute(_QUERY_WORDS, {"query": query, "generic": GENERIC_WORDS}).fetchone()
+    if row is None or not row[0]:
+        return None
+    return frozenset(row[0]), frozenset(row[1]), row[2]
+
+
+def _fits(conn: Connection, words: _QueryWords, candidates: list[dict[str, Any]]) -> list[float]:
+    """Return each candidate's relevance to the query (`_TEXT_WORDS`), by word rarity."""
+    query, generic, total = words
+    every = set(query).union(*(c["symptom_words"] + c["body_words"] for c in candidates))
+    frequency: dict[str, int] = dict(conn.execute(_FREQUENCY, {"words": list(every)}).fetchall())
+    return [
+        relevance(
+            Lexemes(
+                query=query,
+                symptom=frozenset(c["symptom_words"]),
+                body=frozenset(c["body_words"]),
+                frequency=frequency,
+                entries=total,
+                generic=generic,
+            )
+        )
+        for c in candidates
+    ]
 
 
 def entry_hits(conn: Connection, entry_ids: list[UUID]) -> dict[UUID, SearchHit]:
@@ -243,29 +269,48 @@ def anchored_hits(
 
 
 # Approved entries with this error signature (the failure paths' cue, MIT-1043), by the
-# indexed column: a captured entry keeps the signature its recovery's hooks observed.
+# indexed column: a captured entry keeps the signature its recovery's hooks observed. Search's
+# language filter applies, as it does to text candidates.
 _SIGNATURE_HITS = (
     """
-SELECT {columns}
+SELECT {columns}, {words}
 FROM entries e {joins}
 WHERE {searchable} AND e.status = 'approved' AND e.error_signature_hash = %(signature)s
+  AND {language}
 ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
 LIMIT %(candidates)s
 """.replace("{columns}", _HIT_COLUMNS)
+    .replace("{words}", _TEXT_WORDS)
     .replace("{joins}", _HIT_JOINS)
     .replace("{searchable}", _SEARCHABLE)
+    .replace("{language}", _LANGUAGE)
 )
 
 
-def signature_hits(
-    conn: Connection, signature: str, libraries: dict[str, object]
-) -> list[SearchHit]:
-    """Return approved entries with this error signature, scored by version and outcome."""
-    params = {"signature": signature, "candidates": CANDIDATES, **OUTCOME_STATS_PARAMS}
+def signature_hits(conn: Connection, request: SearchRequest, signature: str) -> list[SearchHit]:
+    """Return approved entries with this error signature, scored by version and outcome.
+
+    Each is a full match, but only if its text also clears search's relevance floor
+    (MIN_RELEVANCE) for the request's query: the stored hash alone never makes an entry about
+    an error.
+    """
+    words = _query_words(conn, request.query)
+    if words is None:
+        return []
+    params = {
+        "signature": signature,
+        "language": request.language(),
+        "candidates": CANDIDATES,
+        **OUTCOME_STATS_PARAMS,
+    }
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(_SIGNATURE_HITS, params)
         rows = cursor.fetchall()
-    return _scored(rows, libraries)
+    kept = [
+        row for row, fit in zip(rows, _fits(conn, words, rows), strict=True) if fit >= MIN_RELEVANCE
+    ]
+    libraries = (request.environment or {}).get("libraries")
+    return _scored(kept, libraries if isinstance(libraries, dict) else {})
 
 
 def _scored(rows: list[dict[str, Any]], libraries: dict[str, object]) -> list[SearchHit]:

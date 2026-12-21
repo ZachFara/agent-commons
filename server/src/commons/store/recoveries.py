@@ -193,6 +193,25 @@ def start_capture(conn: Connection, recovery_id: UUID, prompt_version_id: UUID |
     )
 
 
+# Whether the observed signature `o.sig` (a test_run event's) fits the entry `e` (MIT-1043).
+# A hosted client reports the hash, and the failure pushes take it as a full match, so it is
+# taken only if the entry is about that error: its type appears in the symptom and, when the
+# event kept a message template (local and full_trace), every word of the template is a word
+# of the symptom and the hash is the one those fields give (privacy/error_signatures.py).
+_CONSISTENT = """(
+    coalesce(o.sig->>'error_type', '') <> ''
+    AND strpos(e.symptom, o.sig->>'error_type') > 0
+    AND (coalesce(o.sig->>'message_template', '') = '' OR (
+        tsvector_to_array(to_tsvector('english',
+            regexp_replace(o.sig->>'message_template', '<\\w+>', ' ', 'g')))
+          <@ tsvector_to_array(to_tsvector('english', e.symptom))
+        AND left(encode(sha256(convert_to(concat_ws(E'\\n', o.sig->>'error_type',
+            o.sig->>'message_template', coalesce(o.sig->>'library', '')), 'UTF8')), 'hex'), 16)
+          = o.sig->>'hash'
+    ))
+)"""
+
+
 def finish_capture(
     conn: Connection,
     recovery_id: UUID,
@@ -220,20 +239,24 @@ def finish_capture(
         "  FROM task_events p WHERE p.task_id = r.task_id AND p.kind = 'command_run' "
         "  AND p.created_at = r.passed_at LIMIT 1)), "
         " author_agent = coalesce(e.author_agent, '{}') || '{\"subagent\": false}', "
-        # the error the hooks saw on the check's last failure, not the fork's wording (MIT-1043)
-        " error_signature_hash = coalesce((SELECT f.data->'error_signature'->>'hash' "
-        "  FROM task_events f WHERE f.task_id = r.task_id AND f.kind = 'test_run' "
-        "  AND f.created_at <= r.passed_at "
-        "  AND f.data->'error_signature'->>'hash' = ANY(r.error_signature_hashes) "
-        "  ORDER BY f.created_at DESC LIMIT 1), e.error_signature_hash) "
+        # the error the hooks saw on the check's last failure, if the entry is about it
+        " error_signature_hash = CASE WHEN {consistent} THEN o.sig->>'hash' "
+        "  ELSE e.error_signature_hash END, "
+        " observed_signature = CASE WHEN {consistent} THEN jsonb_build_object("
+        "  'error_type', o.sig->>'error_type', "
+        "  'message_template', coalesce(o.sig->>'message_template', '')) END "
         " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
+        " LEFT JOIN LATERAL (SELECT f.data->'error_signature' AS sig FROM task_events f "
+        "  WHERE f.task_id = r.task_id AND f.kind = 'test_run' AND f.created_at <= r.passed_at "
+        "  AND f.data->'error_signature'->>'hash' = ANY(r.error_signature_hashes) "
+        "  ORDER BY f.created_at DESC LIMIT 1) o ON true "
         " WHERE r.id = %(r)s AND e.task_id = %(t)s AND e.created_by = t.reporter_id "
         " RETURNING e.id, e.created_at) "
         "UPDATE recoveries SET capture_cost = %(cost)s, "
         " captured_entry_id = (SELECT id FROM proposed ORDER BY created_at, id LIMIT 1), "
         " capture_status = CASE WHEN EXISTS (SELECT 1 FROM proposed) THEN 'captured' "
         "  WHEN %(failed)s THEN 'failed' ELSE 'declined' END::capture_status "
-        "WHERE id = %(r)s RETURNING capture_status::text",
+        "WHERE id = %(r)s RETURNING capture_status::text".replace("{consistent}", _CONSISTENT),
         {"r": recovery_id, "t": capture_task_id, "cost": Jsonb(cost), "failed": failed},
     ).fetchone()
     if row is None:

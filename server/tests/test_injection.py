@@ -469,17 +469,17 @@ def test_the_hosted_api_renders_the_injection(
 def test_a_hosted_failure_push_finds_entries_by_their_stored_signature(
     db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Outside full_trace the cue's text is only the error type; the signature finds the entry."""
+    """A full_trace cue: the entry's wording differs, the stored signature finds it (MIT-1043)."""
     http, task_id, body, _ = hosted_session(db, monkeypatch)
     holder = db.execute("SELECT reporter_id FROM tasks WHERE id = %s", (task_id,)).fetchone()
     assert holder is not None
-    signature = uuid.uuid4().hex[:16]
-    symptom = f"TypeError: {word()} raised from copy.copy(...) via __reduce_ex__(4)"
+    signature, error = uuid.uuid4().hex[:16], f"TypeError cannot pickle {word()} object"
+    symptom = f"{error} (raised from copy.copy(...) via __reduce_ex__(4)) in the job's state"
     entry_id = factories.entry(db, holder[0], symptom=symptom, error_signature_hash=signature)
     factories.entry(
         db, holder[0], symptom=symptom, error_signature_hash=signature, status="pending"
     )
-    cue = {**body, "query": "TypeError", "signature": signature}
+    cue = {**body, "query": error, "signature": signature}
 
     other = http.post("/api/hooks/inject", json={**cue, "signature": uuid.uuid4().hex[:16]})
     shown = http.post("/api/hooks/inject", json=cue).json()
@@ -488,6 +488,40 @@ def test_a_hosted_failure_push_finds_entries_by_their_stored_signature(
     assert shown["entry_ids"] == [str(entry_id)]
     logged = db.execute("SELECT relevance FROM retrievals WHERE task_id = %s", (task_id,))
     assert logged.fetchall() == [(1.0,)]
+
+
+@pytest.mark.parametrize(
+    ("symptom", "language", "pushed"),
+    [
+        ("TypeError: cannot pickle {w} object", "python", True),
+        ("KeyError: no such ledger row, an unrelated failure entirely", "python", False),
+        ("TypeError: cannot pickle {w} object", "rust", False),
+    ],
+    ids=["about-the-error", "below-the-relevance-floor", "other-language"],
+)
+def test_a_signature_match_still_needs_the_entry_to_be_about_the_error(
+    db: psycopg.Connection, reporter: uuid.UUID, symptom: str, language: str, *, pushed: bool
+) -> None:
+    """A stored hash alone never pushes: search's language filter and relevance floor apply."""
+    signature, words = uuid.uuid4().hex[:16], word()
+    entry_id = factories.entry(
+        db,
+        reporter,
+        symptom=symptom.format(w=words),
+        environment={"language": f"{language} 1.0"},
+        error_signature_hash=signature,
+    )
+    cue = Cue(
+        "failure",
+        f"TypeError cannot pickle {words} object",
+        {"language": "python"},
+        signature=signature,
+        error_type="TypeError",
+    )
+
+    shown = injection.decide_injection(db, uuid.uuid4(), cue, DEFAULT)
+
+    assert (shown is not None and entry_id in shown.entry_ids) is pushed
 
 
 def test_a_hosted_client_cannot_loosen_the_servers_limits(

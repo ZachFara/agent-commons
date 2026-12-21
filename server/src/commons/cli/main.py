@@ -157,10 +157,21 @@ def _pending(_args: argparse.Namespace) -> int:
             f"  symptom: {entry.symptom}\n  cause:   {entry.cause}\n"
             f"  fix:     {entry.fix}\n"
             + (f"  docs say: {entry.docs_say} (correction)\n" if entry.docs_say else "")
+            + _pushed_on(entry.observed_signature)
             + "\n"
         )
     sys.stdout.write(f"{len(entries)} entries awaiting human review\n")
     return 0
+
+
+def _pushed_on(observed: dict[str, str] | None) -> str:
+    """Return the error a captured entry is pushed on, as the hooks saw it (MIT-1043)."""
+    if observed is None:
+        return ""
+    error = ": ".join(
+        part for part in (observed["error_type"], observed["message_template"]) if part
+    )
+    return f"  pushed on: {error} (observed at capture)\n"
 
 
 def _status(_args: argparse.Namespace) -> int:

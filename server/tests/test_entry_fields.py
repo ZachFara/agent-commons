@@ -228,18 +228,24 @@ def test_an_edit_rederives_and_keeps_failed_approaches(
     )
 
 
-@pytest.mark.usefixtures("cli_on_db")
-def test_a_fork_entry_keeps_its_observed_signature_through_edits_and_backfill(
-    db: psycopg.Connection, reporter: uuid.UUID, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Capture stores the signature the hooks saw (MIT-1043); the text never overwrites it."""
-    observed = uuid.uuid4().hex[:16]
-    symptom = "ModuleNotFoundError: No module named 'yaml' (from the loader's import hook)"
-    entry_id = factories.entry(
-        db, reporter, symptom=symptom, trigger_type="fork", error_signature_hash=observed
+OBSERVED = {"error_type": "ModuleNotFoundError", "message_template": "No module named <str>"}
+
+
+def observed_entry(db: psycopg.Connection, reporter: uuid.UUID, observed: str) -> uuid.UUID:
+    """A fork's entry whose signature capture took from its recovery (MIT-1043)."""
+    return factories.entry(
+        db,
+        reporter,
+        symptom="ModuleNotFoundError: No module named 'yaml' (from the loader's import hook)",
+        trigger_type="fork",
+        error_signature_hash=observed,
+        observed_signature=OBSERVED,
     )
-    edited = Proposal(
-        symptom="ModuleNotFoundError: No module named 'yaml'",
+
+
+def edit(symptom: str) -> Proposal:
+    return Proposal(
+        symptom=symptom,
         environment={"language": "python 3.12"},
         cause="PyYAML was not installed.",
         fix="pip install pyyaml",
@@ -248,14 +254,44 @@ def test_a_fork_entry_keeps_its_observed_signature_through_edits_and_backfill(
         task_id=uuid.uuid4(),
     )
 
-    lifecycle.edit_entry(db, entry_id, edited, "clearer")
+
+@pytest.mark.usefixtures("cli_on_db")
+def test_an_observed_signature_survives_backfill_and_edits_that_keep_the_symptom(
+    db: psycopg.Connection, reporter: uuid.UUID, capsys: pytest.CaptureFixture[str]
+) -> None:
+    observed = uuid.uuid4().hex[:16]
+    entry_id = observed_entry(db, reporter, observed)
+    symptom = db.execute("SELECT symptom FROM entries WHERE id = %s", (entry_id,)).fetchone()
+    assert symptom
+
+    lifecycle.edit_entry(db, entry_id, edit(symptom[0]), "clearer fix")
     db.execute("UPDATE entries SET anchors = '[]' WHERE id = %s", (entry_id,))
     assert main(["admin", "backfill-anchors", "--apply"]) == 0
 
-    assert (
-        f"{entry_id}  signature {observed} -> {observed}  anchors 0 -> 2" in capsys.readouterr().out
+    assert f"{entry_id}  signature {observed} -> {observed}  anchors 0 -> 2" in (
+        capsys.readouterr().out
     )
-    assert derived(db, entry_id)[1] == observed
+    row = db.execute(
+        "SELECT error_signature_hash, observed_signature FROM entries WHERE id = %s", (entry_id,)
+    ).fetchone()
+    assert row == (observed, OBSERVED)
+
+
+def test_an_edit_that_changes_the_symptom_drops_the_observed_signature(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    """The reviewer rewrote what the entry is about: it is pushed on its new symptom's."""
+    entry_id = observed_entry(db, reporter, uuid.uuid4().hex[:16])
+    edited = edit("ModuleNotFoundError: No module named 'yaml'")
+
+    lifecycle.edit_entry(db, entry_id, edited, "clearer")
+
+    own = error_signature(edited.symptom)
+    assert own
+    row = db.execute(
+        "SELECT error_signature_hash, observed_signature FROM entries WHERE id = %s", (entry_id,)
+    ).fetchone()
+    assert row == (own.hash, None)
 
 
 def test_deletion_erases_failed_approaches_and_derived_fields(

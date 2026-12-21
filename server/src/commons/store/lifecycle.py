@@ -77,10 +77,11 @@ ORDER BY v.created_at DESC
 
 
 def locked_entry(conn: Connection, entry_id: UUID) -> dict[str, Any]:
-    """Return the entry's status, revision, failed approaches and docs_say, locking the row."""
+    """Return the entry's status, revision, symptom, failed approaches and docs_say, locked."""
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
-            "SELECT status::text AS status, revision, failed_approaches, docs_say FROM entries "
+            "SELECT status::text AS status, revision, symptom, failed_approaches, docs_say "
+            "FROM entries "
             "WHERE id = %s FOR UPDATE",
             (entry_id,),
         )

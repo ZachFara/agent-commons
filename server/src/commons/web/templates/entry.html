@@ -21,6 +21,7 @@
 <div class="grid two">
   <section class="card"><h2>Entry</h2><dl class="facts">
     {% if e.docs_say %}<dt>docs say</dt><dd>{{ e.docs_say }} <span class="badge warn">correction</span></dd>{% endif %}
+    {% if e.observed_signature %}<dt>pushed on</dt><dd><span class="mono">{{ e.observed_signature.error_type }}{% if e.observed_signature.message_template %}: {{ e.observed_signature.message_template }}{% endif %}</span> <span class="badge soft">observed at capture</span></dd>{% endif %}
     <dt>cause</dt><dd>{{ e.cause }}</dd><dt>fix</dt><dd>{{ e.fix }}</dd>
     {% if e.repro %}<dt>repro</dt><dd class="mono">{{ e.repro }}</dd>{% endif %}
     <dt>environment</dt><dd class="mono">{{ e.environment | tojson }}</dd>
