@@ -8,6 +8,7 @@ import pytest
 from fastmcp import FastMCP
 
 from commons.mcp.fork_proxy import REFUSED, build_fork_proxy
+from commons.privacy.redaction import scrub_json
 from commons.service import capture
 from commons.service.local_state import bind_privacy_mode
 from mcp_client import call
@@ -56,6 +57,26 @@ def test_full_trace_keeps_library_names_but_still_scrubs() -> None:
     assert sent is not None
     assert PLANTED not in str(sent)
     assert sent["environment"] == PROPOSAL["environment"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "shared"),
+    [
+        ("requests 2.31.0", "requests 2.31.0"),
+        ("requests git+https://github.com/acme/requests.git#abc", "requests"),
+        ("requests 2.31.0+acme.internal", "requests"),
+        ("requests /Users/jdoe/acme/requests", "requests"),
+        ("docker 24.0", "docker 24.0"),  # a common tool names no one
+        ("acme-cli 1.2.0", None),
+    ],
+)
+def test_outside_full_trace_a_tool_leaves_as_a_library_would(tool: str, shared: str | None) -> None:
+    """Whoever set `tool`, the fork or the fill: a public name, its version only if plain."""
+    sent = capture.outgoing({"environment": {"tool": tool}}, "entry", PUBLIC)
+    assert sent is not None
+    assert sent["environment"] == ({"tool": shared} if shared else {})
+    whole: dict[str, object] = {"environment": {"tool": tool}}
+    assert capture.outgoing(whole, "full_trace", PUBLIC) == scrub_json(whole)  # only scrubbed
 
 
 def test_local_mode_sends_nothing() -> None:

@@ -223,10 +223,29 @@ def test_an_observed_value_leaves_only_as_the_privacy_rules_allow(
     [got] = received
     assert TOKEN not in str(got)
     if mode == "entry":
-        assert got["environment"] == {"language": "node 22", "tool": "acme-cli", "os": "linux"}
+        assert got["environment"] == {"language": "node 22", "os": "linux"}  # acme-cli: internal
     else:
         assert "[REDACTED:github_token]" in got["environment"]["libraries"]["lodash"]
         assert got["environment"]["tool"] == "acme-cli 1.2.0+acme.internal"
+
+
+@pytest.mark.parametrize("mode", ["entry", "full_trace"])
+def test_a_public_tool_leaves_without_a_locked_spec_a_library_could_not_carry(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`tool` follows the libraries' rule outside full_trace: a git URL leaves the bare name."""
+    monkeypatch.setenv("COMMONS_STATE_DIR", str(tmp_path / "state"))
+    url = "git+https://github.com/acme/lodash.git#abc"
+    observe(monkeypatch, tmp_path / "observed.json", capture.Observed(None, {"lodash": url}))
+    session = str(uuid.uuid4())
+    server, received = upstream()
+    bind_privacy_mode(session, mode)
+    sent = {k: proposal({"tool": "lodash"})[k] for k in ("symptom", "fix", "environment")}
+
+    assert call(build_fork_proxy(server, session, lambda: frozenset({"lodash"})), "propose", sent)
+
+    [got] = received
+    assert got["environment"]["tool"] == ("lodash" if mode == "entry" else f"lodash {url}")
 
 
 def test_the_machine_observes_the_os_and_the_repos_locked_and_declared_libraries(

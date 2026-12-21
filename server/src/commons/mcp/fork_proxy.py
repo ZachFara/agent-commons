@@ -43,15 +43,12 @@ class ForkPrivacy(Middleware):
         if context.method != "tools/call":
             return await call_next(context)
         mode = bound_privacy_mode(self.session_id)  # read per call: the blame rule may drop it
-        public = self.public()
         arguments = dict(context.message.arguments or {})
         environment = arguments.get("environment")
         if context.message.name in PROPOSE_NAMES and isinstance(environment, dict):
             # Filled before it is shaped, so the observed values pass `outgoing` too (MIT-1044).
-            arguments["environment"] = capture.with_observed(
-                environment, capture.fork_observed(), None if mode == "full_trace" else public
-            )
-        shaped = capture.outgoing(arguments, mode, public)
+            arguments["environment"] = capture.with_observed(environment, capture.fork_observed())
+        shaped = capture.outgoing(arguments, mode, self.public())
         if shaped is None:
             raise tool_error(INVALID_INPUT, REFUSED)
         message = context.message.model_copy(update={"arguments": shaped})

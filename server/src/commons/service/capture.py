@@ -48,7 +48,7 @@ from commons.domain.errors import NotFoundError
 from commons.domain.lockfiles import named_libraries
 from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow, CheckKind
 from commons.domain.reporters import PrivacyDefault
-from commons.privacy.environment import package_name, shared_libraries
+from commons.privacy.environment import COMMON_TOOLS, package_name, shared_libraries
 from commons.privacy.redaction import scrub_json
 from commons.service import agent_text
 from commons.service.hook_install import commons_executable
@@ -218,7 +218,8 @@ def outgoing(
 
     The same rules as everything else the client sends (MIT-1037): local mode sends nothing;
     every string is scrubbed; outside full_trace (and a session the git-blame rule dropped to
-    entry is outside it) the environment keeps only public library names.
+    entry is outside it) the environment keeps only public library names, and `tool` follows
+    the same rule (`_shared_tool`).
     """
     if mode == "local":
         return None
@@ -228,10 +229,24 @@ def outgoing(
         libraries = environment.get("libraries")
         kept = shared_libraries(libraries, public) if isinstance(libraries, dict) else {}
         scrubbed["environment"] = {
-            **{k: v for k, v in environment.items() if k != "libraries"},
+            **{k: v for k, v in environment.items() if k not in {"libraries", "tool"}},
             **({"libraries": kept} if kept else {}),
+            **_shared_tool(environment.get("tool"), public),
         }
     return scrubbed
+
+
+def _shared_tool(tool: object, public: frozenset[str]) -> dict[str, str]:
+    """Return `tool` as a library would leave: a public or common name, its version only if plain.
+
+    A direct reference, a `+local` suffix or a path leaves the bare name; any other name drops
+    the tool.
+    """
+    name, _, spec = tool.strip().partition(" ") if isinstance(tool, str) else ("", "", "")
+    if not name or not (name.lower() in COMMON_TOOLS or package_name(name) in public):
+        return {}
+    version = shared_libraries({name: spec.strip()}, None).get(name, "")
+    return {"tool": f"{name} {version}".strip()}
 
 
 def fork_observed() -> dict[str, Any]:
@@ -247,19 +262,13 @@ def fork_observed() -> dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def with_observed(
-    environment: dict[str, Any],
-    observed: Mapping[str, Any],
-    public: frozenset[str] | None = None,
-) -> dict[str, Any]:
+def with_observed(environment: dict[str, Any], observed: Mapping[str, Any]) -> dict[str, Any]:
     """Return a fork's `propose` environment with what this machine observed put in.
 
     Observed values win over the copy's text: each library it names that the repo locks gets
     the locked version, a `tool` that is a locked library gets its version, and the OS is this
-    machine's. No library is added: which ones matter is the copy's call. With `public` (a
-    call leaving outside full_trace), only a public tool is filled: `outgoing` filters only
-    libraries, so an internal tool's version would leave. The checks that follow
-    (`validate_proposal`, `outgoing`, `for_sharing`) are unchanged.
+    machine's. No library is added: which ones matter is the copy's call. The checks that
+    follow (`validate_proposal`, `outgoing`, `for_sharing`) are unchanged.
     """
     libraries = observed.get("libraries")
     locked = (
@@ -273,11 +282,7 @@ def with_observed(
         filled["libraries"] = {n: locked.get(package_name(n), v) for n, v in named.items()}
     tool = environment.get("tool")
     name = tool.split()[0] if isinstance(tool, str) and tool.split() else None
-    if (
-        name is not None
-        and package_name(name) in locked
-        and (public is None or package_name(name) in public)
-    ):
+    if name is not None and package_name(name) in locked:
         filled["tool"] = f"{name} {locked[package_name(name)]}"
     if isinstance(observed.get("os"), str):
         filled["os"] = observed["os"]
