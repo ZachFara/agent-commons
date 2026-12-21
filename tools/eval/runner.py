@@ -77,15 +77,6 @@ BUILTIN_TOOLS = [
     "Bash(npm test*)",
     "Bash(sh *)",
 ]
-COMMONS_TOOLS = [
-    "mcp__commons__search",
-    "mcp__commons__propose",
-    "mcp__commons__report",
-    "mcp__commons__approve",
-    "mcp__commons__reject",
-    "mcp__commons__pending",
-    "mcp__commons__status",
-]
 # Context7's remote server (context7.com/docs). Its tools are named mcp__<server name>__<tool>.
 CONTEXT7_URL = "https://mcp.context7.com/mcp"
 CONTEXT7_KEY = "CONTEXT7_API_KEY"
@@ -670,18 +661,17 @@ def run_session(
 
 
 def allowed_tools(variant: str, arm: str = "commons") -> list[str]:
-    """Return the session's allowed tools: the arm's servers' tools, commons tools renamed.
+    """Return the session's allowed tools: the arm's servers' tools.
 
-    Search and propose take the variant's names.
+    The commons tools are the ones its server serves under the variant (`tool_names`). An
+    agent-driven run is allowed what it was before MIT-1023, which left out `commons_get`.
     """
     tools = list(BUILTIN_TOOLS)
     if has_commons(arm):
         shown = agent_text.resolve(variant)
-        renamed = {
-            "mcp__commons__search": f"mcp__commons__{shown.search_name}",
-            "mcp__commons__propose": f"mcp__commons__{shown.propose_name}",
-        }
-        tools += [renamed.get(tool, tool) for tool in COMMONS_TOOLS]
+        served = agent_text.tool_names(shown)
+        left_out = agent_text.GET_NAME if shown.agent_driven else None
+        tools += [f"mcp__commons__{name}" for name in served if name != left_out]
     if "context7" in ARM_SERVERS[arm]:
         tools += CONTEXT7_TOOLS
     return tools

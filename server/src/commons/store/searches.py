@@ -1,9 +1,10 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from commons.domain.models import Agent
 from commons.domain.reporters import PrivacyDefault
 from commons.domain.search import SearchRecord
 from commons.store.connection import Connection
@@ -33,6 +34,8 @@ class Searcher:
     model_id: UUID
     prompt_version_id: UUID | None  # None outside the MCP tools (decision MIT-566)
     excluded: bool  # a test key's searches never count (decision 0030)
+    # the harness shown the results; retrievals keep it (note §17)
+    agent: Agent = field(default_factory=Agent)
 
 
 def record_search(conn: Connection, record: SearchRecord, searcher: Searcher) -> UUID:

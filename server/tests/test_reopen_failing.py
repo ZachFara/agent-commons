@@ -91,7 +91,7 @@ def reopens(db: psycopg.Connection, entry_id: uuid.UUID) -> list[tuple[str, str]
 
 def searchable(server: FastMCP, word: str) -> bool:
     arguments = {"query": f"{word} broke the build", "task_id": str(uuid.uuid4()), "model": "m"}
-    return bool(call(server, "search", arguments)["data"])
+    return bool(call(server, "commons_search", arguments)["data"])
 
 
 def queued(db: psycopg.Connection) -> set[uuid.UUID]:
@@ -119,7 +119,8 @@ def test_a_human_approved_entry_that_keeps_failing_is_reopened(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
     entry_id, word = approved(db, reporter)
-    outcomes(db, entry_id, others, {"tests_failed": 2, "error_persisted": 1, "tests_passed": 2})
+    # Below the automatic retirement's five credited verdicts (MIT-1029), which runs first.
+    outcomes(db, entry_id, others, {"tests_failed": 2, "error_persisted": 1, "tests_passed": 1})
     assert searchable(server, word)
 
     rank(db)
@@ -134,7 +135,7 @@ def test_a_human_approve_puts_a_reopened_entry_back_for_good(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
     entry_id, word = approved(db, reporter)
-    outcomes(db, entry_id, others, {"tests_failed": 3, "tests_passed": 2})
+    outcomes(db, entry_id, others, {"tests_failed": 3, "tests_passed": 1})
     rank(db)
 
     reviews.review(db, ReviewRequest(entry_id, "approve", "checked it again", "human"))

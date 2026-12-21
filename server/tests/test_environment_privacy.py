@@ -228,7 +228,7 @@ def hosted(db: psycopg.Connection) -> FastMCP:
     def test_connection() -> Iterator[Connection]:
         yield db
 
-    return build_server(test_connection, hosted=True)
+    return build_server(test_connection, hosted=True, capture=True)  # /capture/mcp: every tool
 
 
 def proposal(env: Mapping[str, object]) -> dict[str, Any]:
@@ -326,7 +326,7 @@ def test_hosted_search_applies_the_k_rule(hosted: FastMCP, db: psycopg.Connectio
         factories.entry(db, who, symptom=f"{word} shared error", environment=shared)
     factories.entry(db, reporters(db, 1)[0], symptom=f"{word} rare error", environment=rare)
     key = create_key(db, "krule-searcher", admin=False)
-    found = call_http(hosted, key, "search", {"query": word, "task_id": str(uuid.uuid4())})
+    found = call_http(hosted, key, "commons_search", {"query": word, "task_id": str(uuid.uuid4())})
     shown = {hit["symptom"]: hit["environment"] for hit in found["data"]}
     assert shown[f"{word} shared error"] == shared
     assert shown[f"{word} rare error"] == {"language": "python"}
@@ -346,7 +346,7 @@ def test_a_coarsened_score_doesnt_reveal_library_versions(
     def scores(version: str) -> dict[str, float]:
         env = {"libraries": {library: version}}
         args = {"query": word, "task_id": str(uuid.uuid4()), "environment": env}
-        found = call_http(hosted, key, "search", args)
+        found = call_http(hosted, key, "commons_search", args)
         return {hit["symptom"]: hit["score"] for hit in found["data"]}
 
     on_rare, on_shared = scores("2.4"), scores("1.0")
@@ -362,7 +362,7 @@ def test_local_search_shows_the_whole_environment(
     word = f"krulelocal{uuid.uuid4().hex[:6]}"
     rare = unique_env()
     factories.entry(db, reporter, symptom=f"{word} error", environment=rare)
-    found = call(server, "search", {"query": word, "task_id": str(uuid.uuid4())})
+    found = call(server, "commons_search", {"query": word, "task_id": str(uuid.uuid4())})
     assert [hit["environment"] for hit in found["data"]] == [rare]
 
 

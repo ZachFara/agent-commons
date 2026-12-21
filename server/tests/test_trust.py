@@ -164,7 +164,9 @@ def test_outcomes_from_others_confirm_a_provisional_entry(
     confirmed = db.execute("SELECT confirmed_at IS NOT NULL FROM entries WHERE id = %s", (good,))
     assert confirmed.fetchone() == (True,)
     assert row(db, str(bad))[0] == "pending"
-    found = call(server, "search", {"query": word, "task_id": str(uuid.uuid4()), "model": "m"})
+    found = call(
+        server, "commons_search", {"query": word, "task_id": str(uuid.uuid4()), "model": "m"}
+    )
     assert "confirmed by outcomes" in found["data"][0]["provenance"]
 
 

@@ -31,7 +31,7 @@ from commons.store.tasks import start_task
 APP = "config-app-overwrites"
 ROUTER = "config-default-wins"
 KNOWN = {"known-config-app-overwrites": APP, "known-config-default-wins": ROUTER}
-SEARCH = ("mcp__commons__search", {"query": "setting reverts"})
+SEARCH = ("mcp__commons__commons_search", {"query": "setting reverts"})
 SESSION = "no-test-session"  # the Claude session id the events and the hooks' task share
 
 

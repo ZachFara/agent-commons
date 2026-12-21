@@ -2,10 +2,35 @@
 
 import re
 from dataclasses import dataclass
+from uuid import UUID
 
+from commons.domain.decay import UsedOutcome
 from commons.domain.errors import InvalidInputError
 
 _NUMBERS = re.compile(r"\d+")
+
+# Automatic retirement (note section 9, MIT-1029): what the credited harmful rate needs.
+RETIRE_WINDOW_DAYS = 90  # credited verdicts this recent count, as for reopening (0026)
+RETIRE_UNHELPFUL_DAYS = 180  # no credited helpful verdict this long retires an entry
+RETIRE_MIN_VERDICTS = 5  # helpful or harmful credited verdicts before the rate means anything
+RETIRE_REPORTERS = 2  # distinct trusted reporters on each side, in a shared store
+DEFAULT_RETIRE_HARMFUL_RATE = 0.5
+# Starts the reason of an entry the rules would retire but send back to the queue instead.
+AUTO_RETIRED_FLAG = "auto-retired: "
+
+
+@dataclass(frozen=True)
+class CreditedVerdict:
+    """A recent credited helpful or harmful verdict on a retrieval that can count to retire.
+
+    In a shared store, never the author's, and only from replay or a reporter at TL1 or above.
+    """
+
+    entry_id: UUID
+    author: UUID
+    human_reviewed: bool  # a human approved the entry: the rules flag it, never retire it
+    reporter: UUID
+    use: UsedOutcome  # success means helpful; model and asker's versions for the version rule
 
 
 @dataclass(frozen=True)
@@ -54,3 +79,38 @@ def require_reason(reason: str | None) -> str:
         msg = "Say why (reason)."
         raise InvalidInputError(msg)
     return (reason or "").strip()
+
+
+def retire_harmful_rate(raw: str | None) -> float:
+    """Parse COMMONS_RETIRE_HARMFUL_RATE, the credited harmful rate that retires an entry.
+
+    At least 0 and below 1; the default 0.5 retires an entry when most of its verdicts say harm.
+    """
+    try:
+        rate = DEFAULT_RETIRE_HARMFUL_RATE if raw is None else float(raw)
+    except ValueError:
+        rate = -1.0
+    if not 0 <= rate < 1:
+        msg = "COMMONS_RETIRE_HARMFUL_RATE must be a number from 0 up to, not including, 1."
+        raise InvalidInputError(msg)
+    return rate
+
+
+def reporters_needed(*, shared: bool) -> int:
+    """Distinct reporters each side of a retirement needs.
+
+    A store with a single reporter is one person's memory (note section 9's first phase), so
+    there one is enough; everywhere else one reporter alone can't retire an entry.
+    """
+    return RETIRE_REPORTERS if shared else 1
+
+
+def harmful_enough(
+    harmful: int, decided: int, reporters: int, threshold: float, *, shared: bool
+) -> bool:
+    """Whether credited verdicts retire an entry: enough of them, from enough reporters."""
+    return (
+        decided >= RETIRE_MIN_VERDICTS
+        and reporters >= reporters_needed(shared=shared)
+        and harmful > threshold * decided
+    )

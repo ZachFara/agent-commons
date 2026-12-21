@@ -107,5 +107,5 @@ def test_search_ranks_the_callers_version_first(
         "environment": {"libraries": {"pydantic": "2.5.3"}},
         "model": "claude-opus-5-5",
     }
-    found = [r["entry_id"] for r in call(server, "search", arguments)["data"]]
+    found = [r["entry_id"] for r in call(server, "commons_search", arguments)["data"]]
     assert found[:2] == [str(new), str(old)]

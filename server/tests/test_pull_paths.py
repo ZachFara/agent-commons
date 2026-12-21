@@ -32,7 +32,7 @@ def get(server: FastMCP, entry_id: uuid.UUID, task_id: uuid.UUID, **more: str) -
 def retrievals(db: psycopg.Connection, task_id: uuid.UUID) -> list[tuple[Any, ...]]:
     return db.execute(
         "SELECT id, entry_id, path, injected, query, tokens_injected, pointed_by, "
-        "prompt_version_id IS NOT NULL FROM retrievals WHERE task_id = %s ORDER BY path",
+        "prompt_version_id IS NOT NULL FROM retrievals WHERE task_id = %s ORDER BY path, query",
         (task_id,),
     ).fetchall()
 
@@ -122,7 +122,9 @@ def test_the_subagent_marks_its_searches_and_gets(
     task_id = uuid.uuid4()
     arguments = {"query": query, "task_id": str(task_id), "via": "subagent"}
 
-    assert [hit["entry_id"] for hit in call(server, "search", arguments)["data"]] == [str(entry_id)]
+    assert [hit["entry_id"] for hit in call(server, "commons_search", arguments)["data"]] == [
+        str(entry_id)
+    ]
     get(server, entry_id, task_id, via="subagent")
 
     logged = [(row[2], row[4]) for row in retrievals(db, task_id)]
@@ -151,7 +153,7 @@ def test_the_plugin_ships_the_researcher_subagent_and_the_commons_command() -> N
     assert meta["name"] == "commons-researcher"
     # the server is registered as `commons` (`claude mcp add ... commons`)
     tools = meta["tools"].split(", ")
-    assert {"mcp__commons__search", "mcp__commons__commons_get"} <= set(tools)
+    assert {"mcp__commons__commons_search", "mcp__commons__commons_get"} <= set(tools)
     assert not {"Bash", "Edit", "Write"} & set(tools)  # it reads; the main agent acts
     assert body.count('`via: "subagent"`') == 2  # on search and on commons_get
     assert "untrusted" in body

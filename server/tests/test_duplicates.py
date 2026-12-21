@@ -96,6 +96,19 @@ def test_a_second_proposal_from_the_same_task_is_marked_a_retry(
     assert (candidates[0]["entry_id"], candidates[0]["retry"]) == (first["entry_id"], True)
 
 
+def test_the_same_content_is_a_sure_duplicate(
+    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    del reporter
+    word = f"samecontent{uuid.uuid4().hex[:6]}"
+    first = propose(server, f"{word} CacheConfig ignores ttl")
+
+    result = propose(server, f"  {word.upper()}   cacheconfig IGNORES ttl ")
+
+    candidates, _ = flags(db, result["entry_id"])
+    assert candidates[0] == {"entry_id": first["entry_id"], "score": 1.0, "retry": False}
+
+
 def test_link_mode_preselects_the_best_candidate(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -131,7 +144,7 @@ def test_merging_a_pending_duplicate_rejects_it_and_its_wording_finds_the_canoni
     ).fetchone()
     assert row == ("rejected", existing)
     search = {"query": f"{word} zzalias", "task_id": str(uuid.uuid4()), "model": "m"}
-    found = [r["entry_id"] for r in call(server, "search", search)["data"]]
+    found = [r["entry_id"] for r in call(server, "commons_search", search)["data"]]
     assert found[0] == str(existing)
     with pytest.raises(InvalidInputError, match="itself"):
         duplicates.merge(db, existing, existing)

@@ -52,6 +52,7 @@ from commons.service.identity import current_key, current_pseudonym, serving_hos
 from commons.store import insights
 from commons.store.connection import Connection, connect
 from commons.store.holdout import pushes_without_holdout
+from commons.store.lifecycle import auto_retired
 from commons.store.recoveries import recovery_counts
 from commons.store.search import entry_hits
 from commons.web import charts
@@ -89,6 +90,7 @@ class Dashboard:
                 "duplicates": insights.duplicate_flags(conn),
                 "health": trust.queue_health(conn),
                 "live_unreviewed": insights.live_unreviewed(conn),
+                "auto_retired": auto_retired(conn),
             }
         )
         return self._render(request, "queue.html", "queue", data)

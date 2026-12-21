@@ -2,7 +2,7 @@
 
 The copy's tool calls (search, propose, report) pass `capture.outgoing` here, on the user's
 machine, under the stopping session's privacy mode, before they leave for the server. The
-server's MCP endpoint and key come from this machine's config, never from the fork's files.
+server's capture MCP endpoint and key come from this machine's config, never from the fork's files.
 """
 
 import os
@@ -75,6 +75,6 @@ def run_fork_proxy() -> None:
             return RemoteBackend(client).public_packages()
 
     transport = StreamableHttpTransport(
-        url.rstrip("/") + "/mcp", headers={"Authorization": f"Bearer {key}"}
+        url.rstrip("/") + capture.CAPTURE_MCP_PATH, headers={"Authorization": f"Bearer {key}"}
     )
     build_fork_proxy(Client(transport), session_id, public).run(show_banner=False)

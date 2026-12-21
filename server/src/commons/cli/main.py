@@ -153,7 +153,8 @@ def _pending(_args: argparse.Namespace) -> int:
     for entry in entries:
         sys.stdout.write(
             f"{entry.entry_id}  {entry.status:<8}  {entry.created_at:%Y-%m-%d}  "
-            f"{entry.proposed_by_model}\n  symptom: {entry.symptom}\n  cause:   {entry.cause}\n"
+            f"{entry.proposed_by_model}  {entry.agent_reviews} agent review(s)\n"
+            f"  symptom: {entry.symptom}\n  cause:   {entry.cause}\n"
             f"  fix:     {entry.fix}\n\n"
         )
     sys.stdout.write(f"{len(entries)} entries awaiting human review\n")
@@ -352,7 +353,8 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     revoke.add_argument("--reason", help="Why (required with --purge).")
     revoke.add_argument("--by", help="Who is acting (your pseudonym; needed for --purge).")
     backfill = actions.add_parser(
-        "backfill-anchors", help="Derive anchors and error signatures for stored entries."
+        "backfill-anchors",
+        help="Derive anchors, error signatures and applies-to versions for stored entries.",
     )
     backfill.add_argument("--apply", action="store_true", help="Store them (default: dry run).")
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
@@ -552,9 +554,15 @@ def _backfill_anchors(args: argparse.Namespace) -> int:
     with connect() as conn:
         changed = anchors.backfill(conn, apply=apply)
     for found in changed:
+        before, after = found.before, found.after
+        versions = (
+            f"  applies to {before.applies_to} -> {after.applies_to}"
+            if before.applies_to != after.applies_to
+            else ""
+        )
         sys.stdout.write(
-            f"{found.entry_id}  signature {found.before.signature} -> {found.after.signature}  "
-            f"anchors {len(found.before.anchors)} -> {len(found.after.anchors)}\n"
+            f"{found.entry_id}  signature {before.signature} -> {after.signature}  "
+            f"anchors {len(before.anchors)} -> {len(after.anchors)}{versions}\n"
         )
     done = "backfilled" if apply else "would change; nothing written (use --apply)"
     sys.stdout.write(f"{len(changed)} entr(ies) {done}\n")
@@ -974,11 +982,20 @@ def _rate(rate: float | None, n: int) -> str:
 
 def _rank(_args: argparse.Namespace) -> int:
     with connect() as conn:
-        count = ranking.rank(conn)
+        count, retired, flagged = ranking.rank(conn)
         signatures, tested, signal = ranking.difficulty_check(conn)
     sys.stdout.write(
         f"ranked {count} approved entries\n"
-        f"difficulty for {signatures} error signatures\n"
+        + "".join(
+            f"retired {entry_id} automatically; the Queue page says why, restore it from the "
+            "dashboard if that's wrong\n"
+            for entry_id in retired
+        )
+        + "".join(
+            f"sent {entry_id} back to the review queue: the retire rules flagged it\n"
+            for entry_id in flagged
+        )
+        + f"difficulty for {signatures} error signatures\n"
         + (
             f"command length: too few recoveries to test ({tested}); not used\n"
             if signal is None

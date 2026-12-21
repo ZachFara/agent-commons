@@ -50,7 +50,7 @@ def test_rank_snapshots_approved_entries(db: psycopg.Connection, reporter: uuid.
     outcome(db, good, reporter, "tests_passed", used="no")
     outcome(db, bad, reporter, "tests_failed", source="agent")
 
-    assert rank(db) >= 3
+    assert rank(db)[0] >= 3
     good_score, good_count, good_used, good_success = snapshot(db, good) or ()
     assert good_score == pytest.approx(3 / 4)
     assert (good_count, good_used, good_success) == (3, pytest.approx(2 / 3), 1.0)
@@ -69,7 +69,7 @@ def test_search_orders_by_the_new_scores(
     outcome(db, weak, reporter, "tests_failed")
     outcome(db, strong, reporter, "tests_passed")
     rank(db)
-    result = call(server, "search", {"query": word, "task_id": str(uuid.uuid4())})
+    result = call(server, "commons_search", {"query": word, "task_id": str(uuid.uuid4())})
     assert [hit["entry_id"] for hit in result["data"]] == [str(strong), str(weak)]
 
 

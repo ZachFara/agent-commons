@@ -32,7 +32,7 @@ RECORDED_INIT: dict[str, Any] = {
     "subtype": "init",
     "session_id": "cd346891-1015-4ca2-bec5-88c88b4d71f2",
     "mcp_servers": [{"name": "commons", "status": "connected", "source": "dynamic"}],
-    "tools": [*runner.BUILTIN_TOOLS, *runner.COMMONS_TOOLS],
+    "tools": runner.allowed_tools("baseline"),  # today's baseline tools, not the recorded ones
     "model": "claude-opus-5-5",
     "permissionMode": "acceptEdits",
     "claude_code_version": "2.1.316",

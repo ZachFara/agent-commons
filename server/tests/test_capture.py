@@ -51,7 +51,8 @@ def window(
 def start(found: CaptureWindow, version: str | None = None) -> capture.ForkStart:
     """What a store sends for the window: this release's prompt version and tool names."""
     version = agent_text.capture_version().hash if version is None else version
-    return capture.ForkStart(found, version, ("search", "propose"))
+    shown = agent_text.variant()
+    return capture.ForkStart(found, version, (shown.search_name, shown.propose_name))
 
 
 def render(found: CaptureWindow, task_id: uuid.UUID) -> str:
@@ -76,7 +77,7 @@ def test_the_prompt_gives_the_window_the_checklist_and_the_task_id() -> None:
     ]
     assert "When unsure, the answer is no." in prompt
     assert f"Use task_id {task_id} in every Agent Commons call." in prompt
-    assert "call `search` with the error" in prompt
+    assert "call `commons_search` with the error" in prompt
     assert "call `propose` with" in prompt
 
 
@@ -166,7 +167,9 @@ def test_the_fork_may_call_search_propose_and_report_and_nothing_else(
         }
     }
     commons_mcp = commons_executable().with_name("commons-mcp")
-    assert json.loads(mcp_file) == {"mcpServers": {"commons": {"command": str(commons_mcp)}}}
+    # `--capture`: the only local server that serves propose and report (MIT-1023)
+    expected = {"command": str(commons_mcp), "args": ["--capture"]}
+    assert json.loads(mcp_file) == {"mcpServers": {"commons": expected}}
     assert commons_mcp.exists()
     assert not Path(flags["--mcp-config"]).exists()  # a hosted entry's key is not left behind
 
@@ -422,6 +425,10 @@ def test_the_days_fork_budget_holds_across_tasks(
     assert len(launched) == 1
 
 
+# The fork resumes the main session; its harness comes from its MCP client, absent here.
+FORK_AUTHOR = {"subagent": False}
+
+
 def fork_proposing(
     db: psycopg.Connection, reporter: uuid.UUID, *, propose: bool, output: str
 ) -> tuple[capture.Execute, list[dict[str, str]]]:
@@ -478,11 +485,14 @@ def test_a_forks_outcome_is_read_from_its_proposals_and_its_result(
     assert kind.fetchone() == ("capture",)
     if propose:
         row = db.execute(
-            "SELECT trigger_type::text, capture_cost, attempts, time_to_fix_seconds IS NOT NULL "
-            "FROM entries WHERE id = %s",
+            "SELECT trigger_type::text, capture_cost, attempts, time_to_fix_seconds IS NOT NULL, "
+            "verification, author_agent FROM entries WHERE id = %s",
             (entry_id,),
         ).fetchone()
-        assert row == ("fork", cost, 3, True)
+        assert row
+        assert row[:4] == ("fork", cost, 3, True)
+        assert str(row[4]).startswith("test: pytest <args:")  # the passing check's keyed key
+        assert row[5] == FORK_AUTHOR
     else:
         assert entry_id is None
 

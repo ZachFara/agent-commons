@@ -19,7 +19,7 @@ LONG_ERROR = (
 def search(server: FastMCP, query: str = LONG_ERROR, **arguments: object) -> dict[str, Any]:
     return call(
         server,
-        "search",
+        "commons_search",
         {"query": query, "task_id": str(uuid.uuid4()), "model": "claude-opus-5-5", **arguments},
     )
 

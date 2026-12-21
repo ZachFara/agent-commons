@@ -29,7 +29,7 @@ def found(server: FastMCP, query: str, libraries: dict[str, str] | None = None) 
     arguments: dict[str, Any] = {"query": query, "task_id": str(uuid.uuid4()), "model": "m"}
     if libraries:
         arguments["environment"] = {"libraries": libraries}
-    data: list[Any] = call(server, "search", arguments)["data"]
+    data: list[Any] = call(server, "commons_search", arguments)["data"]
     return data
 
 

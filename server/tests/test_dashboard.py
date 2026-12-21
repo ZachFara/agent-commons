@@ -126,7 +126,7 @@ def test_entry_page_shows_tokens_per_success_and_search_size(
 ) -> None:
     word = f"costpage{uuid.uuid4().hex[:6]}"
     entry_id = costed_entry(db, reporter, word)
-    (hit,) = call(server, "search", {"query": word, "task_id": str(uuid.uuid4())})["data"]
+    (hit,) = call(server, "commons_search", {"query": word, "task_id": str(uuid.uuid4())})["data"]
     size = round(sum(len(v) for v in hit.values() if isinstance(v, str)) / 4)
 
     page = client.get(f"/entries/{entry_id}").text
@@ -177,7 +177,7 @@ def test_searches_page_lists_what_was_not_found(
     del reporter
     missing = "QuuxError: dashboard-never-documented <script>"
     for _ in range(2):
-        call(server, "search", {"query": missing, "task_id": str(uuid.uuid4())})
+        call(server, "commons_search", {"query": missing, "task_id": str(uuid.uuid4())})
 
     page = client.get("/searches").text
     assert "Searched, not found" in page
@@ -362,7 +362,7 @@ def searched(
     A `None` leaves that hit without an outcome. Returns the search's id.
     """
     task_id = uuid.uuid4()
-    hits = call(server, "search", {"query": word, "task_id": str(task_id)})["data"]
+    hits = call(server, "commons_search", {"query": word, "task_id": str(task_id)})["data"]
     assert len(hits) == len(used)
     for hit, value in zip(hits, used, strict=True):
         if value is not None:

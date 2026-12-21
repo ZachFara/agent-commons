@@ -16,6 +16,7 @@ import factories
 from commons.cli.main import main
 from commons.domain.decay import DecayFlag, ModelUse, UsedOutcome
 from commons.domain.models import model_name
+from commons.mcp.server import build_server
 from commons.ranking.decay import (
     absorbed,
     model_drop,
@@ -24,6 +25,8 @@ from commons.ranking.decay import (
     success_fell,
     version_drop,
 )
+from commons.service import agent_text
+from commons.service import status as status_service
 from commons.service.decay import decay_flags
 from commons.store.connection import Connection
 from commons.store.models import model_id
@@ -235,19 +238,17 @@ def test_an_entry_nobody_retrieved_in_60_days_is_dormant(
 
 
 def test_status_counts_flags_and_report_and_entries_page_list_them(
-    server: FastMCP,
     db: psycopg.Connection,
     reporter: uuid.UUID,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    before = call(server, "status", {})["decaying"]
+    before = status_service.status(db).decay_counts()
     entry_id = factories.entry(db, reporter, created_at=LONG_AGO, symptom="decay-dormant-symptom")
-    after = call(server, "status", {})["decaying"]
-    assert after["dormant"] - before["dormant"] == 1
-    assert set(after) == {"stale", "absorbed", "dormant"}
-    listed = call(server, "status", {})["decaying_entries"]
-    assert {"entry_id": str(entry_id), "kind": "dormant", "model": None} in listed
+    after = status_service.status(db)
+    assert after.decay_counts()["dormant"] - before["dormant"] == 1
+    assert set(after.decay_counts()) == {"stale", "absorbed", "dormant"}
+    assert (entry_id, "dormant") in {(flag.entry_id, flag.kind) for flag in after.decaying}
 
     @contextmanager
     def test_connection() -> Iterator[Connection]:
@@ -277,7 +278,11 @@ def test_a_model_name_that_is_not_an_id_is_stored_as_unknown(
     for bad in [INJECTED, "x" * 129, "-flag", "", None]:
         assert model_name(bad) == "unknown"
     task = str(uuid.uuid4())
-    call(server, "search", {"task_id": task, "query": "decay-injected-model", "model": INJECTED})
+    call(
+        server,
+        "commons_search",
+        {"task_id": task, "query": "decay-injected-model", "model": INJECTED},
+    )
     [name] = db.execute(
         "SELECT m.name FROM searches s JOIN models m ON m.id = s.model_id WHERE s.task_id = %s",
         (task,),
@@ -286,8 +291,15 @@ def test_a_model_name_that_is_not_an_id_is_stored_as_unknown(
 
 
 def test_status_never_shows_a_stored_model_name_that_is_not_an_id(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """`status` is served to agent-driven variants only, so check it there (MIT-1023)."""
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
     # A row stored before names were checked; model_id would now store it as unknown.
     [injected] = db.execute(
         "INSERT INTO models (name) VALUES (%s) RETURNING id", (INJECTED,)
@@ -300,7 +312,7 @@ def test_status_never_shows_a_stored_model_name_that_is_not_an_id(
         factories.retrieval(db, entry_id, reporter, uuid.uuid4(), outcome, model_id=model)
     assert mine(db, entry_id, "stale")[0].model == INJECTED
 
-    status = call(server, "status", {})
+    status = call(build_server(test_connection), "status", {})
     assert {"entry_id": str(entry_id), "kind": "stale", "model": "unknown"} in status[
         "decaying_entries"
     ]

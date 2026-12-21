@@ -257,7 +257,7 @@ def test_the_mcp_report_tool_takes_a_claim_and_the_local_stop_hook_checks_it(
         "agent_assessment": "Pinned it.",
         "applied": {"entry_id": str(session.entry_id), "quoted_change": "markupsafe<2.1"},
     }
-    assert "error" not in call(build_server(), "report", arguments)
+    assert "error" not in call(build_server(capture=True), "report", arguments)
     session.stop()
     with psycopg.connect(database_url) as conn:
         row = conn.execute(
