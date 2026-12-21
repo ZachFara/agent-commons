@@ -100,6 +100,7 @@ def reviewer_prompt(conn: Connection, entry_id: UUID) -> str:
         fix=row["fix"],
         repro=row["repro"],
         risks=tuple(sorted({finding["kind"] for finding in findings})),
+        docs_say=row["docs_say"],
     )
     return render_reviewer_prompt(entry)
 

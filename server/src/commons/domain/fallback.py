@@ -226,6 +226,7 @@ class Summary:
     finding: Finding
     cause: str
     fix: str
+    docs_say: str | None = None  # set when the source says the docs are wrong (MIT-1030)
 
 
 MAX_SUMMARY_FIELD = 300
@@ -239,15 +240,18 @@ def parse_summary(answer: str, findings: list[Finding], package: Package) -> Sum
 
     Usable: one JSON object naming a source by number, with a cause and a fix that are
     short, carry no links or commands, name no package but `package` (the miss's own), and
-    copy no run of COPIED_WORDS words from any source. Sources can carry planted instructions;
-    a summary that repeats them, or passes on something to run or fetch, is dropped here.
+    copy no run of COPIED_WORDS words from any source. An optional `docs_say` (a correction)
+    must pass the same rules. Sources can carry planted instructions; a summary that repeats
+    them, or passes on something to run or fetch, is dropped here.
     """
     parsed = _json_object(answer)
     number, cause, fix = parsed.get("source"), parsed.get("cause"), parsed.get("fix")
     if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(findings):
         return None
-    fields = [" ".join(text.split()) for text in (cause, fix) if isinstance(text, str)]
-    usable = len(fields) == len((cause, fix)) and all(
+    docs_say = parsed.get("docs_say") or None  # null, "" or missing: not a correction
+    texts = (cause, fix) if docs_say is None else (cause, fix, docs_say)
+    fields = [" ".join(text.split()) for text in texts if isinstance(text, str)]
+    usable = len(fields) == len(texts) and all(
         0 < len(f) <= MAX_SUMMARY_FIELD
         and not _links(f)
         and not _commands(f)
@@ -255,7 +259,10 @@ def parse_summary(answer: str, findings: list[Finding], package: Package) -> Sum
         and not _copies(f, findings)
         for f in fields
     )
-    return Summary(findings[number - 1], fields[0], fields[1]) if usable else None
+    if not usable:
+        return None
+    correction = fields[2] if docs_say is not None else None
+    return Summary(findings[number - 1], fields[0], fields[1], correction)
 
 
 def _json_object(answer: str) -> dict[str, object]:

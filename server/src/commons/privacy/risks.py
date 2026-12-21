@@ -98,7 +98,7 @@ RISKS = (
     ),
 )
 INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
-_SCANNED = ("cause", "fix", "repro", "symptom")
+_SCANNED = ("cause", "fix", "repro", "symptom", "docs_say")
 
 
 def strip_invisible(text: str) -> tuple[str, int]:
@@ -128,6 +128,7 @@ def scan_proposal(proposal: Proposal) -> tuple[Proposal, dict[str, object]]:
         cause=cleaned["cause"] or "",
         fix=cleaned["fix"] or "",
         repro=cleaned["repro"],
+        docs_say=cleaned["docs_say"],
     )
     findings = [
         {"field": key.split(":")[0], "kind": key.split(":")[1], "count": count}

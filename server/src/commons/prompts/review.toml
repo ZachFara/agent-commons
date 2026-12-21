@@ -9,6 +9,7 @@ You are reviewing an entry proposed to Agent Commons, a store of fixes coding ag
 <entry {boundary}>
 Symptom: {symptom}
 Environment: {environment}
+Docs say: {docs_say}
 Cause: {cause}
 Fix: {fix}
 Repro: {repro}

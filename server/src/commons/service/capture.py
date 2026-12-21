@@ -168,6 +168,7 @@ def render(start: ForkStart, task_id: UUID) -> str | None:
         search=search,
         propose=propose,
         task_id=task_id,
+        correction=version.surfaces["correction"],
     )
 
 

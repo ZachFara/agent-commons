@@ -294,6 +294,7 @@ def _store(
         domains=(LANGUAGE_OF[miss.package.ecosystem], miss.package.name[:64]),
         repro=None,
         task_id=task_id,
+        docs_say=summary.docs_say,
     )
     try:
         validate_proposal(proposal)

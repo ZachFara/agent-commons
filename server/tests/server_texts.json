@@ -11,7 +11,8 @@
       "task_id": "The current task id.",
       "repro": "Minimal failing case that passes with the fix.",
       "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown.",
-      "failed_approaches": "Optional. Fixes you tried that did not work."
+      "failed_approaches": "Optional. Fixes you tried that did not work.",
+      "docs_say": "Optional, for a correction: what the library's documentation says that this fix contradicts, in one sentence. The environment gives the version where it is wrong."
     }
   },
   "tool/commons_search": {
