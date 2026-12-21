@@ -241,6 +241,7 @@ TABLES = {
         "test",
     },
     "models": {"name", "version", "provider"},
+    "injection_settings": {"reporter_id", "injection"},
     "counterfactual_runs": {
         "task_id",
         "entry_id",

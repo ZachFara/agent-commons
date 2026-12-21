@@ -29,13 +29,7 @@ from commons.domain.errors import (
     NotPermittedError,
     RateLimitedError,
 )
-from commons.domain.injection import (
-    Cue,
-    InjectionConfig,
-    injection_config,
-    push_path,
-    stricter,
-)
+from commons.domain.injection import Cue, injection_config, push_path, stricter
 from commons.domain.keys import KeyHolder
 from commons.domain.matcher import MAX_DESCRIPTION_WORDS
 from commons.domain.observations import (
@@ -554,14 +548,6 @@ def _retrievals(conn: Connection, body: Body) -> Body:
     }
 
 
-# Every push path may be on, at its default score: the client's config decides on or off, and
-# one that sends none gets the note's defaults from injection_config(None) (note section 14).
-_HOSTED_LIMITS = replace(
-    InjectionConfig(),
-    paths={path: replace(c, enabled=True) for path, c in InjectionConfig().paths.items()},
-)
-
-
 def _inject(conn: Connection, body: Body) -> Body:
     """Render a push path's injection on the server, which owns the templates (MIT-950).
 
@@ -586,9 +572,12 @@ def _inject(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
-    # The client's settings may only tighten the server's limits, never loosen them.
-    # A client's 0 (an eval session) is parsed, then raised to the server's rate by stricter.
-    config = stricter(injection_config(body.get("injection"), holdout_off=True), _HOSTED_LIMITS)
+    # The store's own config (the operator's, MIT-1039) is the ceiling: the client's settings,
+    # read over it, may only tighten it. A client's 0 (an eval session) is parsed, then raised
+    # to the store's rate by stricter.
+    limits = injection_service.store_injection(conn)
+    client = injection_config(body.get("injection"), holdout_off=True, default=limits)
+    config = stricter(client, limits)
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
         injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
