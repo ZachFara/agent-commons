@@ -26,7 +26,7 @@ CROSS JOIN LATERAL (
 ) o
 WHERE r.captured_entry_id = e.id AND e.trigger_type::text = 'fork' AND e.deleted_at IS NULL
   AND coalesce(o.sig->>'error_type', '') <> ''
-  AND o.sig->>'error_type' ~ '^[A-Za-z0-9_. ]+$'
+  AND o.sig->>'error_type' ~ '^[A-Za-z_]([A-Za-z0-9_.]*[A-Za-z0-9_])?( [A-Za-z0-9_.]*[A-Za-z0-9_])*$'
   AND e.symptom ~ ('(^|[^[:alnum:]_])' || replace(o.sig->>'error_type', '.', '\.')
       || '($|[^[:alnum:]_])')
   AND (coalesce(o.sig->>'message_template', '') = '' OR (

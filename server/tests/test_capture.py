@@ -620,6 +620,9 @@ def test_a_captured_entry_is_pushed_when_its_failure_happens_again(
     assert relevance == ([(1.0,)] if pushed else [])
 
 
+# Holds a lone space, dot and `a.` between non-word characters, so only the type's shape
+# keeps them out.
+LOOSE_SYMPTOM = f"{FORK_SYMPTOM} (notes: a. b . - -)"
 # What a hosted client outside full_trace reports: the type and hash, no template or library.
 UNTEMPLATED: dict[str, object] = {"message_template": "", "library": None}
 
@@ -632,8 +635,20 @@ UNTEMPLATED: dict[str, object] = {"message_template": "", "library": None}
         (FORK_SYMPTOM, {"hash": "0123456789abcdef"}),
         (FORK_SYMPTOM, {**UNTEMPLATED, "error_type": "Error"}),  # a substring of ValueError
         (FORK_SYMPTOM, {**UNTEMPLATED, "error_type": "ValueError|KeyError"}),
+        (LOOSE_SYMPTOM, {**UNTEMPLATED, "error_type": " "}),
+        (LOOSE_SYMPTOM, {**UNTEMPLATED, "error_type": "."}),
+        (LOOSE_SYMPTOM, {**UNTEMPLATED, "error_type": "a."}),
     ],
-    ids=["other-error-type", "other-message", "forged-hash", "part-of-a-type", "a-pattern"],
+    ids=[
+        "other-error-type",
+        "other-message",
+        "forged-hash",
+        "part-of-a-type",
+        "a-pattern",
+        "a-space",
+        "a-dot",
+        "a-trailing-dot",
+    ],
 )
 def test_an_observed_signature_is_stored_only_if_it_fits_the_entry(
     local: LocalBackend,

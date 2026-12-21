@@ -196,14 +196,16 @@ def start_capture(conn: Connection, recovery_id: UUID, prompt_version_id: UUID |
 # Whether the observed signature `o.sig` (a test_run event's) fits the entry `e` (MIT-1043).
 # A hosted client reports the hash, and the failure pushes take it as a full match, so it is
 # taken only if the entry is about that error: its type appears in the symptom as a whole
-# token (`Error` is not in `TypeError`; only names, codes and labels count) and, when the
+# token (`Error` is not in `TypeError`; only names, codes and labels such as `go test`, never
+# a bare `.` or space, count) and, when the
 # event kept a message template (local and full_trace), every word of the template is a word
 # of the symptom and the hash is the one those fields give (privacy/error_signatures.py).
 # With no template (hosted outside full_trace) the hash can't be checked; it is still stored,
 # the only key that mode has, and pushes only once a human reviewed the entry (store/search.py).
 _CONSISTENT = """(
     coalesce(o.sig->>'error_type', '') <> ''
-    AND o.sig->>'error_type' ~ '^[A-Za-z0-9_. ]+$'
+    AND o.sig->>'error_type'
+        ~ '^[A-Za-z_]([A-Za-z0-9_.]*[A-Za-z0-9_])?( [A-Za-z0-9_.]*[A-Za-z0-9_])*$'
     AND e.symptom ~ ('(^|[^[:alnum:]_])' || replace(o.sig->>'error_type', '.', '\\.')
         || '($|[^[:alnum:]_])')
     AND (coalesce(o.sig->>'message_template', '') = '' OR (
