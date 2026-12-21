@@ -297,13 +297,22 @@ SHORT_HASH = 16  # hex digits of a keyed hash sent for a scope or a command's se
 # Test runners whose next word is a subcommand (`npm test`, `cargo test`, `go test`).
 _RUNNER_SUBCOMMANDS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "dotnet", "deno"})
 # Test runner options that take a value; those in _SELECTING choose which tests run.
-_TEST_VALUED = frozenset({"-p", "-c", "-o", "-n", "--rootdir", "--maxfail", "--durations"})
-# A run that excludes tests or runs none covers nothing: it may leave out the failing ones.
-# `-k`/`-m` expressions can exclude (`-k "not slow"`), and the key hashes them.
-_COVERS_NOTHING = frozenset(
-    {"--deselect", "--ignore", "--ignore-glob", "--co", "--collect-only", "--setup-plan"}
-    | {"--setup-only", "--fixtures", "--markers", "--listTests", "--list", "-k", "-m"}
+_TEST_VALUED = frozenset(
+    {"-p", "-c", "-o", "-n", "-W", "--rootdir", "--maxfail", "--durations", "--tb", "-timeout"}
 )
+# Options known to run every test the targets name. Any other option may exclude tests or
+# run none (`--deselect`, `-k "not x"`, `cargo test -- --skip x`, `--testPathIgnorePatterns`,
+# `--collect-only`, `--version`), so a run with one covers nothing.
+_KEEPS_COVERAGE = frozenset(
+    {"--", "-x", "--exitfirst", "-s", "--capture", "--verbose", "--quiet", "--no-header"}
+    | {"--no-summary", "-l", "--showlocals", "--color", "--strict-markers", "--disable-warnings"}
+    | {"--import-mode", "--no-cov", "--runInBand", "-i", "--ci", "--bail", "--no-cache"}
+    | {"--forceExit", "--detectOpenHandles", "--watchAll", "--reporter", "--release", "--locked"}
+    | {"--frozen", "--all-features", "--workspace", "--nocapture", "--no-fail-fast", "-race"}
+    | {"-count", "-cover", "-failfast"}
+)
+# Combined flags (`-xvs`), a short option's attached value (`-n0`), pytest's `-rA`, `--cov-report`.
+_KEEPS_COVERAGE_FORMS = re.compile(r"-[xsvql]+|-[pcnoW]\S+|-r[fEsxXpPaAN]+|--cov(?:-\w+)?")
 _SELECTING = frozenset({"-t"})
 _SELECTING_FLAGS = frozenset({"--lf", "--last-failed", "--sw", "--stepwise", "--only-changed"})
 _TARGET_PARTS = re.compile(r"/|::")
@@ -313,8 +322,8 @@ def target_scopes(key: str) -> list[list[str]]:
     """Return each target of a test command's key with its ancestors, itself last.
 
     Each scope names the runner and the options that select tests, so `pytest tests` covers
-    `pytest tests/test_a.py::test_x` but not `jest -t slow tests/a.test.js`. A run that may
-    exclude tests (`--deselect`, `--ignore`, `-k`) or runs none (`--collect-only`) has none.
+    `pytest tests/test_a.py::test_x` but not `jest -t slow tests/a.test.js`. A run with an
+    option not known to keep every test (`_KEEPS_COVERAGE`) has none: it may exclude some.
     A run with no target has one scope, the runner's whole suite; a run that selects tests by
     option also lists its targets' scopes without the selection, which a run without one
     covers (MIT-1033).
@@ -322,8 +331,6 @@ def target_scopes(key: str) -> list[list[str]]:
     only themselves until logs show they matter.
     """
     words = key.split()
-    if any(word.split("=")[0] in _COVERS_NOTHING for word in words):
-        return []
     head = 1 + (words[:1] != [] and words[0] in _RUNNER_SUBCOMMANDS)
     head += head > 1 and words[1:2] == ["run"]  # `npm run test`
     runner, selection, targets = " ".join(words[:head]), [], []
@@ -335,6 +342,8 @@ def target_scopes(key: str) -> list[list[str]]:
             next(rest, "")
         elif not word.startswith("-"):
             targets.append(word.removeprefix("./").rstrip("/"))
+        elif not _keeps_coverage(word):
+            return []
     selected = " ".join(selection)
     return [
         [
@@ -343,6 +352,15 @@ def target_scopes(key: str) -> list[list[str]]:
         ]
         for target in targets or [""]
     ]
+
+
+def _keeps_coverage(option: str) -> bool:
+    name = option.split("=", maxsplit=1)[0]
+    return (
+        name in _KEEPS_COVERAGE
+        or name in _TEST_VALUED
+        or bool(_KEEPS_COVERAGE_FORMS.fullmatch(name))
+    )
 
 
 def _ancestors(runner: str, selection: str, target: str) -> list[str]:

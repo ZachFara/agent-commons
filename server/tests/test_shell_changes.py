@@ -3,6 +3,7 @@
 import pytest
 
 from commons.domain.commands import command_setup, command_target, target_scopes
+from commons.domain.observations import ran_tests
 from commons.domain.shell_changes import UNKNOWN_FILE, env_changes, written_files
 
 HEREDOC_EDIT = "python3 - <<'E'\np='app/money.py'\ns=open(p).read()\nopen(p,'w').write(s)\nE"
@@ -13,7 +14,6 @@ HEREDOC_EDIT = "python3 - <<'E'\np='app/money.py'\ns=open(p).read()\nopen(p,'w')
     [
         ("cat > app/ids.py <<'EOF'\nclass Ids: ...\nEOF", ["app/ids.py"]),
         ("echo 'x = 1' >> app/conf.py", ["app/conf.py"]),
-        ("pytest 2>&1 | tee run.log", ["run.log"]),
         ("echo ok | tee -a notes.md", ["notes.md"]),
         ("sed -i '' 's/a/b/' app/x.py", [UNKNOWN_FILE]),
         ("sed -i.bak -e 's/a/b/' app/x.py", [UNKNOWN_FILE]),
@@ -54,9 +54,14 @@ def test_each_bash_edit_form_writes_files(command: str, written: list[str]) -> N
         "make test 2> err.txt",
         "echo hi 2> err.txt",
         "git diff > x.patch",
+        # Nor is a check's output piped to a file.
+        "pytest 2>&1 | tee run.log",
+        "pytest tests/a.py 2>&1 | tee -a test.log",
+        "npm run build 2>&1 | tail -20 > build.log",
         # A write call in a search pattern is a read.
         "grep -rn '.write_text(' src",
         "rg 'writeFileSync(' .",
+        "grep -rn -e '.write_text(' src",
         "git log -S 'open(path, \"w\")'",
         "git apply --check fix.diff",
         "patch --dry-run -p1 < fix.diff",
@@ -150,10 +155,49 @@ def test_target_scopes_name_each_target_and_its_ancestors_under_the_runner() -> 
         "pytest -m <str:5f82e06a>",
         "pytest --co",
         "pytest --collect-only tests",
+        "pytest --version",
+        "cargo test -- --skip parse_money",
+        "jest --testPathIgnorePatterns src/a.test.js",
+        "go test ./... -skip TestX",
+        "go test -run TestX ./...",
+        "vitest run --exclude src/a.test.ts",
+        "mocha --exclude test/a.spec.js",
     ],
 )
 def test_a_run_that_may_exclude_tests_or_runs_none_covers_nothing(key: str) -> None:
     assert target_scopes(key) == []
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "pytest -x -s -rA --tb=short -p no:cacheprovider tests",
+        "pytest -xvs -n0 -p no:cacheprovider tests/test_utils.py",
+        "cargo test --release -- --nocapture",
+        "go test -race -count=1 ./...",
+        "jest --runInBand --ci src",
+    ],
+)
+def test_options_that_keep_every_test_keep_coverage(key: str) -> None:
+    assert target_scopes(key) != []
+
+
+@pytest.mark.parametrize(
+    ("output", "ran"),
+    [
+        ("5 passed in 0.12s", True),
+        ("test result: ok. 9 passed; 0 failed", True),
+        ("Tests:       9 passed, 9 total", True),
+        ("Ran 3 tests in 0.001s\n\nOK", True),
+        ("ok  \texample.com/app\t0.012s", True),
+        ("pytest 8.3.0", False),
+        ("usage: pytest [options]", False),
+        ("test result: ok. 0 passed; 0 failed", False),
+        ("ok  \texample.com/app\t[no test files]", False),
+    ],
+)
+def test_a_quiet_pass_needs_a_summary_of_tests_run(output: str, *, ran: bool) -> None:
+    assert ran_tests(output) is ran
 
 
 def test_the_setup_is_what_the_key_leaves_out() -> None:

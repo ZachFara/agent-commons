@@ -5,10 +5,11 @@ Recoveries count a failure as a new attempt only if something changed since the 
 code change at all, so the hooks read each Bash command for both:
 
 - *Files it writes*: a writer's output redirection (`cat > f`, `echo x >> f`; a check's
-  `pytest > out.log` keeps a log, not code), `tee`, `sed -i`, `perl -i`, `cp` and `mv` (their
-  destination), `patch`, `git apply|restore` and `git checkout -- <paths>`, and write calls
-  (`open(p, "w")`, `.write_text(`, `writeFileSync(`) in a heredoc body or an interpreter's
-  `-c`/`-e` code. Writes to `/dev/` and temp directories are not changes to the code.
+  `pytest > out.log` or `| tee run.log` keeps a log, not code), `tee`, `sed -i`, `perl -i`,
+  `cp` and `mv` (their destination), `patch`, `git apply|restore` and
+  `git checkout -- <paths>`, and write calls (`open(p, "w")`, `.write_text(`,
+  `writeFileSync(`) in a heredoc body or an interpreter's `-c`/`-e` code. Writes to
+  `/dev/` and temp directories are not changes to the code.
 - *Environment changes*: package installs and removals, `export`/`unset` and bare
   assignments, config commands, logins, IAM role bindings, service restarts, `chmod`/`chown`.
 """
@@ -17,7 +18,13 @@ import re
 from collections.abc import Sequence
 from itertools import pairwise
 
-from commons.domain.retries import heredoc_bodies, past_launchers, program_name, shell_segments
+from commons.domain.retries import (
+    heredoc_bodies,
+    parse_command,
+    past_launchers,
+    program_name,
+    shell_segments,
+)
 
 UNKNOWN_FILE = "<bash>"  # a file the command writes whose path is not among its words
 _NOT_CODE = re.compile(r"(?:/private)?/(?:dev|tmp|var/folders)/|\$\{?TMPDIR\b")
@@ -33,6 +40,7 @@ _WRITERS = frozenset({"echo", "printf", "cat", ":", "true", "envsubst", "base64"
     {"sed", "awk", "sort", "uniq", "cut", "tr", "head", "tail", "jq"}
 )
 _INLINE_CODE = frozenset({"-c", "-e", "--eval"})  # the option before an interpreter's code
+_INTERPRETERS = frozenset({"python", "python3", "node", "perl", "ruby", "bash", "sh", "zsh"})
 
 # Program -> subcommands that install, remove or upgrade packages.
 _PACKAGES = {
@@ -93,17 +101,27 @@ def written_files(command: str) -> list[str]:
     """Return the files the command writes, `UNKNOWN_FILE` for each it names no path for."""
     code = heredoc_bodies(command)
     found: list[str] = []
-    for _, raw, targets in shell_segments(command):
+    checked = False  # whether a check feeds the pipeline so far
+    for separator, raw, targets in shell_segments(command):
         words = list(past_launchers(raw))
         program = program_name(words[0]) if words else ""
-        if not words or program in _WRITERS:
+        logged = checked and separator == "|"  # `pytest | tee run.log` keeps a log, not code
+        checked = logged or _is_check(words)
+        if not logged and (not words or program in _WRITERS):
             found += targets
-        if words:
+        if words and not logged:
             found += _writes(program, words[1:])
+        if program in _INTERPRETERS:
             code += [after for before, after in pairwise(words) if before in _INLINE_CODE]
     if any(_INLINE_WRITE.search(text) for text in code):
         found.append(UNKNOWN_FILE)
     return [path for path in found if path and not _NOT_CODE.match(path)]
+
+
+def _is_check(words: list[str]) -> bool:
+    """Whether the simple command is a check: it runs tests or fails only when something is."""
+    parsed = parse_command(" ".join(words))
+    return bool(parsed.programs) and not parsed.expected_to_fail
 
 
 def _writes(program: str, arguments: list[str]) -> list[str]:

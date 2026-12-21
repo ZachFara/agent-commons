@@ -58,6 +58,11 @@ _PASSED_SUMMARIES: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*Tests:?\s[^\n]*\b\d+ passed", re.MULTILINE),  # jest, vitest
 )
 
+# A summary that counts at least one test run: what a quiet pass (`pytest -q`) is trusted on.
+# pytest, jest, vitest and cargo say "N passed", unittest "Ran N tests", go test "ok pkg 0.1s".
+_RAN_TESTS = re.compile(
+    r"\b[1-9]\d* passed\b|^Ran [1-9]\d* tests?\b|^ok\s+\S+\s+[\d.]+s", re.MULTILINE
+)
 _EXIT_CODE = re.compile(r"^Exit code (\d+)")
 
 # Context7's query-docs under any MCP server name: mcp__context7__, mcp__claude_ai_Context7__,
@@ -175,6 +180,11 @@ def observed_exit_code(
     if any(pattern.search(output) for pattern in _PASSED_SUMMARIES):
         return 0
     return None if _masks_exit_code(command, extra_patterns) else 0
+
+
+def ran_tests(output: str) -> bool:
+    """Whether the output's runner summary counts at least one test (not `pytest --version`)."""
+    return bool(_RAN_TESTS.search(output))
 
 
 def _masks_exit_code(command: str, extra_patterns: Sequence[str]) -> bool:

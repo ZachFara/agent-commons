@@ -418,6 +418,63 @@ def test_unchanged_reruns_and_other_targets_are_no_recovery(
     assert [row[3] for row in found] in ([], [True])  # none, or a flaky check
 
 
+PYTEST_FAILED = "FAILED tests/test_billing.py::test_refund - assert 1 == 2\n1 failed in 0.12s"
+CARGO_FAILED = "test parse_money ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed"
+# Two failures and a pass, each after an edit; the pass may leave the failing test out.
+FAKE_PASSES: dict[str, list[tuple[str, int, str]]] = {
+    "pytest-version": [
+        ("pytest tests/test_billing.py", 1, PYTEST_FAILED),
+        ("pytest --version", 0, "pytest 8.3.0"),
+    ],
+    "pytest-help": [
+        ("pytest tests/test_billing.py", 1, PYTEST_FAILED),
+        ("pytest --help", 0, "usage: pytest [options] [file_or_dir]"),
+    ],
+    "cargo-skip": [
+        ("cargo test parse_money", 101, CARGO_FAILED),
+        ("cargo test -- --skip parse_money", 0, "test result: ok. 9 passed; 0 failed"),
+    ],
+    "jest-ignore": [
+        ("npx jest src/a.test.js", 1, "FAIL src/a.test.js\nTests: 1 failed, 1 total"),
+        ("npx jest --testPathIgnorePatterns src/a.test.js", 0, "Tests: 9 passed, 9 total"),
+    ],
+}
+
+
+def run_with_output(backend: HookBackend, steps: list[tuple[str, int, str]]) -> uuid.UUID:
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    (failing, code, output), (passing, passed, summary) = steps
+    for attempt in ("first", "second"):
+        hook_client.on_tool_use(backend, edit(session, attempt))
+        use = ToolUse(session, "Bash", failing, None, None, code, output=output)
+        hook_client.on_tool_use(backend, use)
+    hook_client.on_tool_use(backend, edit(session, "third"))
+    use = ToolUse(session, "Bash", passing, None, None, passed, output=summary)
+    hook_client.on_tool_use(backend, use)
+    hook_client.on_stop(backend, session, None)
+    return task_id
+
+
+@pytest.mark.parametrize("name", sorted(FAKE_PASSES))
+def test_a_pass_that_may_leave_the_failing_test_out_is_no_recovery(
+    name: str, local: LocalBackend, db: psycopg.Connection
+) -> None:
+    found = recoveries(db, run_with_output(local, FAKE_PASSES[name]))
+    assert [row[3] for row in found] in ([], [True])  # none, or a flaky check
+
+
+def test_a_quiet_pass_that_ran_tests_passes_the_failing_ones(
+    local: LocalBackend, db: psycopg.Connection
+) -> None:
+    steps = [
+        ("pytest tests/test_billing.py", 1, PYTEST_FAILED),
+        ("pytest -q tests", 0, "5 passed in 0.12s"),
+    ]
+    [found] = recoveries(db, run_with_output(local, steps))
+    assert found[2:4] == (2, False)
+
+
 @pytest.mark.parametrize("name", sorted(BASH_ONLY))
 def test_bash_only_recoveries_each_behind_its_switch(
     name: str,

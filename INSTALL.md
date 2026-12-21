@@ -177,15 +177,18 @@ can be switched off in `matching` (all are on by default):
 - `learned_matcher`: a reworded command the learned matcher scores as the same.
 - `covering_runs`: a test run covers the narrower failing run of the same runner
   (`pytest tests` after `pytest tests/test_a.py`), and a passing `pytest -q`, which lists no
-  test ids, passes the failing tests it covers. A run that excludes tests (`--deselect`,
-  `--ignore`) or runs none (`--collect-only`) covers nothing.
+  test ids, passes the failing tests it covers when its summary shows tests ran. A run with
+  an option not known to keep every test (`--deselect`, `-k`, `cargo test -- --skip`,
+  `--testPathIgnorePatterns`, `--collect-only`, `--version`) covers nothing and joins no
+  other command's check.
 - `command_variants`: a failing command run again with the same targets but changed (another
   flag, a `VAR=value` prefix, another path to the program) is the same check, and the change
   counts as one. Other targets (`kubectl get svc` after `kubectl get pods`) are other checks.
 - `error_signature`: the same error across different commands.
 - `bash_edits`: files a Bash command writes (`sed -i`, `cat > f`, `tee`, `cp`, `mv`, `patch`,
   `git apply|restore`, `git checkout -- <paths>`, a write in a heredoc or `-c` code) count as a
-  change. A check's redirected output (`pytest > out.log`) is a log, not an edit.
+  change. A check's output sent to a file (`pytest > out.log`, `npm run build | tee b.log`)
+  is a log, not an edit.
 - `env_changes`: installs and upgrades, `export`, config commands, logins, IAM role bindings,
   service restarts and `chmod` count as a change.
 

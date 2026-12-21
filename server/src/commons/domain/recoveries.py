@@ -336,6 +336,7 @@ class _Run:
     signature: str | None
     description_words: frozenset[str] = frozenset()
     scopes: tuple[tuple[str, ...], ...] = ()  # keyed hashes of its test targets' ancestors
+    excludes: bool = False  # a test run that may leave tests out (`--deselect`): scopes sent empty
     setup: str | None = None  # keyed hash of its launchers, assignments and `cd`s, and key
     target: str | None = None  # keyed hash of a non-test run's key without its options
 
@@ -488,6 +489,7 @@ def _run(event: TaskEvent, test: Mapping[str, object]) -> _Run:
         signature=found if isinstance(found, str) else None,
         description_words=_ids(event.data.get("description_words")),
         scopes=_scopes(event.data.get("scopes")),
+        excludes=event.data.get("scopes") == [],
         setup=setup if isinstance(setup := event.data.get("setup"), str) else None,
         target=target if isinstance(target := event.data.get("target"), str) else None,
     )
@@ -641,7 +643,8 @@ def _command_checks(
     """
     own: Check = ("command_key", run.key)
     commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
-    if own in commands:
+    # A run that may leave tests out (`jest --testPathIgnorePatterns a.test.js`) joins nothing.
+    if own in commands or run.excludes:
         return [own]
     if joined := [check for check, e in commands.items() if run.key in e.keys | set(e.via)]:
         return joined[:1]

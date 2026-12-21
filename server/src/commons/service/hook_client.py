@@ -50,6 +50,7 @@ from commons.domain.observations import (
     command_tail,
     is_test_command,
     observed_exit_code,
+    ran_tests,
 )
 from commons.domain.prompts import PromptVersion
 from commons.domain.reporters import PrivacyDefault
@@ -793,12 +794,14 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | N
         command_run["description_words"] = words
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
-    command_run |= _matching_hashes(command, key, runners, secret, is_test=is_test)
+    # A test run covers only with a failure or a summary of tests run (not `pytest --version`).
+    scoped = is_test and (code != 0 or ran_tests(use.output or ""))
+    command_run |= _matching_hashes(command, key, runners, secret, is_test=is_test, scoped=scoped)
     return test_run, command_run
 
 
 def _matching_hashes(
-    command: str, key: str, runners: list[str], secret: bytes, *, is_test: bool
+    command: str, key: str, runners: list[str], secret: bytes, *, is_test: bool, scoped: bool
 ) -> dict[str, object]:
     """Return what covering runs and changed retries are matched by (MIT-1033).
 
@@ -814,7 +817,7 @@ def _matching_hashes(
     target = None if is_test or env_changes(command) else command_target(key)
     if target is not None:
         fields["target"] = hashed(target)
-    if is_test:
+    if scoped:
         fields["scopes"] = [[hashed(s) for s in scope] for scope in target_scopes(key)[:MAX_SCOPES]]
     return fields
 
