@@ -85,6 +85,32 @@ def test_each_variant_runs_as_its_own_condition_with_its_features(
     assert all(c.arm == ["commons"] and c.model == ["sonnet"] for c in calls)
 
 
+def test_a_variant_with_its_own_arms_runs_them_with_no_features(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = recorded(monkeypatch)
+    spec = {
+        "condition": "sweep",
+        "scenarios": ["known-silent-rename"],
+        "variants": {"off": {"arms": ["none"]}, "push": {"injection": {"holdout_rate": 0}}},
+    }
+    (tmp_path / "c.json").write_text(json.dumps(spec), encoding="utf-8")
+
+    args = argparse.Namespace(file=str(tmp_path / "c.json"), resume=False, concurrency=1)
+    assert tools.agent_eval.scenario_config(args) == 0
+
+    assert [(c.condition, c.arm, c.features) for c in calls] == [
+        ("sweep-off", ["none"], "{}"),
+        ("sweep-push", ["commons"], '{"injection": {"holdout_rate": 0}}'),
+    ]
+
+
+@pytest.mark.parametrize("arms", [[], ["blind"], "none"])
+def test_a_variant_with_arms_the_harness_lacks_is_refused(arms: object) -> None:
+    with pytest.raises(ValueError, match="arms must be a list of"):
+        tools.agent_eval.variant_run({"arms": arms}, ["commons"])
+
+
 def test_a_config_with_an_unknown_key_runs_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -107,8 +133,8 @@ def test_every_shipped_config_is_valid(path: Path) -> None:
     spec = json.loads(path.read_text(encoding="utf-8"))
     assert set(spec) <= tools.agent_eval.CONFIG_KEYS
     assert set(spec["scenarios"]) <= set(SCENARIOS)
-    for features in spec["variants"].values():
-        tools.agent_eval.features_json(features)
+    for variant in spec["variants"].values():
+        tools.agent_eval.variant_run(variant, spec.get("arms", ["commons"]))
 
 
 def test_the_summary_counts_pushes_per_path_and_what_the_holdout_withheld() -> None:
