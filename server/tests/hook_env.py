@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from commons.cli.main import main
+from commons.service.identity import EVAL_HOLDOUT_OFF
 
 
 class HookEnv:
@@ -21,6 +22,7 @@ class HookEnv:
         monkeypatch.setenv("COMMONS_DATABASE_URL", database_url)
         monkeypatch.setenv("COMMONS_CONFIG", str(self.config_path))
         monkeypatch.setenv("COMMONS_STATE_DIR", str(self.state_dir))
+        monkeypatch.setenv(EVAL_HOLDOUT_OFF, "1")  # init() turns the holdout off
         self.pseudonym = f"hooker-{uuid.uuid4().hex[:8]}"
 
     def init(self, privacy: str = "entry") -> None:

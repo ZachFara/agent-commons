@@ -25,6 +25,7 @@ from tools.eval.upstream_seeds import SEEDED, SEEDS, seeded
 
 from commons.domain.injection import Cue, injection_config
 from commons.service import injection
+from commons.service.identity import EVAL_HOLDOUT_OFF
 from commons.store.migrate import apply_migrations
 from conftest import ADMIN_URL
 from test_eval_push_scenarios import cue_for
@@ -85,6 +86,7 @@ def store(
     config = tmp_path / "config.json"
     config.write_text(json.dumps(runner.commons_config()), encoding="utf-8")
     monkeypatch.setenv("COMMONS_CONFIG", str(config))
+    monkeypatch.setenv(EVAL_HOLDOUT_OFF, "1")  # as the runner sets it for eval sessions
     with psycopg.connect(empty_store) as conn, conn.transaction(force_rollback=True):
         yield conn
 
@@ -120,7 +122,7 @@ LOW_BAR = {"holdout_rate": 0, "failure": {"min_score": 0.2}, "test_output": {"mi
 
 def pushed(conn: psycopg.Connection, cue: Cue, variant: str) -> tuple[uuid.UUID, ...]:
     raw = LOW_BAR if variant == "low-bar" else CONFIG["variants"][variant]["injection"]
-    config = injection_config(raw)
+    config = injection_config(raw, holdout_off=True)
     shown = injection.decide_injection(conn, uuid.uuid4(), cue, config)
     return () if shown is None else shown.entry_ids
 

@@ -264,7 +264,7 @@ def features_json(raw: object) -> str:
     if not isinstance(raw, dict) or set(raw) - {"injection", "capture"}:
         msg = "a variant's features hold only `injection` and `capture` sections"
         raise ValueError(msg)
-    injection_config(raw.get("injection"))
+    injection_config(raw.get("injection"), holdout_off=True)  # the runner allows it (MIT-1024)
     capture_config(raw.get("capture"))
     return json.dumps(raw, sort_keys=True)
 

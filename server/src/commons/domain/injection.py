@@ -18,7 +18,8 @@ RiskyMode = Literal["warn", "skip"]
 
 DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
 PROMPT_MIN_SCORE = 0.5  # a prompt is a weak cue, so only confident matches
-# The holdout (MIT-958) withholds this share of pushes; 0 turns it off, else 10% to 20%.
+# The holdout (MIT-958) withholds this share of pushes, 10% to 20%. It is never switched off
+# (MIT-1024): 0 is accepted only where the caller allows it, for eval and test sessions.
 HOLDOUT_RATE = 0.15
 HOLDOUT_RANGE = (0.10, 0.20)
 # Before an install or edit nothing has gone wrong yet, so these push less than on a failure.
@@ -68,11 +69,12 @@ _SETTINGS = frozenset(
 )
 
 
-def injection_config(raw: object) -> InjectionConfig:
+def injection_config(raw: object, *, holdout_off: bool = False) -> InjectionConfig:
     """Parse a config's `injection` object over the defaults; InvalidInputError if malformed.
 
     Shape: `{"failure": {"enabled": false, "min_score": 0.4}, "session_token_budget": 800}`.
     Unknown keys are refused, so a misspelt path never silently keeps its default.
+    `holdout_off` lets `holdout_rate` be 0: eval and test sessions only.
     """
     default = InjectionConfig()
     if raw is None:
@@ -101,7 +103,9 @@ def injection_config(raw: object) -> InjectionConfig:
             raw.get("once_per_entry_per_session", default.once_per_entry_per_session),
         ),
         risky=cast("RiskyMode", risky),
-        holdout_rate=_holdout_rate(raw.get("holdout_rate", default.holdout_rate)),
+        holdout_rate=_holdout_rate(
+            raw.get("holdout_rate", default.holdout_rate), holdout_off=holdout_off
+        ),
         session_index_size=_count(raw, "session_index_size", default.session_index_size, 0),
     )
 
@@ -132,12 +136,12 @@ def stricter(client: InjectionConfig, server: InjectionConfig) -> InjectionConfi
     )
 
 
-def _holdout_rate(value: object) -> float:
+def _holdout_rate(value: object, *, holdout_off: bool) -> float:
     low, high = HOLDOUT_RANGE
     if isinstance(value, bool) or not isinstance(value, int | float):
         value = -1
-    if value != 0 and not low <= value <= high:
-        msg = f"injection.holdout_rate must be 0 (off) or from {low} to {high}."
+    if not (low <= value <= high or (holdout_off and value == 0)):
+        msg = f"injection.holdout_rate must be from {low} to {high}: the holdout is never off."
         raise InvalidInputError(msg)
     return float(value)
 
