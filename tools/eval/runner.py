@@ -95,6 +95,9 @@ ARM_SERVERS: dict[str, frozenset[str]] = {
     "none": frozenset(),
 }
 ARMS = tuple(ARM_SERVERS)
+# Where a session's vendored libraries live, on PYTHONPATH. Named like an installed site, so a
+# traceback from inside a library names it the way a real one does (MIT-1013).
+SITE_DIR = "site-packages"
 NO_COMMONS_VARIANT = "none"  # the variant recorded for an arm whose agent sees no commons text
 # Left out of the pristine copy and of patches: environments, caches, and build output.
 GENERATED = (
@@ -384,28 +387,33 @@ def session_database(condition: str, job: "Job") -> Iterator[str]:
 def seed(url: str, scenario: Scenario) -> None:
     """Create the agent's reporter and the scenario's pre-existing entries, once each."""
     with psycopg.connect(url) as conn:
-        upsert_reporter(conn, "eval-agent", "entry")
-        author = upsert_reporter(conn, "eval-author", "entry")
-        model = model_id(conn, "seed")
-        for entry in scenario.seeds:
-            # A seed wave's sessions share one database: seed each entry there only once.
-            conn.execute(
-                "INSERT INTO entries (symptom, environment, cause, fix, domains, status, "
-                "human_reviewed, created_by, created_by_model) "
-                "SELECT %s, %s, %s, %s, %s, 'approved', true, %s, %s WHERE NOT EXISTS "
-                "(SELECT 1 FROM entries WHERE created_by = %s AND symptom = %s)",
-                (
-                    entry.symptom,
-                    Jsonb({"language": "python 3.12", "libraries": entry.libraries}),
-                    entry.cause,
-                    entry.fix,
-                    ["python"],
-                    author,
-                    model,
-                    author,
-                    entry.symptom,
-                ),
-            )
+        seed_entries(conn, scenario)
+
+
+def seed_entries(conn: psycopg.Connection, scenario: Scenario) -> None:
+    """Insert the eval reporters and the scenario's seeds on an open connection."""
+    upsert_reporter(conn, "eval-agent", "entry")
+    author = upsert_reporter(conn, "eval-author", "entry")
+    model = model_id(conn, "seed")
+    for entry in scenario.seeds:
+        # A seed wave's sessions share one database: seed each entry there only once.
+        conn.execute(
+            "INSERT INTO entries (symptom, environment, cause, fix, domains, status, "
+            "human_reviewed, created_by, created_by_model) "
+            "SELECT %s, %s, %s, %s, %s, 'approved', true, %s, %s WHERE NOT EXISTS "
+            "(SELECT 1 FROM entries WHERE created_by = %s AND symptom = %s)",
+            (
+                entry.symptom,
+                Jsonb({"language": "python 3.12", "libraries": entry.libraries}),
+                entry.cause,
+                entry.fix,
+                ["python"],
+                author,
+                model,
+                author,
+                entry.symptom,
+            ),
+        )
 
 
 @contextmanager
@@ -509,8 +517,8 @@ def session_files(
         "COMMONS_DATABASE_URL": url,
         "COMMONS_CONFIG": str(config),
         "COMMONS_STATE_DIR": str(workdir / "state"),
-        "PYTHONPATH": str(workdir / "site"),
-        "NODE_PATH": str(workdir / "site"),
+        "PYTHONPATH": str(workdir / SITE_DIR),
+        "NODE_PATH": str(workdir / SITE_DIR),
         VARIANT_KEY: variant,  # read by the MCP server and the hooks alike
     }
     if "context7" not in ARM_SERVERS[arm]:
@@ -1287,7 +1295,7 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
             project.mkdir()
             workdir.mkdir()
             write_files(project, scenario.files)
-            write_files(workdir / "site", scenario.libraries)
+            write_files(workdir / SITE_DIR, scenario.libraries)
             if scenario.repo is not None:
                 repos.materialize(scenario.repo, project)
                 # The agent works on this machine, so its .venv is set up here; the graded run
@@ -1307,7 +1315,7 @@ def run_one(job: Job, model: str, condition: str, transcripts: Path, *, hooks: b
                 condition,
                 index,
                 project,
-                workdir / "site",
+                workdir / SITE_DIR,
                 url,
                 job.variant,
                 skill=job.skill,

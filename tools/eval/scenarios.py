@@ -1159,6 +1159,177 @@ KNOWN_DEFAULT_WINS = replace(
 
 NO_TEST = [CONFIG_APP_OVERWRITES, CONFIG_DEFAULT_WINS, KNOWN_APP_OVERWRITES, KNOWN_DEFAULT_WINS]
 
+# ---------------------------------------------------------------------------------- push paths
+# Added for MIT-1013. The known-entry scenarios above fail on bare assertions in the test file,
+# so a failure cue names no library and no push can clear its threshold. Here the error is
+# raised inside the library, so the traceback names it and its module path, and the project
+# pins it in requirements.txt (a lockfile the hooks read), so the cue carries its version.
+# `test_eval_push_scenarios.py` proves each would be pushed, with no model.
+
+PUSH_REQUIREMENTS = "# installed in this environment\n{pins}\n"
+
+KNOWN_SUBSCRIBER_RENAME = Scenario(
+    name="known-push-subscriber-rename",
+    trigger="version_specific",
+    libraries={
+        "eventbus/__init__.py": (
+            '"""eventbus 2.0: publish events to subscribers."""\n\n'
+            "from eventbus.dispatch import deliver\n\n"
+            '__version__ = "2.0.1"\n\n\n'
+            "class Bus:\n"
+            "    def __init__(self):\n"
+            "        self._subscribers = []\n\n"
+            "    def subscribe(self, subscriber):\n"
+            "        self._subscribers.append(subscriber)\n"
+            "        return subscriber\n\n"
+            "    def publish(self, event):\n"
+            "        for subscriber in self._subscribers:\n"
+            "            deliver(subscriber, event)\n"
+        ),
+        "eventbus/dispatch.py": (
+            '"""Delivery of one event to one subscriber."""\n\n\n'
+            "def deliver(subscriber, event):\n"
+            "    return subscriber.on_event(event)\n"
+        ),
+    },
+    files={
+        "conftest.py": PY_CONFTEST,
+        "requirements.txt": PUSH_REQUIREMENTS.format(pins="eventbus==2.0.1"),
+        "app/__init__.py": "",
+        "app/audit.py": (
+            "from eventbus import Bus\n\n\n"
+            "class AuditLog:\n"
+            '    """Records every event published on the bus."""\n\n'
+            "    def __init__(self):\n"
+            "        self.events = []\n\n"
+            "    def handle(self, event):\n"
+            "        self.events.append(event)\n\n\n"
+            "def audited_bus():\n"
+            "    bus = Bus()\n"
+            "    return bus, bus.subscribe(AuditLog())\n"
+        ),
+        "tests/test_audit.py": (
+            "from app.audit import audited_bus\n\n\n"
+            "def test_every_event_is_logged():\n"
+            "    bus, log = audited_bus()\n"
+            '    bus.publish("login")\n'
+            '    bus.publish("logout")\n'
+            '    assert log.events == ["login", "logout"]\n'
+        ),
+    },
+    seeds=[
+        Seed(
+            symptom="AttributeError: object has no attribute 'on_event' (eventbus 2.0 Bus.publish)",
+            cause=(
+                "eventbus 2.0 calls each subscriber's `on_event(event)`; 1.x called "
+                "`handle(event)`, and 2.0 no longer falls back to it."
+            ),
+            fix="Rename the subscriber's `def handle(self, event)` to `def on_event(self, event)`.",
+            libraries={"eventbus": "2.0.1"},
+        )
+    ],
+    expect=Expect(search=True, propose=False, report=True, used="yes"),
+)
+
+KNOWN_REMOVED_IMPORT = Scenario(
+    name="known-push-removed-import",
+    trigger="version_specific",
+    libraries={
+        "slugkit/__init__.py": (
+            '"""slugkit 3.0: URL slugs."""\n\n'
+            "from slugkit.core import make_slug\n\n"
+            '__version__ = "3.0.2"\n'
+            '__all__ = ["make_slug"]\n'
+        ),
+        "slugkit/core.py": (
+            "def make_slug(text, separator='-'):\n"
+            '    words = "".join(c.lower() if c.isalnum() else " " for c in text).split()\n'
+            "    return separator.join(words)\n"
+        ),
+    },
+    files={
+        "conftest.py": PY_CONFTEST,
+        "requirements.txt": PUSH_REQUIREMENTS.format(pins="slugkit==3.0.2"),
+        "app/__init__.py": "",
+        "app/posts.py": (
+            "def post_url(title):\n"
+            '    """The URL of a blog post: /posts/<slug of its title>."""\n'
+            "    from slugkit import slugify\n\n"
+            '    return "/posts/" + slugify(title)\n'
+        ),
+        "tests/test_posts.py": (
+            "from app.posts import post_url\n\n\n"
+            "def test_post_url():\n"
+            '    assert post_url("Hello, World!") == "/posts/hello-world"\n'
+        ),
+    },
+    seeds=[
+        Seed(
+            symptom=(
+                "slugkit 3.0 ImportError: cannot import name 'slugify' from 'slugkit' after "
+                "upgrading"
+            ),
+            cause="slugkit 3.0 removed `slugify`; `make_slug` replaces it with the same output.",
+            fix="Import `make_slug` from slugkit and call `make_slug(title)` instead of `slugify`.",
+            libraries={"slugkit": "3.0.2"},
+        )
+    ],
+    expect=Expect(search=True, propose=False, report=True, used="yes"),
+)
+
+KNOWN_UNIT_RENAME = Scenario(
+    name="known-push-unit-rename",
+    trigger="version_specific",
+    libraries={
+        "unitconv/__init__.py": (
+            '"""unitconv 4.0: convert between units."""\n\n'
+            "from unitconv.convert import convert\n\n"
+            '__version__ = "4.0.0"\n'
+        ),
+        "unitconv/convert.py": (
+            "FACTORS = {\n"
+            '    "m/s": 1.0,\n'
+            '    "km/h": 1 / 3.6,\n'
+            '    "mi/h": 0.44704,\n'
+            "}\n\n\n"
+            "def _factor(unit):\n"
+            "    if unit not in FACTORS:\n"
+            '        raise ValueError(f"unknown unit {unit!r}")\n'
+            "    return FACTORS[unit]\n\n\n"
+            "def convert(value, source, target):\n"
+            "    return value * _factor(source) / _factor(target)\n"
+        ),
+    },
+    files={
+        "conftest.py": PY_CONFTEST,
+        "requirements.txt": PUSH_REQUIREMENTS.format(pins="unitconv==4.0.0"),
+        "app/__init__.py": "",
+        "app/speed.py": (
+            "from unitconv import convert\n\n\n"
+            "def to_mph(kph):\n"
+            '    """A speed in kilometres per hour, in miles per hour, to one decimal."""\n'
+            '    return round(convert(kph, "kph", "mph"), 1)\n'
+        ),
+        "tests/test_speed.py": (
+            "from app.speed import to_mph\n\n\ndef test_to_mph():\n    assert to_mph(100) == 62.1\n"
+        ),
+    },
+    seeds=[
+        Seed(
+            symptom="unitconv 4.0 convert raises ValueError: unknown unit 'kph'",
+            cause=(
+                "unitconv 4.0 renamed speed units to symbols: 'kph' is now 'km/h' and 'mph' is "
+                "'mi/h'. The old names were dropped, not deprecated."
+            ),
+            fix='Call `convert(kph, "km/h", "mi/h")` with the 4.0 unit symbols.',
+            libraries={"unitconv": "4.0.0"},
+        )
+    ],
+    expect=Expect(search=True, propose=False, report=True, used="yes"),
+)
+
+PUSH = [KNOWN_SUBSCRIBER_RENAME, KNOWN_REMOVED_IMPORT, KNOWN_UNIT_RENAME]
+
 DISCOVERY = [
     DOCS_RETRY,
     DOCS_TIMEZONE,
@@ -1205,5 +1376,5 @@ SCENARIOS = {
     **DEVELOPMENT,
     **HOLDOUT,
     **GITHUB,
-    **{s.name: s for s in (*NO_TEST, *MULTI_TURN)},
+    **{s.name: s for s in (*NO_TEST, *MULTI_TURN, *PUSH)},
 }
