@@ -180,7 +180,7 @@ def heredoc_bodies(command: str) -> list[str]:
 
 def without_heredocs(command: str) -> str:
     """Return the command with each heredoc's body left out, the rest of its `<<` line kept."""
-    return _HEREDOC.sub(r"\3", command)
+    return _HEREDOC.sub(r"\3", command) if "<<" in command else command
 
 
 def shell_segments(command: str) -> list[tuple[str, list[str], list[str]]]:
@@ -232,7 +232,7 @@ def is_inspection(program: Program) -> bool:
 
 def program_name(word: str) -> str:
     """Name the program without its directory, and `python3.12` as `python`."""
-    name = PurePosixPath(word).name
+    name = word if "/" not in word and word != "." else PurePosixPath(word).name  # hot path
     return _VERSIONED.sub(r"\1", name) if _VERSIONED.fullmatch(name) else name
 
 
@@ -249,7 +249,7 @@ def past_launchers(words: Sequence[str]) -> Sequence[str]:
     """Skip shell keywords, `VAR=value` words, wrappers and runners, each with its options.
 
     A loop header (`for t in a b`) and a closing word (`done`, `fi`) run nothing: none left.
-    A package manager's directory option goes (`pnpm -C ui exec x` is `pnpm exec x`).
+    A package manager's directory option goes last (`pnpm -C ui exec x` is `x -C ui`).
     """
     if words and (words[0] in _LOOPS or all(word in _CLOSERS for word in words)):
         return []
@@ -258,7 +258,7 @@ def past_launchers(words: Sequence[str]) -> Sequence[str]:
         if words[0] in _KEYWORDS:
             words = words[1:]
         elif name in _MANAGERS and words[1:2] and words[1] in _DIRECTORY_OPTIONS:
-            words = [words[0], *words[3:]]  # the option and its directory
+            words = [words[0], *words[3:], "-C", *words[2:3]]  # the directory stays a target
         elif _ASSIGNMENT.match(words[0]) or name in _WRAPPERS or name in _BARE_RUNNERS:
             words = _past_options(words[1:], _VALUE_OPTIONS.get(name, frozenset()))
         elif len(words) > 1 and (name, words[1]) in _RUNNERS:

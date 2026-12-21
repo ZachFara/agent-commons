@@ -274,6 +274,17 @@ def test_a_thousand_keys_take_under_fifty_milliseconds() -> None:
     assert min(timings) < 0.050
 
 
+def test_scripts_and_directories_key_apart() -> None:
+    """MIT-1040: a heredoc an interpreter runs is its script; a manager's directory a target."""
+    one, other = "python3 - <<'EOF'\nimport a\nEOF", "python3 - <<'EOF'\nprint(2)\nEOF"
+    assert command_key(one) != command_key(other)
+    assert command_key(one) == command_key(one.replace("python3", "python"))
+    assert command_key("cat <<'EOF' | node\nthrow 1\nEOF").startswith("node <str:")
+    assert command_key("cat > a.py <<'EOF'\nx = 1\nEOF\npytest") == "pytest"  # writes a file
+    assert command_key("pnpm -C ui build") != command_key("pnpm -C api build")
+    assert command_key("pnpm -C ui build") == command_key("pnpm --dir ui build")
+
+
 @pytest.mark.parametrize(
     ("command", "key"),
     [
@@ -285,7 +296,8 @@ def test_a_thousand_keys_take_under_fifty_milliseconds() -> None:
             "cargo test -p core",
         ),
         ("make check && git log --oneline -3", "make check"),  # an inspection is no check
-        ("pnpm -C ui exec vitest run src/a.test.ts", "vitest run src/a.test.ts"),
+        ("pnpm -C ui exec vitest run src/a.test.ts", "vitest run src/a.test.ts -C ui"),
+        ("pnpm --dir api exec vitest run src/a.test.ts", "vitest run src/a.test.ts -C api"),
         ("pnpm exec vitest run src/a.test.ts", "vitest run src/a.test.ts"),
         ("uv run scripts/check.py", "python scripts/check.py"),
         ("python3 scripts/check.py", "python scripts/check.py"),
@@ -305,23 +317,63 @@ def _has_error(text: str) -> bool:
 @pytest.mark.parametrize(
     ("command", "exit_code", "output", "code"),
     [
-        # Behind a masking pipe: an error in the output is a failure, a clean output a pass.
+        # Behind a masking pipe: an error or a shell failure line is a failure, else unknown.
         ("npm run build 2>&1 | tail -5", 0, "src/a.ts(3,1): error TS2304: x", 1),
-        ("npm run build 2>&1 | tail -5", 0, "built in 2s", 0),
+        ("npm run build 2>&1 | tail -5", 0, "built in 2s", None),  # the 0 is tail's
         ("npm run build 2>&1 | tail -5", 1, "built in 2s", None),  # tail's or grep's 1
+        ("npm run build 2>&1 | head -3", 0, "> app@1.0 build\n> tsc -p .", None),
+        ("npm run build 2>&1 | tail -1", 0, "npm ERR! code ELIFECYCLE", 1),
+        ("npm run build 2>&1 | tail -2", 0, "npm error code 2", 1),
+        ("yarn build | tail -2", 0, "error Command failed with exit code 2.", 1),
+        ("npx tsc --noEmit | tail -1", 0, "Found 3 errors in 2 files.", 1),
         ("pnpm build | tail -3", 0, "zsh: command not found: vite", 1),
+        ("bash -c 'make | tail -3'", 0, "", None),
         ("pytest -q 2>&1 | tail -5", 0, "", None),  # a test run's pass needs its summary
         ("pytest -q 2>&1 | tail -5", 0, "1 failed in 0.1s", 1),
-        # A fix step chained before the check: its failure is not the check's.
-        ("sed -i 's/a/b/' a.py && pytest -q", 1, "sed: 1: bad", None),
-        ("sed -i 's/a/b/' a.py && pytest -q", 1, "1 failed in 0.1s", 1),
-        ("cd app && pytest -q", 1, "", 1),  # no file written first: the code is the check's
-        # A call that can't fail is no check.
+        ("cargo nextest run | tail -3", 0, "  Summary [ 0.1s] 10 tests run: 10 passed", 0),
+        (
+            "cargo nextest run | tail -3",
+            0,
+            "  Summary [ 0.1s] 10 tests run: 9 passed, 1 failed",
+            100,
+        ),
+        # pipefail gives the pipe the check's code; `-k pipefail` does not.
+        ("set -euo pipefail; npm run build | tail -3", 1, "done", 1),
+        ("pytest -k pipefail | tail -3", 0, "", None),
+        # A fallback after the check: its 0 is the fallback's.
+        ("npm run build || echo 'build failed'", 0, "build failed", None),
+        ("make || echo", 0, "", None),
+        ("pytest || echo FAILED", 0, "1 failed in 0.1s", 1),
+        # A call that can't fail is no check, nor is a negated one.
         ("npm run lint || true", 0, "", None),
         ("pytest; exit 0", 0, "1 failed in 0.1s", None),
-        # Two runs: an error after the last pass is the last run's.
+        ("make || /bin/true", 0, "", None),
+        ("make; true", 0, "", None),
+        ("make 2>/dev/null || true | tail", 0, "", None),
+        ("! grep -q foo a.py", 0, "", None),
+        # Started in the background: only a runner summary tells.
+        ("npm run dev > /tmp/dev.log 2>&1 &", 0, "", None),
+        ("pytest & wait", 0, "1 failed in 0.1s", 1),
+        # A step before the check: its failure is not the check's.
+        ("sed -i 's/a/b/' a.py && pytest -q", 1, "sed: 1: bad", None),
+        ("sed -i 's/a/b/' a.py && pytest -q", 1, "1 failed in 0.1s", 1),
+        ("pip install foo && pytest", 1, "ERROR: no matching distribution", None),
+        ("cd /nope && pytest", 1, "cd: no such file or directory: /nope", None),
+        ("cd app && pytest -q", 1, "", 1),  # `cd` says when it fails
+        ("set -o pipefail; make | tail", 2, "", 2),  # nor does `set`
+        # Several runs: the last summary is the main run's, if each run printed one.
+        ("pytest a.py; pytest b.py", 0, "1 failed in 0.1s\n3 passed in 0.2s", 0),
+        ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "3 passed in 0.1s", None),
+        (
+            "pytest a.py | tail -1; pytest b.py | tail -1",
+            0,
+            "1 failed in 0.1s\n2 passed in 0.1s",
+            0,
+        ),
         ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "3 passed in 0.1s\nE ImportError", 1),
-        ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "E ImportError\n3 passed in 0.1s", 0),
+        # In a loop any failure is the check's.
+        ("for t in a b; do pytest $t; done", 0, "1 failed in 0.1s\n3 passed in 0.1s", 1),
+        ("for t in a b; do pytest $t; done", 0, "3 passed in 0.1s\nE   AssertionError", 1),
         ("pytest", None, "", None),
     ],
 )

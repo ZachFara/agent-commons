@@ -20,15 +20,17 @@ import hmac
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from commons.domain.observations import (
     INSTALL,
     command_tail,
     is_test_command,
-    passed_summary_end,
     summary_exit_code,
+    summary_lines,
 )
 from commons.domain.retries import (
+    _HEREDOC,
     PLUMBING,
     Program,
     command_segments,
@@ -40,7 +42,6 @@ from commons.domain.retries import (
     simple_commands,
     without_heredocs,
 )
-from commons.domain.shell_changes import written_files
 
 KEY_VERSION = 3  # bump when a change here gives an old command a different key
 MAX_KEY_LENGTH = 500
@@ -76,6 +77,10 @@ _USER_FLAGS = frozenset({"-u", "--user"})  # curl's `-u user:pass`
 _ATTACHED_PASSWORD = frozenset({"mysql", "mysqldump", "mysqladmin", "mariadb", "sshpass"})
 _SHORTEST_ROOT = 2  # path parts: a project root shallower than `/Users/name` is no project
 _LAST_WORD = re.compile(r"\S*\Z")
+# Interpreters that read a heredoc as their script.
+_READS_SCRIPT = frozenset(
+    {"python", "node", "ruby", "perl", "bash", "sh", "zsh", "tsx", "deno", "bun"}
+)
 
 
 def command_key(
@@ -97,7 +102,24 @@ def command_key(
     root = project_dir.rstrip("/") if project_dir else None
     if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
         root = None
-    return " ".join(_normalized(chosen[1], root, secret))
+    words = chosen[1]
+    if "<<" in command and words and program_name(words[0]) in _READS_SCRIPT:
+        words = [*words, *_scripts_fed_to(command, words[0])]  # `python3 - <<EOF`
+    return " ".join(_normalized(words, root, secret))
+
+
+def _scripts_fed_to(command: str, program: str) -> list[str]:
+    """Return the heredocs on the program's own line: the script it runs, as one word each.
+
+    A word with a newline keys as `<str:` and its digest, so two scripts key apart.
+    """
+    found = []
+    for match in _HEREDOC.finditer(command):
+        start = command.rfind("\n", 0, match.start()) + 1
+        line = command[start : command.find("\n", match.start())]  # its `<<` line
+        if program in line.split():
+            found.append(match.group())
+    return found
 
 
 def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
@@ -131,12 +153,13 @@ def _main_command(
 
     None if the command doesn't parse.
     """
-    found = _main_segment(command, extra_patterns)
+    found = _main_segment(command, tuple(extra_patterns))
     return None if found is None else found[0]
 
 
+@lru_cache(maxsize=4)  # a hook asks for the key, the setup and the exit code of one command
 def _main_segment(
-    command: str, extra_patterns: Sequence[str]
+    command: str, extra_patterns: tuple[str, ...]
 ) -> tuple[tuple[list[str], list[str]], int, list[tuple[str, list[str]]]] | None:
     """Return the main command's words (as written, past launchers), its index and the segments.
 
@@ -164,13 +187,24 @@ def _main_segment(
 
 
 # Separators after a command that let another command decide the call's exit code.
-_MASKING = frozenset({"|", "||", ";", "\n", "&"})
-# Failure lines no error signature reads: the program never ran, or make's step failed.
+_MASKING = frozenset({"|", "||", ";", "\n"})
+_PIPEFAIL = re.compile(r"\bset\s+(?:-[a-z]+\s+)*-[a-z]*o\s+pipefail\b")
+# Failure lines no error signature reads: the program never ran, or a build tool's step failed.
 _SHELL_FAILURE = re.compile(
-    r'command not found|command "[^"]+" not found|ERR_PNPM_\w+|^make: \*\*\* .*Error \d+$',
+    r'command not found|command "[^"]+" not found|ERR_PNPM_\w+|^make: \*\*\* .*Error \d+$'
+    r"|^npm ERR!|^npm error\b|^error Command failed\b|ELIFECYCLE|\bFound [1-9]\d* errors?\b",
     re.IGNORECASE | re.MULTILINE,
 )
-_WEAKENERS = (("||", ["true"]), ("||", [":"]), ("||", ["exit", "0"]), (";", ["exit", "0"]))
+# A command after the check that makes the call exit 0 whatever the check did.
+_WEAKENERS = frozenset(
+    {("||", "true"), ("||", "/bin/true"), ("||", ":"), ("||", "exit 0")}
+    | {(";", "true"), (";", "/bin/true"), (";", ":"), (";", "exit 0")}
+)
+_LOOP_HEADS = frozenset({"for", "while", "until", "select"})
+# Steps before a check that don't fail, or that say so when they do (`cd`).
+_NEVER_FAIL = frozenset({"cd", "set", "export", "unset", "echo"})
+_CD_FAILED = re.compile(r"^(?:\S+: )?cd: ", re.MULTILINE)
+_SHELLS = frozenset({"bash", "sh", "zsh"})
 
 
 def check_exit_code(
@@ -184,55 +218,82 @@ def check_exit_code(
     """Return the exit code of the call's check, its main command; None if unknown (MIT-1040).
 
     `has_error` says whether text shows an error signature. A Bash call often runs more than its
-    check: a fix before it (`sed -i ... && pytest`), a pipe or command after it (`| tail`,
-    `; git status`). So:
+    check: a step before it (`sed -i ... && pytest`), a pipe or command after it (`| tail`,
+    `; git status`, `|| echo failed`). So:
 
-    - A call ending in `|| true` or `; exit 0` is no check: it can't fail.
-    - A test run behind a masking pipe or command is its runner summary; with none, a failure
-      if the output shows an error, else unknown. In a call that runs tests more than once,
-      an error after the last passing summary is the last run's: it failed.
-    - Any other command behind one is a failure if the output shows an error, a pass if the
-      shell's 0 comes with a clean output, else unknown: a 1 may be `grep`'s.
-    - A failure after a file-writing step, with none of the check's own output (a test run's
-      summary, another command's error), is unknown: the fix step may be what failed.
+    - A call with `|| true`, `; exit 0` or the like after its check is no check: it can't fail.
+      Nor is a negated one (`! grep -q x`), whose 0 is its program's failure.
+    - A check started in the background (`&`) is its runner summary, if any, else unknown.
+    - Behind a masking pipe or command, a test run is its runner summary; any check fails if
+      the output shows an error or a shell failure line, else it is unknown: the 0 is another
+      command's.
+    - A failure after another step, with none of the check's own output (a test run's
+      summary, another command's error), is unknown: that step may be what failed.
     """
-    found = _main_segment(command, extra_patterns)
-    if exit_code is None or found is None or _weakened(found[2]):
+    found = _main_segment(command, tuple(extra_patterns))
+    if exit_code is None or found is None or _cannot_fail(found[0][0], found[2][found[1] + 1 :]):
         return None
-    error_seen = has_error(output) or _SHELL_FAILURE.search(output) is not None
     (_, words), index, segments = found
-    after = {separator for separator, _ in segments[index + 1 :]}
-    if "pipefail" in command:
-        after.discard("|")
+    later = segments[index + 1 :]
     is_test = is_test_command(" ".join(words), extra_patterns)
-    summary = summary_exit_code(output) if is_test else None
-    runs = sum(is_test_command(" ".join(raw), extra_patterns) for _, raw in segments)
-    if summary == 0 and runs > 1 and has_error(output[passed_summary_end(output) :]):
-        summary = None
-    if after & _MASKING:
-        return _masked_exit_code(exit_code, summary, error_seen=error_seen, is_test=is_test)
-    if exit_code == 0:
-        return 0 if summary is None else summary
-    fixed_first = any(raw for _, raw in segments[:index]) and written_files(command)
+    looped = any(rest[:1] and rest[0] in _LOOP_HEADS for _, rest in segments[:index])
+    summary = (
+        _test_summary(output, segments, extra_patterns, has_error, looped=looped)
+        if is_test
+        else None
+    )
+    background = bool(later) and later[0][0] == "&"  # only a runner summary tells
+    error_seen = not background and (has_error(output) or _SHELL_FAILURE.search(output) is not None)
+    if background or _masked(command, words, later):
+        return summary if summary is not None else (exit_code or 1) if error_seen else None
+    if exit_code == 0:  # nothing after the check: its own 0, but a loop's is its last pass's
+        return summary if looped and summary is not None else 0
+    stepped_first = _CD_FAILED.search(output) is not None or any(
+        rest[:1] and rest[0] not in _NEVER_FAIL for _, rest in segments[:index]
+    )
     own_output = summary is not None if is_test else error_seen  # a test run's is its summary
-    return None if fixed_first and not own_output else exit_code
+    return None if stepped_first and not own_output else exit_code
 
 
-def _masked_exit_code(
-    exit_code: int, summary: int | None, *, error_seen: bool, is_test: bool
+def _cannot_fail(raw: list[str], later: list[tuple[str, list[str]]]) -> bool:
+    """Whether the call exits 0 whatever its check did (`|| true`), or negates it (`! grep`)."""
+    return raw[:1] == ["!"] or any((sep, " ".join(rest)) in _WEAKENERS for sep, rest in later)
+
+
+def _masked(command: str, words: list[str], later: list[tuple[str, list[str]]]) -> bool:
+    """Whether a command after the check decides the call's exit code."""
+    after = {separator for separator, _ in later}
+    if _PIPEFAIL.search(command):
+        after.discard("|")
+    if program_name(words[0]) in _SHELLS and "-c" in words and any("|" in w for w in words):
+        after.add("|")  # `bash -c 'make | tail'`
+    return bool(after & _MASKING)
+
+
+def _test_summary(
+    output: str,
+    segments: list[tuple[str, list[str]]],
+    extra_patterns: Sequence[str],
+    has_error: Callable[[str], bool],
+    *,
+    looped: bool,
 ) -> int | None:
-    """Return the exit code of a check behind a masking pipe or command (`check_exit_code`)."""
-    if summary is not None:
-        return summary
-    if error_seen:
-        return exit_code or 1
-    return 0 if exit_code == 0 and not is_test else None
+    """Return the exit code the main test run's summary reports; None if it shows none.
 
-
-def _weakened(segments: list[tuple[str, list[str]]]) -> bool:
-    """Whether the call ends in `|| true`, `|| :` or `; exit 0`: it exits 0 whatever happened."""
-    last = [(separator, words) for separator, words in segments if words][-1:]
-    return bool(last) and last[0] in _WEAKENERS
+    With several runs in a call (`pytest a; pytest b`) the last summary is the main run's, if
+    each run printed one. In a loop any failure is the check's. Either way an error after the
+    last passing summary is a later run's failure.
+    """
+    runs = sum(is_test_command(" ".join(rest), extra_patterns) for _, rest in segments)
+    found = summary_lines(output)
+    if runs > 1 and not looped and len(found) < runs:
+        return None
+    passed_end = max((end for end, code in found if code == 0), default=0)
+    if (runs > 1 or looped) and passed_end and has_error(output[passed_end:]):
+        return 1
+    if runs > 1 and not looped:
+        return found[-1][1]
+    return summary_exit_code(output)
 
 
 def cut_words(text: str, limit: int) -> str:
@@ -405,6 +466,7 @@ _RUNNER_SUBCOMMANDS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "d
 # Test runner options that take a value; those in _SELECTING choose which tests run.
 _TEST_VALUED = frozenset(
     {"-p", "-c", "-o", "-n", "-W", "--rootdir", "--maxfail", "--durations", "--tb", "-timeout"}
+    | {"-C"}  # a package manager's directory, put last in the key (MIT-1040)
 )
 # Options known to run every test the targets name. Any other option may exclude tests or
 # run none (`--deselect`, `-k "not x"`, `cargo test -- --skip x`, `--testPathIgnorePatterns`,

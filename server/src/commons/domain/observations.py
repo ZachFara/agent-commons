@@ -52,6 +52,7 @@ _FAILED_SUMMARIES: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"^error: (?:could not compile|test failed, to rerun)\b", re.MULTILINE), 101),
     (re.compile(r"^(?:--- )?FAIL\b", re.MULTILINE), 1),  # go test
     (re.compile(r"^\s*Tests:?\s[^\n]*\b\d+ failed", re.MULTILINE), 1),  # jest, vitest
+    (re.compile(r"^\s*Summary \[[^\]]*\][^\n]*\b[1-9]\d* failed", re.MULTILINE), 100),  # nextest
 )
 _PASSED_SUMMARIES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d+ passed\b[^\n]*\bin [\d.]+s"),  # pytest
@@ -59,6 +60,7 @@ _PASSED_SUMMARIES: tuple[re.Pattern[str], ...] = (
     re.compile(r"^test result: ok\b", re.MULTILINE),  # cargo
     re.compile(r"^ok\s", re.MULTILINE),  # go test
     re.compile(r"^\s*Tests:?\s[^\n]*\b\d+ passed", re.MULTILINE),  # jest, vitest
+    re.compile(r"^\s*Summary \[[^\]]*\] +\d+ tests? run: \d+ passed", re.MULTILINE),  # nextest
 )
 
 # A summary that counts at least one test run: what a quiet pass (`pytest -q`) is trusted on.
@@ -192,10 +194,13 @@ def summary_exit_code(output: str) -> int | None:
     return 0 if any(pattern.search(output) for pattern in _PASSED_SUMMARIES) else None
 
 
-def passed_summary_end(output: str) -> int:
-    """Return where the output's last passing runner summary ends; 0 if it has none."""
-    ends = [m.end() for pattern in _PASSED_SUMMARIES for m in pattern.finditer(output)]
-    return max(ends, default=0)
+def summary_lines(output: str) -> list[tuple[int, int]]:
+    """Return each runner summary line in the output: where it ends and the exit code it reports."""
+    found = [
+        (m.end(), code) for pattern, code in _FAILED_SUMMARIES for m in pattern.finditer(output)
+    ]
+    found += [(m.end(), 0) for pattern in _PASSED_SUMMARIES for m in pattern.finditer(output)]
+    return sorted(found)
 
 
 def ran_tests(output: str) -> bool:

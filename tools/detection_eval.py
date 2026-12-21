@@ -310,8 +310,12 @@ def runs_of(events: list[TaskEvent], tag: str) -> list[TaskEvent]:
 
 
 def passing(event: TaskEvent, tag: str, later: timedelta) -> TaskEvent:
-    """Return a run as if it passed: every test it ran passed, with no error signature."""
-    data: dict[str, object] = {**event.data, "at": tag, "exit_code": 0}
+    """Return a run as if it passed: every test it ran passed, with no error signature.
+
+    A run the hook read as unknown (`|| true`, a masked 0) stays unknown: it can pass nothing.
+    """
+    code = None if event.data.get("exit_code") is None else 0
+    data: dict[str, object] = {**event.data, "at": tag, "exit_code": code}
     if event.kind == "test_run":
         ids = {*_ids(data.pop("failed_tests", None)), *_ids(data.pop("passed_tests", None))}
         data |= {"failed_tests": [], "passed_tests": sorted(ids)}
