@@ -21,7 +21,7 @@ not at all (decision 0029).
 
 _PENDING = """
 SELECT e.id AS entry_id, e.created_at, e.status, e.symptom, e.environment, e.cause,
-       e.fix, e.repro, e.domains, m.name AS proposed_by_model,
+       e.fix, e.repro, e.docs_say, e.domains, m.name AS proposed_by_model,
        (SELECT count(*) FROM reviews r WHERE r.entry_id = e.id) AS agent_reviews,
        e.redaction_report, e.risk_report
 FROM entries e JOIN models m ON m.id = e.created_by_model

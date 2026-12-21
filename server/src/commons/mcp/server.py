@@ -449,6 +449,7 @@ def _pending_json(entry: PendingEntry) -> dict[str, Any]:
         "cause": entry.cause,
         "fix": entry.fix,
         "repro": entry.repro,
+        "docs_say": entry.docs_say,
         "domains": entry.domains,
         "proposed_by_model": entry.proposed_by_model,
         "agent_reviews": entry.agent_reviews,
