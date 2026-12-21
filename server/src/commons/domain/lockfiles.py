@@ -39,6 +39,19 @@ def parse_lockfile(name: str, text: str) -> dict[str, str]:
     return _PARSERS.get(name, _requirements)(text)
 
 
+def named_libraries(locked: dict[str, str], output: str) -> dict[str, str]:
+    """Return the locked libraries the output names; only these leave the machine."""
+    text = output.lower()
+    return {
+        name: version
+        for name, version in locked.items()
+        if any(
+            re.search(rf"(?<![\w.@-]){re.escape(spelling)}(?![\w-])", text)
+            for spelling in {name, name.replace("-", "_")}
+        )
+    }
+
+
 def _toml(text: str) -> dict[str, str]:
     """uv.lock, poetry.lock and Cargo.lock: `[[package]]` tables with a name and version."""
     packages = tomllib.loads(text).get("package", [])

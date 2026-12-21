@@ -589,12 +589,16 @@ def fallback_version() -> PromptVersion:
 # The capture fork (MIT-947): at a recovery, a copy of the session reads this and decides
 # whether the fix belongs in Commons. Models over-approve, so each question defaults to no.
 # What the hooks recorded (the passing command, error lines) is tool output: it goes in quoted
-# lines, one per item, clipped, after a label that says it is data.
+# lines, one per item, clipped, after a label that says it is data. So does the environment
+# this machine observed for the session (MIT-1044): values, under their own labels.
 CAPTURE_PROMPT = _CAPTURE.text("prompt")
 CAPTURE_RECORDED = _CAPTURE.text("recorded")
 CAPTURE_LINE = _CAPTURE.text("line")
+CAPTURE_OS_LABEL = _CAPTURE.text("os_label")
+CAPTURE_LIBRARY_LABEL = _CAPTURE.text("library_label")
 CAPTURE_CORRECTION = _CAPTURE.text("correction")
 MAX_CAPTURE_LINE = 300
+MAX_CAPTURE_LIBRARIES = 40
 
 
 # Counterfactual replay (MIT-961): both arms of a replay resume a copy of the session with
@@ -609,6 +613,8 @@ def capture_version() -> PromptVersion:
         "prompt": CAPTURE_PROMPT,
         "recorded": CAPTURE_RECORDED,
         "line": CAPTURE_LINE,
+        "os_label": CAPTURE_OS_LABEL,
+        "library_label": CAPTURE_LIBRARY_LABEL,
         "correction": CAPTURE_CORRECTION,
     }
     return prompt_version("capture", surfaces, kind="capture")

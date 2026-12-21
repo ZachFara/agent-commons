@@ -16,12 +16,13 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from typing_extensions import override
 
 from commons.mcp.errors import INVALID_INPUT, tool_error
-from commons.service import capture
+from commons.service import agent_text, capture
 from commons.service.hook_client import RemoteBackend, remote_client
 from commons.service.identity import hosted_server_or_none
 from commons.service.local_state import bound_privacy_mode
 
 REFUSED = "A capture fork sends nothing from a session in local mode."
+PROPOSE_NAMES = frozenset(propose for _, propose in agent_text.NAMES)
 
 
 class ForkPrivacy(Middleware):
@@ -42,7 +43,12 @@ class ForkPrivacy(Middleware):
         if context.method != "tools/call":
             return await call_next(context)
         mode = bound_privacy_mode(self.session_id)  # read per call: the blame rule may drop it
-        shaped = capture.outgoing(dict(context.message.arguments or {}), mode, self.public())
+        arguments = dict(context.message.arguments or {})
+        environment = arguments.get("environment")
+        if context.message.name in PROPOSE_NAMES and isinstance(environment, dict):
+            # Filled before it is shaped, so the observed values pass `outgoing` too (MIT-1044).
+            arguments["environment"] = capture.with_observed(environment, capture.fork_observed())
+        shaped = capture.outgoing(arguments, mode, self.public())
         if shaped is None:
             raise tool_error(INVALID_INPUT, REFUSED)
         message = context.message.model_copy(update={"arguments": shaped})
