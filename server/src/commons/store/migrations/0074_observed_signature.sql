@@ -4,9 +4,11 @@
 --   of the symptom; NULL when the hash is the symptom's own. Review pages show it, so a
 --   reviewer sees what the entry is pushed on. An edit that changes the symptom clears it.
 -- The hash is a key a hosted client reports, so it is taken only when consistent with the
--- entry: the error type appears in the symptom and, when the event has a message template,
--- every word of the template (placeholders dropped) is a word of the symptom and the hash is
--- the one those fields give. finish_capture applies the same rule.
+-- entry: the error type appears in the symptom as a whole token and, when the event has a
+-- message template, every word of the template (placeholders dropped) is a word of the
+-- symptom and the hash is the one those fields give. finish_capture applies the same rule.
+-- Without a template the hash can't be checked; a failure push then counts it only for an
+-- entry a human reviewed.
 ALTER TABLE entries
     ADD COLUMN observed_signature jsonb CHECK (jsonb_typeof(observed_signature) = 'object');
 
@@ -24,7 +26,9 @@ CROSS JOIN LATERAL (
 ) o
 WHERE r.captured_entry_id = e.id AND e.trigger_type::text = 'fork' AND e.deleted_at IS NULL
   AND coalesce(o.sig->>'error_type', '') <> ''
-  AND strpos(e.symptom, o.sig->>'error_type') > 0
+  AND o.sig->>'error_type' ~ '^[A-Za-z0-9_. ]+$'
+  AND e.symptom ~ ('(^|[^[:alnum:]_])' || replace(o.sig->>'error_type', '.', '\.')
+      || '($|[^[:alnum:]_])')
   AND (coalesce(o.sig->>'message_template', '') = '' OR (
       tsvector_to_array(to_tsvector('english',
           regexp_replace(o.sig->>'message_template', '<\w+>', ' ', 'g')))

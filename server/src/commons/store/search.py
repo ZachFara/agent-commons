@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import fields
 from typing import Any
 from uuid import UUID
@@ -13,6 +13,7 @@ from commons.domain.search import (
     Lexemes,
     SearchHit,
     SearchRequest,
+    query_coverage,
     relevance,
     version_factor,
 )
@@ -147,13 +148,18 @@ def _query_words(conn: Connection, query: str) -> _QueryWords | None:
     return frozenset(row[0]), frozenset(row[1]), row[2]
 
 
-def _fits(conn: Connection, words: _QueryWords, candidates: list[dict[str, Any]]) -> list[float]:
-    """Return each candidate's relevance to the query (`_TEXT_WORDS`), by word rarity."""
+def _fits(
+    conn: Connection,
+    words: _QueryWords,
+    candidates: list[dict[str, Any]],
+    score: Callable[[Lexemes], float] = relevance,
+) -> list[float]:
+    """Return each candidate's `score` for the query (`_TEXT_WORDS`), by word rarity."""
     query, generic, total = words
     every = set(query).union(*(c["symptom_words"] + c["body_words"] for c in candidates))
     frequency: dict[str, int] = dict(conn.execute(_FREQUENCY, {"words": list(every)}).fetchall())
     return [
-        relevance(
+        score(
             Lexemes(
                 query=query,
                 symptom=frozenset(c["symptom_words"]),
@@ -270,12 +276,16 @@ def anchored_hits(
 
 # Approved entries with this error signature (the failure paths' cue, MIT-1043), by the
 # indexed column: a captured entry keeps the signature its recovery's hooks observed. Search's
-# language filter applies, as it does to text candidates.
+# language filter applies, as it does to text candidates. A hash nothing verified (observed
+# with no template, as a hosted client outside full_trace reports it) counts only once a
+# human reviewed the entry; a symptom's own hash and a verified one are code's.
 _SIGNATURE_HITS = (
     """
 SELECT {columns}, {words}
 FROM entries e {joins}
 WHERE {searchable} AND e.status = 'approved' AND e.error_signature_hash = %(signature)s
+  AND (e.human_reviewed OR e.observed_signature IS NULL
+       OR coalesce(e.observed_signature->>'message_template', '') <> '')
   AND {language}
 ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
 LIMIT %(candidates)s
@@ -290,9 +300,10 @@ LIMIT %(candidates)s
 def signature_hits(conn: Connection, request: SearchRequest, signature: str) -> list[SearchHit]:
     """Return approved entries with this error signature, scored by version and outcome.
 
-    Each is a full match, but only if its text also clears search's relevance floor
-    (MIN_RELEVANCE) for the request's query: the stored hash alone never makes an entry about
-    an error.
+    Each is a full match, but only if it contains the request's words: its query coverage
+    must clear search's floor (MIN_RELEVANCE), so the stored hash alone never makes an entry
+    about an error. Coverage alone, since a hosted cue outside full_trace is only the error
+    type, and any symptom says more than that.
     """
     words = _query_words(conn, request.query)
     if words is None:
@@ -306,9 +317,8 @@ def signature_hits(conn: Connection, request: SearchRequest, signature: str) -> 
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(_SIGNATURE_HITS, params)
         rows = cursor.fetchall()
-    kept = [
-        row for row, fit in zip(rows, _fits(conn, words, rows), strict=True) if fit >= MIN_RELEVANCE
-    ]
+    fits = _fits(conn, words, rows, query_coverage)
+    kept = [row for row, fit in zip(rows, fits, strict=True) if fit >= MIN_RELEVANCE]
     libraries = (request.environment or {}).get("libraries")
     return _scored(kept, libraries if isinstance(libraries, dict) else {})
 

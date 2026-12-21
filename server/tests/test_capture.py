@@ -524,27 +524,29 @@ def captured(
     reporter: uuid.UUID,
     tmp_path: Path,
     symptom: str,
-    forge: str | None = None,
+    reported: dict[str, object] | None = None,
 ) -> tuple[str, uuid.UUID]:
     """Recover from FAILURE, then a fork proposes `symptom`; return the session and the entry.
 
-    With `forge`, the failures' recorded signature hash is replaced by it first, as a hosted
-    client could report.
+    `reported` replaces fields of the failures' recorded signature first, as a hosted client
+    could report them.
     """
     session = str(uuid.uuid4())
     task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
     recover(local, session)
     hook_client.on_stop(local, session, None, str(tmp_path))
     recovery_id = recovery_of(db, task_id)[0]
-    if forge is not None:
+    if reported is not None:
         db.execute(
-            "UPDATE task_events SET data = jsonb_set(data, '{error_signature,hash}', %s) "
+            "UPDATE task_events SET data = jsonb_set(data, '{error_signature}', "
+            "data->'error_signature' || %s) "
             "WHERE task_id = %s AND kind = 'test_run' AND data ? 'error_signature'",
-            (Jsonb(forge), task_id),
+            (Jsonb(reported), task_id),
         )
+    if reported is not None and "hash" in reported:
         db.execute(
             "UPDATE recoveries SET error_signature_hashes = %s WHERE id = %s",
-            ([forge], recovery_id),
+            ([reported["hash"]], recovery_id),
         )
     own = injection.error_cue("failure", symptom)  # what `propose` stores
     derived = None if own is None else own.signature
@@ -618,14 +620,20 @@ def test_a_captured_entry_is_pushed_when_its_failure_happens_again(
     assert relevance == ([(1.0,)] if pushed else [])
 
 
+# What a hosted client outside full_trace reports: the type and hash, no template or library.
+UNTEMPLATED: dict[str, object] = {"message_template": "", "library": None}
+
+
 @pytest.mark.parametrize(
-    ("symptom", "forge"),
+    ("symptom", "reported"),
     [
         ("KeyError: 'refund' (the ledger row was gone before the retry)", None),
         ("ValueError: invoice must be dated (from billing.issue)", None),
-        (FORK_SYMPTOM, "0123456789abcdef"),
+        (FORK_SYMPTOM, {"hash": "0123456789abcdef"}),
+        (FORK_SYMPTOM, {**UNTEMPLATED, "error_type": "Error"}),  # a substring of ValueError
+        (FORK_SYMPTOM, {**UNTEMPLATED, "error_type": "ValueError|KeyError"}),
     ],
-    ids=["other-error-type", "other-message", "forged-hash"],
+    ids=["other-error-type", "other-message", "forged-hash", "part-of-a-type", "a-pattern"],
 )
 def test_an_observed_signature_is_stored_only_if_it_fits_the_entry(
     local: LocalBackend,
@@ -633,14 +641,28 @@ def test_an_observed_signature_is_stored_only_if_it_fits_the_entry(
     reporter: uuid.UUID,
     tmp_path: Path,
     symptom: str,
-    forge: str | None,
+    reported: dict[str, object] | None,
 ) -> None:
     """A hash the entry isn't about stays out: the entry keeps its symptom's own (MIT-1043)."""
-    _, entry_id = captured(local, db, reporter, tmp_path, symptom, forge)
+    _, entry_id = captured(local, db, reporter, tmp_path, symptom, reported)
 
     own = injection.error_cue("failure", symptom)
     assert own is not None
     assert stored_signature(db, entry_id) == (own.signature, None)
+
+
+def test_an_untemplated_signature_is_stored_unverified(
+    local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
+) -> None:
+    """Hosted entry mode's only key: kept, with no template (pushes then need a human)."""
+    session, entry_id = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, UNTEMPLATED)
+
+    observed = hook_client.failure_cue(bash(session, 1, FAILURE), failed=True)
+    assert observed is not None
+    assert stored_signature(db, entry_id) == (
+        observed.signature,
+        {"error_type": "ValueError", "message_template": ""},
+    )
 
 
 def test_the_migration_gives_existing_fork_entries_their_observed_signature(
@@ -649,8 +671,10 @@ def test_the_migration_gives_existing_fork_entries_their_observed_signature(
     """0074 applies finish_capture's rule to entries captured before it (MIT-1043)."""
     _, fits = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
     _, other = captured(local, db, reporter, tmp_path, "KeyError: 'refund' (row gone)")
-    _, forged = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, "0123456789abcdef")
-    expected = {entry: stored_signature(db, entry) for entry in (fits, other, forged)}
+    _, forged = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, {"hash": "0" * 16})
+    part = {**UNTEMPLATED, "error_type": "Error"}
+    _, partial = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, part)
+    expected = {entry: stored_signature(db, entry) for entry in (fits, other, forged, partial)}
     own = injection.error_cue("failure", FORK_SYMPTOM)
     assert own is not None
     db.execute(

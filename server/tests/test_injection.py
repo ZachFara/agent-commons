@@ -490,6 +490,36 @@ def test_a_hosted_failure_push_finds_entries_by_their_stored_signature(
     assert logged.fetchall() == [(1.0,)]
 
 
+def test_a_hosted_entry_mode_cue_pushes_an_unverified_signature_only_once_a_human_reviewed(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside full_trace the cue is the error type and the hash nothing could check (MIT-1043).
+
+    A forged hash reaches other agents only through an entry a person approved.
+    """
+    http, task_id, body, _ = hosted_session(db, monkeypatch)
+    holder = db.execute("SELECT reporter_id FROM tasks WHERE id = %s", (task_id,)).fetchone()
+    assert holder is not None
+    signature = uuid.uuid4().hex[:16]
+    fork: dict[str, Any] = {
+        "symptom": f"TypeError: cannot pickle {word()} object (raised from copy.copy(...))",
+        "trigger_type": "fork",
+        "error_signature_hash": signature,
+        "observed_signature": {"error_type": "TypeError", "message_template": ""},
+        "provisional": True,  # a trusted contributor's: live before review (decision 0028)
+    }
+    reviewed = factories.entry(db, holder[0], human_reviewed=True, **fork)
+    factories.entry(db, holder[0], **fork)  # provisional, no human has seen it
+
+    shown = http.post(
+        "/api/hooks/inject", json={**body, "query": "TypeError", "signature": signature}
+    ).json()
+
+    assert shown["entry_ids"] == [str(reviewed)]
+    logged = db.execute("SELECT relevance FROM retrievals WHERE task_id = %s", (task_id,))
+    assert logged.fetchall() == [(1.0,)]
+
+
 @pytest.mark.parametrize(
     ("symptom", "language", "pushed"),
     [

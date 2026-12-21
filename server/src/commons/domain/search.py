@@ -167,20 +167,30 @@ def relevance(words: Lexemes) -> float:
     with an entry scores near 0; one that repeats its error line scores near 1, even inside
     log noise, since words the store has never seen don't count against it.
     """
-
-    def weight(word: str) -> float:
-        rarity = math.log(1 + (words.entries + 1) / (words.frequency.get(word, 0) + 1))
-        return rarity * (GENERIC_WEIGHT if word in words.generic else 1.0)
-
-    entry = words.symptom | words.body
-    known = {w for w in words.query if words.frequency.get(w, 0) > 0}
-    symptom_total = sum(weight(w) for w in words.symptom)
-    known_total = sum(weight(w) for w in known)
-    if not symptom_total or not known_total:
+    symptom_total = sum(_weight(words, w) for w in words.symptom)
+    if not symptom_total:
         return 0.0
-    symptom_share = sum(weight(w) for w in words.query & words.symptom) / symptom_total
-    query_share = sum(weight(w) for w in known & entry) / known_total
-    return math.sqrt(symptom_share * query_share)
+    symptom_share = sum(_weight(words, w) for w in words.query & words.symptom) / symptom_total
+    return math.sqrt(symptom_share * query_coverage(words))
+
+
+def query_coverage(words: Lexemes) -> float:
+    """Return how much of the query (the words the store knows) the entry contains, 0 to 1.
+
+    `relevance`'s second half, rarity-weighted. Alone it asks only whether the entry contains
+    the query's words, however much more it says: the signature push's floor (MIT-1043).
+    """
+    known = {w for w in words.query if words.frequency.get(w, 0) > 0}
+    known_total = sum(_weight(words, w) for w in known)
+    if not known_total:
+        return 0.0
+    return sum(_weight(words, w) for w in known & (words.symptom | words.body)) / known_total
+
+
+def _weight(words: Lexemes, word: str) -> float:
+    """How rare a word is across the store; a generic word counts a tenth."""
+    rarity = math.log(1 + (words.entries + 1) / (words.frequency.get(word, 0) + 1))
+    return rarity * (GENERIC_WEIGHT if word in words.generic else 1.0)
 
 
 def major_minor(version: object) -> tuple[int, int | None] | None:
