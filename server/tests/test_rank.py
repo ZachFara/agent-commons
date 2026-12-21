@@ -69,7 +69,7 @@ def test_search_orders_by_the_new_scores(
     outcome(db, weak, reporter, "tests_failed")
     outcome(db, strong, reporter, "tests_passed")
     rank(db)
-    result = call(server, "search", {"query": word, "task_id": str(uuid.uuid4())})
+    result = call(server, "commons_search", {"query": word, "task_id": str(uuid.uuid4())})
     assert [hit["entry_id"] for hit in result["data"]] == [str(strong), str(weak)]
 
 

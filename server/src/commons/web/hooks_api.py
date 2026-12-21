@@ -734,9 +734,12 @@ def _stop(conn: Connection, body: Body) -> Body:
     )
     if result is None:
         return {"task_id": None, "unreported": []}
+    # Clients before MIT-1022 block Stop on this list and ask for `report`, which only an
+    # agent-driven server still serves on /mcp (MIT-1023), so the shipped server sends none.
+    unreported = result.unreported if agent_text.variant().agent_driven else []
     return {
         "task_id": str(result.task_id),
-        "unreported": [str(e) for e in result.unreported],
+        "unreported": [str(e) for e in unreported],
         "fixed_failing_tests": result.fixed_failing_tests,
         "fixed_test_ids": sorted(result.fixed_test_ids),
         "searched": result.searched,

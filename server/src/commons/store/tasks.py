@@ -31,6 +31,20 @@ def start_task(
     return None if row is None else returned_id(row)
 
 
+def latest_task(conn: Connection, reporter_id: UUID) -> UUID | None:
+    """Return the reporter's most recently started or resumed task of the last day, if any.
+
+    shortcut: two sessions open at once share the newer one's task; a session id from the MCP
+    client would tell them apart, when Claude Code sends one.
+    """
+    row = conn.execute(
+        "SELECT id FROM tasks WHERE reporter_id = %s AND updated_at > now() - interval '1 day' "
+        "ORDER BY updated_at DESC LIMIT 1",
+        (reporter_id,),
+    ).fetchone()
+    return None if row is None else returned_id(row)
+
+
 def drop_to_entry(conn: Connection, task_id: UUID) -> None:
     """Record a full_trace task as entry mode from now on; any other mode stays (MIT-1026)."""
     conn.execute(

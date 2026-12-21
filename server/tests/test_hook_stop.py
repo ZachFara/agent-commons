@@ -13,6 +13,7 @@ import pytest
 import factories
 from commons.domain.observations import MAX_TOKENS
 from commons.mcp.server import build_server
+from commons.service import agent_text
 from commons.service.local_state import spool_path
 from commons.store.reporters import find_reporter
 from hook_env import HookEnv
@@ -57,7 +58,7 @@ class Session:
 
     def search(self) -> None:
         arguments = {"query": self.word, "task_id": self.task_id, "model": "self-reported"}
-        result = call(build_server(), "search", arguments)
+        result = call(build_server(), agent_text.variant().search_name, arguments)
         assert str(self.entry_id) in [hit["entry_id"] for hit in result["data"]]
 
     def report(self, outcome: str) -> None:
@@ -67,7 +68,7 @@ class Session:
             "agent_assessment": "Helped.",
             "outcome": outcome,
         }
-        assert "error" not in call(build_server(), "report", arguments)
+        assert "error" not in call(build_server(capture=True), "report", arguments)
 
     def stop(
         self, *, active: bool = False, transcript: list[dict[str, Any]] | None = None

@@ -30,7 +30,7 @@ def hosted(db: psycopg.Connection) -> FastMCP:
     def test_connection() -> Iterator[Connection]:
         yield db
 
-    return build_server(test_connection, hosted=True)
+    return build_server(test_connection, hosted=True, capture=True)  # /capture/mcp: every tool
 
 
 def error_json(result: CallToolResult) -> dict[str, Any]:
@@ -81,7 +81,9 @@ def test_hosted_responses_name_the_server_as_the_store(
     """A session left on the local server after a switch can tell the two apart (T38)."""
     key = create_key(db, "erin-hosted", admin=False)
     proposed = call_http(hosted, key, "propose", PROPOSAL)
-    found = call_http(hosted, key, "search", {"query": "hostedcheck", "task_id": str(uuid.uuid4())})
+    found = call_http(
+        hosted, key, "commons_search", {"query": "hostedcheck", "task_id": str(uuid.uuid4())}
+    )
     assert proposed["store"] == found["store"]
     assert proposed["store"].startswith("http")
     assert not proposed["store"].endswith("/")
@@ -95,10 +97,12 @@ def test_hosted_calls_log_the_key_holder(
     (reporter_id,) = db.execute(
         "SELECT id::text FROM reporters WHERE pseudonym = 'dana-hosted'"
     ).fetchone() or ("",)
-    call_http(hosted, key, "status", {})
+    call_http(hosted, key, "commons_search", {"query": "hostedlogcheck"})
     logged = [json.loads(r.getMessage()) for r in caplog.records if r.name == "commons.calls"]
     calls = [line for line in logged if line["event"] == "tool_call"]
-    assert [(line["tool"], line["reporter_id"]) for line in calls] == [("status", reporter_id)]
+    assert [(line["tool"], line["reporter_id"]) for line in calls] == [
+        ("commons_search", reporter_id)
+    ]
     assert [line["event"] for line in logged if line["event"] != "tool_call"] == ["key_created"]
 
 
@@ -121,7 +125,9 @@ def test_a_rotated_key_stops_working(hosted: FastMCP, db: psycopg.Connection) ->
     old = create_key(db, "bob-hosted", admin=False)
     new = create_key(db, "bob-hosted", admin=True)
     assert old != new
-    assert "entries_by_status" in call_http(hosted, new, "status", {})
+    assert "data" in call_http(
+        hosted, new, "commons_search", {"query": "rotatedcheck", "task_id": str(uuid.uuid4())}
+    )
     assert http_status(hosted, old) == 401
     assert http_status(hosted, new) != 401
 
@@ -146,7 +152,7 @@ def test_hosted_never_falls_back_to_the_config_file(
 
     async def run() -> dict[str, Any]:
         with serving_hosted():
-            async with asgi_client(build_server(test_connection)) as client:
+            async with asgi_client(build_server(test_connection, capture=True)) as client:
                 result = await client.call_tool("propose", PROPOSAL, raise_on_error=False)
         return error_json(result)
 

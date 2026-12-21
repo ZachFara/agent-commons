@@ -38,7 +38,7 @@ def test_init_is_idempotent_about_seeds(
 def test_search_finds_a_seed_on_a_fresh_install(server: FastMCP) -> None:
     result = call(
         server,
-        "search",
+        "commons_search",
         {
             "query": "Error: error:0308010C:digital envelope routines::unsupported",
             "task_id": str(uuid.uuid4()),

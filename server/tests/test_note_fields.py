@@ -18,6 +18,7 @@ from commons.service import rescan, reviews
 from commons.service.anchors import applies_to
 from mcp_client import call
 from test_mcp_propose import proposal
+from test_text_surfaces import agent_driven_server
 
 pytestmark = pytest.mark.usefixtures("reporter")
 
@@ -113,7 +114,7 @@ def test_a_retrieval_records_the_agent_it_was_shown_to(
     task_id = str(uuid.uuid4())
     via_arg = {"via": via} if via else {}
 
-    call(server, "search", {"query": word, "task_id": task_id, **via_arg})
+    call(server, "commons_search", {"query": word, "task_id": task_id, **via_arg})
     call(server, "commons_get", {"entry_id": str(entry_id), "task_id": task_id, **via_arg})
 
     rows = db.execute(
@@ -124,8 +125,11 @@ def test_a_retrieval_records_the_agent_it_was_shown_to(
 
 
 def test_an_agent_review_records_its_agent_model_and_prompt_version(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    server = agent_driven_server(
+        db, monkeypatch
+    )  # the only variant still serving `approve` (MIT-1023)
     agent_reviewed = factories.entry(db, reporter, status="pending")
     human_reviewed = factories.entry(db, reporter, status="pending")
 

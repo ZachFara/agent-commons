@@ -27,8 +27,8 @@ format.
 
 Working, local or hosted for a group:
 
-- MCP tools (`search`, `propose`, `report`, `approve`, `reject`, `pending`, `status`) with
-  built-in agent instructions.
+- Two MCP tools for agents, `commons_search` and `commons_get`; hooks push matching entries
+  and a fork of the session captures new ones.
 - Claude Code hooks that observe outcomes: test results after a retrieval, whether the fix was
   used, which model did the work. Edit text never leaves your machine.
 - Secret scanning on every write, outcome-based ranking with reporter reliability, and an admin

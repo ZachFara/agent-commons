@@ -63,7 +63,8 @@ def served_hash(server: FastMCP) -> str:
 
 def search(server: FastMCP, query: str) -> tuple[uuid.UUID, dict[str, Any]]:
     task_id = uuid.uuid4()
-    result = call(server, "search", {"query": query, "task_id": str(task_id), "model": "m"})
+    name = agent_text.variant().search_name  # `search` under the agent-driven variants
+    result = call(server, name, {"query": query, "task_id": str(task_id), "model": "m"})
     return task_id, result
 
 
@@ -87,8 +88,9 @@ def version_row(db: psycopg.Connection, version_id: uuid.UUID) -> tuple[Any, ...
 
 
 def test_mcp_search_and_its_retrievals_point_at_the_served_version(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    server = build(db, monkeypatch, "baseline")
     word = f"promptversion{uuid.uuid4().hex[:8]}"
     factories.entry(db, reporter, symptom=f"{word} one")
     factories.entry(db, reporter, symptom=f"{word} two")
@@ -108,10 +110,22 @@ def test_mcp_search_and_its_retrievals_point_at_the_served_version(
     assert {row[0] for row in retrievals} == {version_id}
     hash_, label, surfaces = version_row(db, version_id)
     assert hash_ == served_hash(server)
-    # `/commons:record` is on by default (decision 0034, 2026-11-08), so the label says so.
-    assert label == f"baseline:{agent_text.SHIPPED}+record"
+    # `/commons:record` asks for propose and report, which the shipped server lacks (MIT-1023).
+    assert label == f"baseline:{agent_text.SHIPPED}"
     assert surfaces["instructions"] == agent_text.VARIANTS["baseline"].instructions
-    assert surfaces["record_prompt"] == agent_text.RECORD_PROMPT
+    assert "record_prompt" not in surfaces
+
+
+def test_the_capture_forks_server_is_its_own_version(
+    server: FastMCP, db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = searched_version(db, build(db, monkeypatch, "baseline"))
+    capture = searched_version(db, server)
+    assert capture != agent
+    hash_, label, surfaces = version_row(db, capture)
+    assert hash_ == served_hash(server)
+    assert label == f"baseline:{agent_text.SHIPPED}+capture"
+    assert "tool/propose/description" in surfaces
 
 
 def test_mcp_propose_points_the_entry_at_the_same_version(
@@ -165,7 +179,7 @@ def test_one_argument_description_changes_the_version(
     tweaked = searched_version(db, build(db, monkeypatch, "baseline"))
     assert tweaked != shipped
     surfaces = version_row(db, tweaked)[2]
-    assert '"description": "The error."' in surfaces["tool/search/input_schema"]
+    assert '"description": "The error."' in surfaces["tool/commons_search/input_schema"]
 
 
 def test_the_order_of_surfaces_does_not_change_the_hash() -> None:

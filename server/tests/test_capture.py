@@ -63,7 +63,7 @@ def test_the_prompt_gives_the_window_the_checklist_and_the_task_id() -> None:
     ]
     assert "When unsure, the answer is no." in prompt
     assert f"Use task_id {task_id} in every Agent Commons call." in prompt
-    assert "call `search` with the error" in prompt
+    assert "call `commons_search` with the error" in prompt
     assert "call `propose` with" in prompt
 
 
@@ -136,7 +136,9 @@ def test_the_fork_may_call_search_propose_and_report_and_nothing_else(
         }
     }
     commons_mcp = commons_executable().with_name("commons-mcp")
-    assert json.loads(mcp_file) == {"mcpServers": {"commons": {"command": str(commons_mcp)}}}
+    # `--capture`: the only local server that serves propose and report (MIT-1023)
+    expected = {"command": str(commons_mcp), "args": ["--capture"]}
+    assert json.loads(mcp_file) == {"mcpServers": {"commons": expected}}
     assert commons_mcp.exists()
     assert not Path(flags["--mcp-config"]).exists()  # a hosted entry's key is not left behind
 

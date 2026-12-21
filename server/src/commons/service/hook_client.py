@@ -249,8 +249,11 @@ class LocalBackend:
             return finish_capture(conn, recovery_id, capture_task, cost, failed=failed)
 
     def fork_server(self) -> dict[str, object]:
-        """Return this install's stdio MCP server, on the environment the copy inherits."""
-        return {"command": str(commons_executable().with_name("commons-mcp"))}
+        """Return this install's stdio MCP server with the fork's tools, on its environment."""
+        return {
+            "command": str(commons_executable().with_name("commons-mcp")),
+            "args": ["--capture"],
+        }
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
@@ -511,10 +514,10 @@ class RemoteBackend:
         return status
 
     def fork_server(self) -> dict[str, object]:
-        """Return the server's MCP endpoint with this machine's key, as `commons join` adds it."""
+        """Return the server's capture MCP endpoint (propose, report) with this machine's key."""
         return {
             "type": "http",
-            "url": str(self._client.base_url).rstrip("/") + "/mcp",
+            "url": str(self._client.base_url).rstrip("/") + capture.CAPTURE_MCP_PATH,
             "headers": {"Authorization": self._client.headers["authorization"]},
         }
 

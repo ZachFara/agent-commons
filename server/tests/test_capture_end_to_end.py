@@ -55,7 +55,7 @@ with open(flags["--mcp-config"], encoding="utf-8") as config:
 if server.get("type") == "http":
     transport = StreamableHttpTransport(server["url"], headers=server["headers"])
 else:  # Claude Code starts a stdio server on its own environment
-    transport = StdioTransport(server["command"], [], env=dict(os.environ))
+    transport = StdioTransport(server["command"], server.get("args", []), env=dict(os.environ))
 task_id = re.search(r"Use task_id (\\S+) ", args[-1])[1]
 proposal = {
     "symptom": os.environ["FAKE_CLAUDE_SYMPTOM"],

@@ -31,7 +31,7 @@ def test_every_sampled_config_resolves() -> None:
 @pytest.mark.parametrize(
     ("variant", "search", "propose"),
     [
-        ("baseline", "search", "propose"),
+        ("agent-driven", "search", "propose"),
         ("w-a0b0c0d0e0f0g0h0n1", "find_known_fix", "share_fix"),
     ],
 )
@@ -40,6 +40,19 @@ def test_allowed_tools_follow_the_variant_names(variant: str, search: str, propo
     assert f"mcp__commons__{search}" in tools
     assert f"mcp__commons__{propose}" in tools
     assert "mcp__commons__report" in tools
+
+
+def test_a_baseline_session_is_allowed_only_the_two_agent_tools() -> None:
+    """MIT-1023: the note's section 14, `commons_search` and `commons_get`."""
+    commons = [tool for tool in allowed_tools("baseline") if tool.startswith("mcp__")]
+    assert commons == ["mcp__commons__commons_search", "mcp__commons__commons_get"]
+
+
+def test_an_agent_driven_session_is_allowed_what_it_was_before() -> None:
+    """MIT-1023 left agent-driven runs as they were, so their eval results reproduce."""
+    commons = [tool for tool in allowed_tools("agent-driven") if tool.startswith("mcp__")]
+    old = ["search", "propose", "report", "approve", "reject", "pending", "status"]
+    assert commons == [f"mcp__commons__{name}" for name in old]
 
 
 def test_named_configs_are_repeated_as_given_and_checked_first() -> None:

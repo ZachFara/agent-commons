@@ -1,5 +1,5 @@
 from dataclasses import replace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from commons.domain.errors import NotFoundError
 from commons.domain.injection import PullPath
@@ -13,9 +13,30 @@ from commons.service.identity import current_agent, current_model, current_repor
 from commons.service.rates import limit
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.retrievals import Get, pointing_push, record_get, record_retrievals
+from commons.store.retrievals import (
+    Get,
+    pointed_task,
+    pointing_push,
+    record_get,
+    record_retrievals,
+)
 from commons.store.search import find_entries, searchable_hit
 from commons.store.searches import Searcher, privacy_mode, record_search
+from commons.store.tasks import latest_task
+
+
+def call_task(conn: Connection, task_id: UUID | None, entry_id: UUID | None = None) -> UUID:
+    """Return the task an MCP call belongs to; agents need not pass one (MIT-1023).
+
+    The id passed wins. Without one: the task of the latest push that showed the caller
+    `entry_id`, else the caller's latest session task (SessionStart starts one), else a new id,
+    so the retrieval is logged either way.
+    """
+    if task_id is not None:
+        return task_id
+    reporter = current_reporter(conn)
+    pushed = None if entry_id is None else pointed_task(conn, entry_id, reporter)
+    return pushed or latest_task(conn, reporter) or uuid4()
 
 
 def search(

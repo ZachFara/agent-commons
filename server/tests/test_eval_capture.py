@@ -90,7 +90,7 @@ def test_a_session_is_forked_at_its_recovery_and_the_forks_proposal_graded(
     assert not {"--allowedTools", "--permission-mode", "--setting-sources"} & set(command)
     settings = json.loads(Path(command[command.index("--settings") + 1]).read_text("utf-8"))
     assert settings["permissions"] == {
-        "allow": ["mcp__commons__search", "mcp__commons__propose", "mcp__commons__report"]
+        "allow": ["mcp__commons__commons_search", "mcp__commons__propose", "mcp__commons__report"]
     }
     assert settings["hooks"]  # the session's own settings are kept
     mcp = json.loads(Path(command[command.index("--mcp-config") + 1]).read_text("utf-8"))

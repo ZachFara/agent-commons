@@ -43,15 +43,15 @@ def test_each_tool_call_logs_one_line_without_the_query(
     del reporter
     caplog.set_level(logging.INFO, logger="commons.calls")
     task_id = str(uuid.uuid4())
-    call(server, "search", {"query": QUERY, "task_id": task_id, "model": "claude-opus-5-5"})
-    call(server, "status", {})
+    call(server, "commons_search", {"query": QUERY, "task_id": task_id, "model": "claude-opus-5-5"})
+    call(server, "commons_get", {"entry_id": str(uuid.uuid4()), "task_id": task_id})
 
-    search_line, status_line = lines(caplog)
+    search_line, get_line = lines(caplog)
     prompt = recorded_prompt(db, task_id)
     assert search_line == {
         "severity": "INFO",
         "event": "tool_call",
-        "tool": "search",
+        "tool": "commons_search",
         "reporter_id": None,
         "task_id": task_id,
         "model": "claude-opus-5-5",
@@ -62,12 +62,12 @@ def test_each_tool_call_logs_one_line_without_the_query(
     }
     assert re.fullmatch("[0-9a-f]{12}", prompt)
     assert isinstance(search_line["ms"], int)
-    assert (status_line["tool"], status_line["ok"], status_line["results"]) == (
-        "status",
-        True,
-        None,
+    assert (get_line["tool"], get_line["ok"], get_line["error"]) == (
+        "commons_get",
+        False,
+        "not_found",
     )
-    assert status_line["prompt"] == prompt
+    assert get_line["prompt"] == prompt
     assert QUERY not in caplog.text
 
 
@@ -81,7 +81,7 @@ def test_a_propose_rejected_on_argument_shape_logs_the_prompt_version(
     del reporter
     caplog.set_level(logging.INFO, logger="commons.calls")
     task_id = str(uuid.uuid4())
-    call(server, "search", {"query": QUERY, "task_id": task_id})
+    call(server, "commons_search", {"query": QUERY, "task_id": task_id})
     symptom = f"{QUERY} {uuid.uuid4().hex}"
     fix = f"frobnicate {uuid.uuid4().hex}"
     arguments = {
@@ -127,11 +127,11 @@ def test_a_failed_call_logs_its_error_code(
 ) -> None:
     del reporter
     caplog.set_level(logging.INFO, logger="commons.calls")
-    assert call(server, "search", arguments)["error"]["code"] == code
+    assert call(server, "commons_search", arguments)["error"]["code"] == code
 
     (line,) = lines(caplog)
     assert (line["tool"], line["ok"], line["error"], line["severity"]) == (
-        "search",
+        "commons_search",
         False,
         code,
         "WARNING",
@@ -145,7 +145,11 @@ def test_agent_supplied_fields_are_capped(
     del reporter
     caplog.set_level(logging.INFO, logger="commons.calls")
     long_model = "m" * 500
-    call(server, "search", {"query": QUERY, "task_id": str(uuid.uuid4()), "model": long_model})
+    call(
+        server,
+        "commons_search",
+        {"query": QUERY, "task_id": str(uuid.uuid4()), "model": long_model},
+    )
     (line,) = lines(caplog)
     assert line["model"] == "m" * 80
 

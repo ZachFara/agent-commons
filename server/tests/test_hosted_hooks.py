@@ -84,7 +84,20 @@ def bash(session_id: str, command: str, exit_code: int) -> ToolUse:
 
 
 @pytest.mark.usefixtures("state")
-def test_a_session_end_to_end_over_http(app: Starlette, db: psycopg.Connection) -> None:
+@pytest.mark.parametrize(
+    ("variant", "asks_for_reports"), [("baseline", False), (agent_text.AGENT_DRIVEN, True)]
+)
+def test_a_session_end_to_end_over_http(
+    app: Starlette,
+    db: psycopg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    *,
+    asks_for_reports: bool,
+) -> None:
+    """Only an agent-driven server lists unreported entries: released clients block Stop on
+    them and ask for `report`, which the shipped /mcp no longer serves (MIT-1023)."""
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", variant)
     key = create_key(db, "remote-dev", admin=False)
     backend = RemoteBackend(client(app, key))
     session = str(uuid.uuid4())
@@ -103,7 +116,7 @@ def test_a_session_end_to_end_over_http(app: Starlette, db: psycopg.Connection) 
 
     assert result is not None
     assert result.task_id == task_id
-    assert result.unreported == [entry_id]
+    assert result.unreported == ([entry_id] if asks_for_reports else [])
     row = db.execute(
         "SELECT o.used::text, o.outcome::text FROM outcomes o JOIN retrievals r "
         "ON r.id = o.retrieval_id WHERE r.task_id = %s",

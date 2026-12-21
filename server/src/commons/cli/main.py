@@ -152,7 +152,8 @@ def _pending(_args: argparse.Namespace) -> int:
     for entry in entries:
         sys.stdout.write(
             f"{entry.entry_id}  {entry.status:<8}  {entry.created_at:%Y-%m-%d}  "
-            f"{entry.proposed_by_model}\n  symptom: {entry.symptom}\n  cause:   {entry.cause}\n"
+            f"{entry.proposed_by_model}  {entry.agent_reviews} agent review(s)\n"
+            f"  symptom: {entry.symptom}\n  cause:   {entry.cause}\n"
             f"  fix:     {entry.fix}\n\n"
         )
     sys.stdout.write(f"{len(entries)} entries awaiting human review\n")
