@@ -7,6 +7,12 @@ from commons.domain.errors import InvalidInputError
 
 _NUMBERS = re.compile(r"\d+")
 
+# Automatic retirement (note section 9, MIT-1029): what the credited harmful rate needs.
+RETIRE_WINDOW_DAYS = 90  # credited verdicts this recent count, as for reopening (0026)
+RETIRE_MIN_VERDICTS = 5  # helpful or harmful credited verdicts before the rate means anything
+RETIRE_REPORTERS = 2  # distinct reporters behind the harm, so one reporter can't retire an entry
+DEFAULT_RETIRE_HARMFUL_RATE = 0.5
+
 
 @dataclass(frozen=True)
 class FixedIn:
@@ -54,3 +60,27 @@ def require_reason(reason: str | None) -> str:
         msg = "Say why (reason)."
         raise InvalidInputError(msg)
     return (reason or "").strip()
+
+
+def retire_harmful_rate(raw: str | None) -> float:
+    """Parse COMMONS_RETIRE_HARMFUL_RATE, the credited harmful rate that retires an entry.
+
+    At least 0 and below 1; the default 0.5 retires an entry when most of its verdicts say harm.
+    """
+    try:
+        rate = DEFAULT_RETIRE_HARMFUL_RATE if raw is None else float(raw)
+    except ValueError:
+        rate = -1.0
+    if not 0 <= rate < 1:
+        msg = "COMMONS_RETIRE_HARMFUL_RATE must be a number from 0 up to, not including, 1."
+        raise InvalidInputError(msg)
+    return rate
+
+
+def harmful_enough(harmful: int, decided: int, reporters: int, threshold: float) -> bool:
+    """Whether credited verdicts retire an entry: enough of them, from enough reporters."""
+    return (
+        decided >= RETIRE_MIN_VERDICTS
+        and reporters >= RETIRE_REPORTERS
+        and harmful > threshold * decided
+    )

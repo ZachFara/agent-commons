@@ -120,7 +120,7 @@ Rules in every mode:
 
 ## 7. Ranking and attribution
 
-v0 (built; decision 0017): score = Bayesian success rate over each retrieval's layered credited verdict (`credited_verdicts`, migration 0063, decision `2026-12-20-MIT-1024-layered-credit`) where it is helpful or harmful, weighted by the diff check's diff_match, prior 0.5, decaying outcomes older than 90 days. An outcome only an agent reported credits nothing, so no score is weighted by reporter reliability, and retirement (decay) reads only hook-observed outcomes. Search orders by relevance times this score (decisions 0012, 0025). `commons rank` writes ranking_snapshots nightly.
+v0 (built; decision 0017): score = Bayesian success rate over each retrieval's layered credited verdict (`credited_verdicts`, migration 0063, decision `2026-12-20-MIT-1024-layered-credit`) where it is helpful or harmful, weighted by the diff check's diff_match, prior 0.5, decaying outcomes older than 90 days. An outcome only an agent reported credits nothing, so no score is weighted by reporter reliability, and retirement (decay) reads only hook-observed outcomes. Search orders by relevance times this score (decisions 0012, 0025). `commons rank` writes ranking_snapshots nightly, and first retires every entry whose credited verdicts are more than `COMMONS_RETIRE_HARMFUL_RATE` (0.5) harmful, with at least 5 in 90 days and harm from 2 reporters besides the author: an automatic retire review the Queue page lists until a human restores it (decision `2026-12-20-MIT-1029-auto-retire`).
 
 Attribution (**planned**, M3; decision `2026-12-19-MIT-941-layered-attribution`). Eight models, each writing its own verdict on a retrieval:
 

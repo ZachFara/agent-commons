@@ -1,11 +1,13 @@
 """`commons rank`: write ranking snapshots (DESIGN.md §7, decision 0017)."""
 
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from commons.ranking.difficulty import command_length_signal, difficulty
 from commons.ranking.reliability import reliability
 from commons.ranking.score import score
 from commons.service.fallback import promote
+from commons.service.lifecycle import retire_harmful
 from commons.service.trust import confirm_by_outcomes, update_trust_levels
 from commons.store.connection import Connection
 from commons.store.difficulty import episodes, replace_difficulty
@@ -21,10 +23,11 @@ from commons.store.ranking import (
 STALE_AFTER = timedelta(hours=24)
 
 
-def rank(conn: Connection) -> int:
+def rank(conn: Connection) -> tuple[int, list[UUID]]:
     """Recompute reliability, then snapshot entries' scores and signatures' difficulty.
 
-    Difficulty per error signature is MIT-964. Returns how many snapshots were written.
+    Difficulty per error signature is MIT-964. Returns how many snapshots were written, and
+    the entries retired for a harmful rate (MIT-1029), which happens before reopening.
     Reliability (reporter weighting) is measured, but no score depends on it: credited
     verdicts never rest on what an agent says (MIT-1024).
     """
@@ -33,6 +36,7 @@ def rank(conn: Connection) -> int:
         pairs = reliability_pairs(conn)
         set_reliabilities(conn, {reporter: reliability(p) for reporter, p in pairs.items()})
         update_trust_levels(conn)
+        retired = retire_harmful(conn)
         confirm_by_outcomes(conn)
         promote(conn)  # fallback entries that earned a review (MIT-966)
         samples = outcome_samples(conn)
@@ -47,7 +51,7 @@ def rank(conn: Connection) -> int:
                 (score(evidence), retrievals_30d, used_rate, success_rate),
             )
         replace_difficulty(conn, computed_at, difficulty(episodes(conn)))
-    return len(stats)
+    return len(stats), retired
 
 
 def difficulty_check(conn: Connection) -> tuple[int, int, float | None]:

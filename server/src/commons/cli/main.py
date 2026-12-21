@@ -932,11 +932,16 @@ def _rate(rate: float | None, n: int) -> str:
 
 def _rank(_args: argparse.Namespace) -> int:
     with connect() as conn:
-        count = ranking.rank(conn)
+        count, retired = ranking.rank(conn)
         signatures, tested, signal = ranking.difficulty_check(conn)
     sys.stdout.write(
         f"ranked {count} approved entries\n"
-        f"difficulty for {signatures} error signatures\n"
+        + "".join(
+            f"retired {entry_id}: credited harmful rate above the threshold; restore it from the "
+            "dashboard if that's wrong\n"
+            for entry_id in retired
+        )
+        + f"difficulty for {signatures} error signatures\n"
         + (
             f"command length: too few recoveries to test ({tested}); not used\n"
             if signal is None

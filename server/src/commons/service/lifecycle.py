@@ -4,12 +4,19 @@ Every edit is a new revision that goes through the same validation and redaction
 `propose`. Retirement and restoring are human reviews, so they are reversible and recorded.
 """
 
+import os
 from dataclasses import replace
 from uuid import UUID
 
 from commons.domain.entries import Proposal, validate_proposal
 from commons.domain.errors import InvalidInputError
-from commons.domain.lifecycle import FixedIn, require_reason
+from commons.domain.lifecycle import (
+    RETIRE_WINDOW_DAYS,
+    FixedIn,
+    harmful_enough,
+    require_reason,
+    retire_harmful_rate,
+)
 from commons.domain.reviews import ReviewDecision, ReviewRequest, review_state
 from commons.privacy.redaction import redact_proposal, scrub
 from commons.privacy.risks import scan_proposal
@@ -80,6 +87,33 @@ def restore(conn: Connection, entry_id: UUID, reason: str) -> None:
         _review(conn, entry_id, "restore", why)
         store.set_retirement(conn, entry_id, None, None)
         rescan.rescan_entry(conn, entry_id)
+
+
+def retire_harmful(conn: Connection) -> list[UUID]:
+    """Retire every entry whose credited harmful rate rose above the threshold; return them.
+
+    Note section 9, MIT-1029. Each gets an automatic retire review with the numbers, which the
+    dashboard lists until a human restores the entry; restoring starts the count over. Runs
+    with `commons rank`, inside its transaction.
+    """
+    threshold = retire_harmful_rate(os.environ.get("COMMONS_RETIRE_HARMFUL_RATE"))
+    retired: list[UUID] = []
+    for entry_id, author, harmful, decided, reporters in store.harmful_evidence(
+        conn, RETIRE_WINDOW_DAYS
+    ):
+        if not harmful_enough(harmful, decided, reporters, threshold):
+            continue
+        reason = (
+            f"credited harmful rate {harmful} of {decided} ({harmful / decided:.0%}) from "
+            f"{reporters} reporters in {RETIRE_WINDOW_DAYS} days, above "
+            f"{threshold:.0%}: retired automatically (MIT-1029)"
+        )
+        # Automatic reviews name the entry's author, as automatic approvals and reopens do.
+        add_review(conn, ReviewRequest(entry_id, "retire", reason, "auto"), reviewed_by=author)
+        status, human = review_state(entry_reviews(conn, entry_id))
+        set_review_state(conn, entry_id, status, human_reviewed=human)
+        retired.append(entry_id)
+    return retired
 
 
 def mark_superseded(conn: Connection, entry_id: UUID, successor: UUID) -> None:
