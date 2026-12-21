@@ -368,6 +368,22 @@ class Dashboard:
 
         return await self._act(request, run)
 
+    async def vouch_reporter(self, request: Request) -> Response:
+        """Vouch for a reporter, or stop (MIT-1016)."""
+        if not _same_origin(request, hosted=self._hosted):
+            return PlainTextResponse("Cross-origin request refused.", status_code=403)
+        form = await request.form()
+        pseudonym = str(request.path_params["pseudonym"])
+        vouched = form.get("action") != "unvouch"
+
+        def run() -> str:
+            with self._connection() as conn:
+                level = trust.vouch(conn, pseudonym, vouched=vouched)
+            state = "Vouched for" if vouched else "Stopped vouching for"
+            return f"{state} {pseudonym}: trust level {level}."
+
+        return await self._act(request, run)
+
     async def create_key(self, request: Request) -> Response:
         """Mint a key from the People page and show it once (decision 0032)."""
         if not _same_origin(request, hosted=self._hosted):
@@ -616,6 +632,7 @@ def web_routes(connection: ConnectionFactory, *, hosted: bool) -> list[BaseRoute
         ("/entries/{entry_id:uuid}/review", pages.review, "POST", "review"),
         ("/keys", pages.create_key, "POST", "admin"),
         ("/people/{pseudonym}/purge", pages.purge_reporter, "POST", "admin"),
+        ("/people/{pseudonym}/vouch", pages.vouch_reporter, "POST", "admin"),
         ("/corrections", pages.corrections, "GET", "admin"),
         ("/entries/{entry_id:uuid}/edit", pages.edit_entry, "POST", "admin"),
         ("/entries/{entry_id:uuid}/duplicate", pages.merge_duplicate, "POST", "review"),

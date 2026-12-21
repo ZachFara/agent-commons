@@ -60,3 +60,12 @@ Implementation notes (T51, 2026-10-31):
 Implementation notes (MIT-594, 2026-11-07):
 - Entries that went live provisionally without review are listed under Entries with the
   "live without review" filter, linked from the queue page with their count.
+
+Implementation notes (MIT-1016, 2026-12-20):
+- An admin can vouch for a reporter (`commons admin vouch <pseudonym> [--off]`, or Vouch on
+  the People page; `reporters.vouched`). A vouched reporter is TL2 at once, whatever their
+  approved count, duplicate rate or reliability, so their entries go live provisionally and
+  are sampled like any TL2 reporter's. They stay "unreviewed" until a human reviews them or
+  outcomes confirm them; vouching never marks anything human-reviewed. A harmful rejection
+  still drops a vouched reporter to TL0 and reopens their provisional entries. For the
+  owner's own agents, which would otherwise wait months to earn TL1.

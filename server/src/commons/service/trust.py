@@ -103,6 +103,22 @@ def set_role(conn: Connection, pseudonym: str, role: str) -> Role:
     return checked
 
 
+def vouch(conn: Connection, pseudonym: str, *, vouched: bool = True) -> TrustLevel:
+    """Vouch for a reporter, or stop, and return their level now (MIT-1016).
+
+    A vouched reporter is TL2 at once: their entries go live provisionally, still unreviewed.
+    """
+    reporter = find_reporter(conn, pseudonym)
+    if reporter is None:
+        msg = f"No reporter {pseudonym!r}."
+        raise NotFoundError(msg)
+    with conn.transaction():
+        store.set_vouched(conn, reporter, vouched=vouched)
+        level = trust_level(store.contributor_histories(conn)[reporter], settings())
+        store.set_trust_levels(conn, {reporter: level})
+    return level
+
+
 def check_scope(conn: Connection, pseudonym: str, scope: str) -> None:
     """Refuse a review or admin key for a reporter whose role doesn't allow it."""
     reporter = find_reporter(conn, pseudonym)
