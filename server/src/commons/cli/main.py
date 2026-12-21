@@ -932,7 +932,7 @@ def _rate(rate: float | None, n: int) -> str:
 
 def _rank(_args: argparse.Namespace) -> int:
     with connect() as conn:
-        count, retired = ranking.rank(conn)
+        count, retired, flagged = ranking.rank(conn)
         signatures, tested, signal = ranking.difficulty_check(conn)
     sys.stdout.write(
         f"ranked {count} approved entries\n"
@@ -940,6 +940,10 @@ def _rank(_args: argparse.Namespace) -> int:
             f"retired {entry_id} automatically; the Queue page says why, restore it from the "
             "dashboard if that's wrong\n"
             for entry_id in retired
+        )
+        + "".join(
+            f"sent {entry_id} back to the review queue: the retire rules flagged it\n"
+            for entry_id in flagged
         )
         + f"difficulty for {signatures} error signatures\n"
         + (

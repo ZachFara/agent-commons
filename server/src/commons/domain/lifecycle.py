@@ -13,18 +13,23 @@ _NUMBERS = re.compile(r"\d+")
 RETIRE_WINDOW_DAYS = 90  # credited verdicts this recent count, as for reopening (0026)
 RETIRE_UNHELPFUL_DAYS = 180  # no credited helpful verdict this long retires an entry
 RETIRE_MIN_VERDICTS = 5  # helpful or harmful credited verdicts before the rate means anything
-RETIRE_REPORTERS = 2  # distinct reporters behind the harm in a hosted store, so one can't retire
+RETIRE_REPORTERS = 2  # distinct trusted reporters on each side, in a shared store
 DEFAULT_RETIRE_HARMFUL_RATE = 0.5
+# Starts the reason of an entry the rules would retire but send back to the queue instead.
+AUTO_RETIRED_FLAG = "auto-retired: "
 
 
 @dataclass(frozen=True)
 class CreditedVerdict:
-    """A credited helpful or harmful verdict on a retrieval; in a hosted store, not the author's."""
+    """A recent credited helpful or harmful verdict on a retrieval that can count to retire.
+
+    In a shared store, never the author's, and only from replay or a reporter at TL1 or above.
+    """
 
     entry_id: UUID
     author: UUID
+    human_reviewed: bool  # a human approved the entry: the rules flag it, never retire it
     reporter: UUID
-    recent: bool  # within RETIRE_WINDOW_DAYS
     use: UsedOutcome  # success means helpful; model and asker's versions for the version rule
 
 
@@ -91,16 +96,21 @@ def retire_harmful_rate(raw: str | None) -> float:
     return rate
 
 
-def harmful_enough(
-    harmful: int, decided: int, reporters: int, threshold: float, *, hosted: bool
-) -> bool:
-    """Whether credited verdicts retire an entry: enough of them, from enough reporters.
+def reporters_needed(*, shared: bool) -> int:
+    """Distinct reporters each side of a retirement needs.
 
-    A local store is one reporter acting for the whole machine (note section 9's first phase,
-    a personal memory), so there one reporter's harm is enough.
+    A store with a single reporter is one person's memory (note section 9's first phase), so
+    there one is enough; everywhere else one reporter alone can't retire an entry.
     """
+    return RETIRE_REPORTERS if shared else 1
+
+
+def harmful_enough(
+    harmful: int, decided: int, reporters: int, threshold: float, *, shared: bool
+) -> bool:
+    """Whether credited verdicts retire an entry: enough of them, from enough reporters."""
     return (
         decided >= RETIRE_MIN_VERDICTS
-        and reporters >= (RETIRE_REPORTERS if hosted else 1)
+        and reporters >= reporters_needed(shared=shared)
         and harmful > threshold * decided
     )

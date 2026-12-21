@@ -23,11 +23,12 @@ from commons.store.ranking import (
 STALE_AFTER = timedelta(hours=24)
 
 
-def rank(conn: Connection) -> tuple[int, list[UUID]]:
+def rank(conn: Connection) -> tuple[int, list[UUID], list[UUID]]:
     """Recompute reliability, then snapshot entries' scores and signatures' difficulty.
 
     Difficulty per error signature is MIT-964. Returns how many snapshots were written, and
-    the entries retired automatically (MIT-1029), which happens before reopening.
+    the entries retired automatically and those sent back to the queue flagged (MIT-1029),
+    which happens before reopening.
     Reliability (reporter weighting) is measured, but no score depends on it: credited
     verdicts never rest on what an agent says (MIT-1024).
     """
@@ -36,7 +37,7 @@ def rank(conn: Connection) -> tuple[int, list[UUID]]:
         pairs = reliability_pairs(conn)
         set_reliabilities(conn, {reporter: reliability(p) for reporter, p in pairs.items()})
         update_trust_levels(conn)
-        retired = auto_retire(conn)
+        retired, flagged = auto_retire(conn)
         confirm_by_outcomes(conn)
         promote(conn)  # fallback entries that earned a review (MIT-966)
         samples = outcome_samples(conn)
@@ -51,7 +52,7 @@ def rank(conn: Connection) -> tuple[int, list[UUID]]:
                 (score(evidence), retrievals_30d, used_rate, success_rate),
             )
         replace_difficulty(conn, computed_at, difficulty(episodes(conn)))
-    return len(stats), retired
+    return len(stats), retired, flagged
 
 
 def difficulty_check(conn: Connection) -> tuple[int, int, float | None]:

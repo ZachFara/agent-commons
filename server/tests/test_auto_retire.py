@@ -17,26 +17,32 @@ from starlette.testclient import TestClient
 import factories
 from commons.domain.errors import InvalidInputError
 from commons.domain.lifecycle import harmful_enough, retire_harmful_rate
-from commons.service.identity import serving_hosted
 from commons.service.ranking import rank
 from commons.store.connection import Connection
+from commons.store.lifecycle import auto_retired
+from commons.store.reporters import upsert_reporter
 from commons.web.app import build_app
 
 ORIGIN = "http://127.0.0.1:8765"
 
 
-@pytest.fixture
-def others(db: psycopg.Connection) -> list[uuid.UUID]:
-    """Two reporters who aren't the entries' author (the `reporter` fixture)."""
+def new_reporters(db: psycopg.Connection, count: int, *, vouched: bool) -> list[uuid.UUID]:
+    """Reporters who aren't the entries' author; vouched ones are TL2 once rank runs."""
     ids: list[uuid.UUID] = []
-    for _ in range(2):
+    for _ in range(count):
         row = db.execute(
-            "INSERT INTO reporters (pseudonym) VALUES (%s) RETURNING id",
-            (f"obs-{uuid.uuid4().hex[:8]}",),
+            "INSERT INTO reporters (pseudonym, vouched) VALUES (%s, %s) RETURNING id",
+            (f"obs-{uuid.uuid4().hex[:8]}", vouched),
         ).fetchone()
         assert row
         ids.append(row[0])
     return ids
+
+
+@pytest.fixture
+def others(db: psycopg.Connection) -> list[uuid.UUID]:
+    """Two trusted reporters who aren't the entries' author (the `reporter` fixture)."""
+    return new_reporters(db, 2, vouched=True)
 
 
 @pytest.fixture
@@ -46,6 +52,11 @@ def dashboard(db: psycopg.Connection) -> TestClient:
         yield db
 
     return TestClient(build_app(test_connection), base_url=ORIGIN, follow_redirects=False)
+
+
+def live(db: psycopg.Connection, author: uuid.UUID) -> uuid.UUID:
+    """An approved entry no human has reviewed."""
+    return factories.entry(db, author, symptom=f"harm{uuid.uuid4().hex[:8]} broke the build")
 
 
 def approved(db: psycopg.Connection, author: uuid.UUID) -> uuid.UUID:
@@ -85,11 +96,13 @@ def state(db: psycopg.Connection, entry_id: uuid.UUID) -> tuple[str, bool]:
     return row[0], row[1]
 
 
-def auto_retires(db: psycopg.Connection, entry_id: uuid.UUID) -> list[str]:
+def auto_retires(
+    db: psycopg.Connection, entry_id: uuid.UUID, decision: str = "retire"
+) -> list[str]:
     rows = db.execute(
-        "SELECT reason FROM reviews WHERE entry_id = %s AND decision = 'retire' "
+        "SELECT reason FROM reviews WHERE entry_id = %s AND decision = %s "
         "AND source = 'auto' ORDER BY created_at",
-        (entry_id,),
+        (entry_id, decision),
     )
     return [reason for (reason,) in rows.fetchall()]
 
@@ -99,19 +112,19 @@ def auto_retires(db: psycopg.Connection, entry_id: uuid.UUID) -> list[str]:
     [
         (3, 6, 2, 0.5),  # half is not above half
         (4, 4, 2, 0.5),  # too few verdicts to mean anything
-        (5, 5, 1, 0.5),  # one reporter alone, in a hosted store
+        (5, 5, 1, 0.5),  # one reporter alone, in a shared store
         (4, 5, 2, 0.8),
     ],
 )
 def test_not_harmful_enough(harmful: int, decided: int, reporters: int, threshold: float) -> None:
-    assert not harmful_enough(harmful, decided, reporters, threshold, hosted=True)
+    assert not harmful_enough(harmful, decided, reporters, threshold, shared=True)
 
 
 def test_harmful_enough() -> None:
-    assert harmful_enough(3, 5, 2, 0.5, hosted=True)
-    assert harmful_enough(5, 5, 2, 0.8, hosted=True)
-    assert harmful_enough(5, 5, 1, 0.5, hosted=False)  # a local store is one reporter
-    assert not harmful_enough(4, 4, 1, 0.5, hosted=False)
+    assert harmful_enough(3, 5, 2, 0.5, shared=True)
+    assert harmful_enough(5, 5, 2, 0.8, shared=True)
+    assert harmful_enough(5, 5, 1, 0.5, shared=False)  # a store of one reporter
+    assert not harmful_enough(4, 4, 1, 0.5, shared=False)
 
 
 def test_the_threshold_setting() -> None:
@@ -125,24 +138,43 @@ def test_the_threshold_setting() -> None:
 def test_a_mostly_harmful_entry_is_retired_and_the_human_is_told(
     dashboard: TestClient, db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
-    entry_id = approved(db, reporter)
+    entry_id = live(db, reporter)
     outcomes(db, entry_id, others, {"tests_failed": 4, "tests_passed": 1})
 
-    _count, retired = rank(db)
+    _count, retired, flagged = rank(db)
 
     assert entry_id in retired
-    assert state(db, entry_id) == ("retired", True)  # before the reopen rule sees it
+    assert entry_id not in flagged
+    assert state(db, entry_id) == ("retired", False)  # before the reopen rule sees it
     (reason,) = auto_retires(db, entry_id)
-    assert "4 of 5 (80%) from 2 reporters" in reason
+    assert "harmful rate: credited 4 of 5 (80%) from 2 reporters in 90 days" in reason
     queue = dashboard.get("/queue").text
     assert "Retired automatically" in queue
     assert f"/entries/{entry_id}" in queue.split("Retired automatically", 1)[1]
 
 
+def test_an_entry_a_human_approved_goes_back_to_the_queue_flagged(
+    dashboard: TestClient, db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
+) -> None:
+    """The rules never override a human approval: the entry leaves retrieval for review."""
+    entry_id = approved(db, reporter)
+    outcomes(db, entry_id, others, {"tests_failed": 5})
+
+    _count, retired, flagged = rank(db)
+
+    assert entry_id in flagged
+    assert entry_id not in retired
+    assert state(db, entry_id) == ("pending", False)
+    assert auto_retires(db, entry_id) == []
+    (reason,) = auto_retires(db, entry_id, "reopen")
+    assert reason.startswith("auto-retired: harmful rate: credited 5 of 5 (100%)")
+    assert f"/entries/{entry_id}" in dashboard.get("/queue").text.split("Retired automatically")[1]
+
+
 def test_a_human_restore_undoes_it_and_starts_the_count_over(
     dashboard: TestClient, db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
-    entry_id = approved(db, reporter)
+    entry_id = live(db, reporter)
     outcomes(db, entry_id, others, {"tests_failed": 5})
     rank(db)
     page = f"{ORIGIN}/entries/{entry_id}"
@@ -155,13 +187,14 @@ def test_a_human_restore_undoes_it_and_starts_the_count_over(
     rank(db)  # the verdicts before the restore no longer count
 
     assert "corrected=Restored" in restored.headers["location"]
-    assert state(db, entry_id) == ("approved", True)
+    assert state(db, entry_id) == ("approved", False)
     assert len(auto_retires(db, entry_id)) == 1
-    assert f"/entries/{entry_id}" not in dashboard.get("/queue").text
+    assert entry_id not in [row["id"] for row in auto_retired(db)]  # off the Queue card
 
 
 @pytest.mark.parametrize(
-    "case", ["balanced", "agent_reported", "one_reporter", "authors_own", "setting"]
+    "case",
+    ["balanced", "agent_reported", "one_reporter", "authors_own", "new_pseudonyms", "setting"],
 )
 def test_evidence_that_does_not_retire(
     db: psycopg.Connection,
@@ -170,7 +203,11 @@ def test_evidence_that_does_not_retire(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    entry_id = approved(db, reporter)
+    """A store with more than one reporter takes the strict rules, whatever process runs rank.
+
+    Not inside `serving_hosted()`: an admin's `commons rank` on the shared store is a CLI.
+    """
+    entry_id = live(db, reporter)
     if case == "balanced":
         outcomes(db, entry_id, others, {"tests_failed": 3, "tests_passed": 3})
     elif case == "agent_reported":  # nothing that retires rests on what an agent says
@@ -179,29 +216,31 @@ def test_evidence_that_does_not_retire(
         outcomes(db, entry_id, others[:1], {"tests_failed": 6})
     elif case == "authors_own":
         outcomes(db, entry_id, [reporter], {"tests_failed": 6})
+    elif case == "new_pseudonyms":  # cheap to make: TL0 reporters' verdicts never retire
+        outcomes(db, entry_id, new_reporters(db, 6, vouched=False), {"tests_failed": 6})
     else:
         monkeypatch.setenv("COMMONS_RETIRE_HARMFUL_RATE", "0.8")
         outcomes(db, entry_id, others, {"tests_failed": 4, "tests_passed": 1})
 
-    with serving_hosted():  # one reporter alone, or the author, retires only in a local store
-        _count, retired = rank(db)
+    _count, retired, flagged = rank(db)
 
-    assert entry_id not in retired
+    assert entry_id not in retired + flagged
     assert auto_retires(db, entry_id) == []
+    assert auto_retires(db, entry_id, "reopen") == []
 
 
-def test_a_local_store_retires_its_own_harmful_entry(
-    db: psycopg.Connection, reporter: uuid.UUID
-) -> None:
-    """Locally one reporter is the whole machine: its own hook-observed failures retire."""
-    entry_id = approved(db, reporter)
-    outcomes(db, entry_id, [reporter], {"tests_failed": 5, "tests_passed": 1})
+def test_a_store_of_one_reporter_retires_its_own_harmful_entry(db: psycopg.Connection) -> None:
+    """One person's memory: their own hook-observed failures retire, without a trust level."""
+    db.execute("TRUNCATE reporters CASCADE")  # rolled back with the test
+    me = upsert_reporter(db, f"me-{uuid.uuid4().hex[:8]}", "entry")
+    entry_id = live(db, me)
+    outcomes(db, entry_id, [me], {"tests_failed": 5, "tests_passed": 1})
 
-    _count, retired = rank(db)
+    _count, retired, _flagged = rank(db)
 
     assert entry_id in retired
     (reason,) = auto_retires(db, entry_id)
-    assert "5 of 6 (83%) from 1 reporter in 90 days" in reason
+    assert "credited 5 of 6 (83%) from 1 reporter in 90 days" in reason
 
 
 def versioned(
@@ -222,48 +261,84 @@ def versioned(
         factories.retrieval(db, entry_id, who, task, outcome, created_at=when)
 
 
-@pytest.mark.parametrize("harmed_by", [2, 1])  # one reporter alone can't retire it
-def test_an_entry_that_turns_harmful_after_a_library_version_is_retired(
-    db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID], harmed_by: int
-) -> None:
-    entry_id = approved(db, reporter)
+def on_jinja2(db: psycopg.Connection, reporter: uuid.UUID) -> uuid.UUID:
+    entry_id = live(db, reporter)
     db.execute(
         "UPDATE entries SET environment = %s WHERE id = %s",
         (Jsonb({"language": "python", "libraries": {"jinja2": "2.11"}}), entry_id),
     )
+    return entry_id
+
+
+# (reporters before the cut, reporters harmed after it): each side needs two of its own.
+@pytest.mark.parametrize(("before", "harmed"), [(2, 2), (2, 1), (1, 2)])
+def test_harm_after_a_library_version_sends_the_entry_back_to_the_queue(
+    db: psycopg.Connection, reporter: uuid.UUID, before: int, harmed: int
+) -> None:
+    """Askers declare their versions, so the version rule flags for a human, never retires."""
+    entry_id = on_jinja2(db, reporter)
+    observers = new_reporters(db, 4, vouched=True)
+    versioned(db, entry_id, observers[:before], [("2.11", "tests_passed")] * 6)
+    versioned(db, entry_id, observers[2 : 2 + harmed], [("3.1.2", "tests_failed")] * 5)
+
+    _count, retired, flagged = rank(db)  # 5 of 11 harmful overall: only the version rule
+
+    assert entry_id not in retired
+    assert (entry_id in flagged) is (before == harmed == 2)
+    if entry_id in flagged:
+        assert state(db, entry_id) == ("pending", False)
+        (reason,) = auto_retires(db, entry_id, "reopen")
+        assert reason.startswith(
+            "auto-retired: harmful rate: credited 5 of 5 (100%) from 2 reporters "
+            "from jinja2 3.1 on with claude-opus-5-5"
+        )
+
+
+def test_the_version_rule_counts_only_verdicts_in_the_window(
+    db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
+) -> None:
+    entry_id = on_jinja2(db, reporter)
+    versioned(db, entry_id, others, [("3.1.2", "tests_failed")] * 5)
+    db.execute(
+        "UPDATE attribution_verdicts SET created_at = now() - interval '100 days' "
+        "WHERE retrieval_id IN (SELECT id FROM retrievals WHERE entry_id = %s)",
+        (entry_id,),
+    )
     versioned(db, entry_id, others, [("2.11", "tests_passed")] * 6)
-    versioned(db, entry_id, others[:harmed_by], [("3.1.2", "tests_failed")] * 5)
 
-    with serving_hosted():  # 5 of 11 harmful overall: only the version rule can retire it
-        _count, retired = rank(db)
+    _count, retired, flagged = rank(db)
 
-    assert (entry_id in retired) is (harmed_by == 2)
-    if harmed_by == 2:
-        (reason,) = auto_retires(db, entry_id)
-        assert "5 of 5 (100%) from 2 reporters from jinja2 3.1 on with claude-opus-5-5" in reason
+    assert entry_id not in retired + flagged
 
 
 def test_an_entry_that_has_not_helped_in_a_long_time_is_retired(
     db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
-    idle, helped, restored = (
-        factories.entry(db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}") for _ in range(3)
+    idle, helped, restored, self_helped = (
+        factories.entry(db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}") for _ in range(4)
+    )
+    human = factories.entry(
+        db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}", human_reviewed=True
     )
     db.execute(
         "UPDATE entries SET created_at = now() - interval '200 days' WHERE id = ANY(%s)",
-        ([idle, helped, restored],),
+        ([idle, helped, restored, self_helped, human],),
     )
     outcomes(db, helped, others, {"tests_passed": 1})
+    outcomes(db, self_helped, [reporter], {"tests_passed": 1})  # the author's own never counts
     db.execute(
         "INSERT INTO reviews (entry_id, reviewed_by, decision, source) "
         "VALUES (%s, %s, 'restore', 'human')",
         (restored, reporter),
     )
 
-    _count, retired = rank(db)
+    _count, retired, flagged = rank(db)
 
-    assert idle in retired
-    assert helped not in retired
-    assert restored not in retired
+    assert {idle, self_helped} <= set(retired)
+    assert helped not in retired + flagged
+    assert restored not in retired + flagged
+    assert human in flagged  # a human approved it: back to the queue, not retired
     (reason,) = auto_retires(db, idle)
     assert reason.startswith("no credited helpful verdict in 180 days")
+    (flag,) = auto_retires(db, human, "reopen")
+    assert flag.startswith("auto-retired: no credited helpful verdict in 180 days")
