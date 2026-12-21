@@ -40,9 +40,9 @@ detection, model attribution, and the open dataset. See [PROGRESS.md](PROGRESS.m
 
 ## Privacy
 
-Contributions are **pseudonymous, not anonymous**. You report under a handle, never an email,
-but repo names, file paths, and writing style can still identify you. Each reporter picks a
-default mode:
+By default each install reports under a random anonymous ID, never linked to you; you can pick
+a handle instead (never an email). Repo names, file paths, and writing style can still identify
+you. Each reporter picks a default mode:
 
 - `local`: nothing leaves your machine.
 - `entry` (default): structured entries and outcomes are shared, never session traces.
