@@ -41,6 +41,9 @@ def commit(repo: Path, email: str, *args: str) -> None:
     repos.run(["git", *author, "--quiet", *args], repo)
 
 
+CASE_INSENSITIVE = Path(__file__.upper()).exists() and Path(__file__.lower()).exists()
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """A repo whose user is ME: mine.py is ME's alone, shared.py has a line by OTHER."""
@@ -136,8 +139,19 @@ def test_a_wrongly_cased_name_of_a_tracked_file_is_others_code(
 
     monkeypatch.setattr(hook_client, "_blame", failing)
     assert others_code(repo / "MINE.py")
-    (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
-    assert not others_code(repo / "new.py")
+
+
+def test_a_wrongly_cased_name_of_others_code_out_of_the_index_is_others_code(repo: Path) -> None:
+    """`git rm --cached` leaves the colleague's lines in HEAD; `SHARED.py` must still blame them."""
+    repos.run(["git", "rm", "--cached", "--quiet", "shared.py"], repo)
+    assert others_code(repo / "shared.py")
+    assert others_code(repo / "SHARED.py")
+
+
+@pytest.mark.skipif(not CASE_INSENSITIVE, reason="the disk is case-sensitive")
+def test_a_wrongly_cased_name_of_an_untracked_file_is_cleared(repo: Path) -> None:
+    (repo / "untracked.py").write_text("x = 1\n", encoding="utf-8")
+    assert not others_code(repo / "UNTRACKED.py")
 
 
 def test_a_repo_whose_top_level_another_user_owns_is_others_code(

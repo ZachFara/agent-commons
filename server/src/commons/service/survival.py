@@ -46,6 +46,7 @@ Send = Callable[[str, UUID, SurvivalVerdict], None]
 # `protocol.allow` is only the default, so each protocol's own key is overridden too.
 _HARDENED = {
     "core.fsmonitor": "false",
+    "blame.ignoreRevsFile": "",  # a missing file makes blame fail, and failing is a fallback
     "diff.external": "",
     "core.hooksPath": "/dev/null",
     "log.showSignature": "false",

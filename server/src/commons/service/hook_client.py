@@ -846,7 +846,7 @@ def others_code(file: Path) -> bool:
     symlink loop. A session never stays full_trace because blame could not clear the file.
     """
     try:
-        file = file.resolve()
+        file = _as_listed(file.resolve())  # blame and ls-files both get the folder's spelling
     except (OSError, RuntimeError):  # 3.11 and 3.12 raise RuntimeError on a symlink loop
         return True
     folder = file.parent
@@ -865,10 +865,8 @@ def _blamed_on_others(file: Path, top: Path) -> bool:
     except subprocess.TimeoutExpired:
         return True
     if blame is None:  # not in HEAD, git failed, or git declined: only "untracked" clears it
-        named = _as_listed(file)
-        return (
-            survival.run_git(top, lambda env: _list_file(named, env)) or ""
-        ).strip() != named.name
+        listed = survival.run_git(top, lambda env: _list_file(file, env)) or ""
+        return listed.strip() != file.name
     user = survival.run_git(
         top,
         lambda env: subprocess.run(
