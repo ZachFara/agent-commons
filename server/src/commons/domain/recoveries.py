@@ -38,7 +38,7 @@ from typing import Literal, get_args
 from commons.domain.errors import InvalidInputError
 from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check, same_intent
 from commons.domain.models import model_name
-from commons.domain.retries import parse_command
+from commons.domain.retries import is_inspection, parse_command
 
 CheckKind = Literal["test", "command"]  # mirrors recovery_check_kind
 # mirrors recovery_match
@@ -740,7 +740,8 @@ def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
 def _is_check(key: str) -> bool:
     """Whether a command key runs a program that fails only when something is wrong."""
     parsed = parse_command(key)
-    return bool(parsed.programs) and not parsed.expected_to_fail
+    inspects = all(is_inspection(program) for program in parsed.programs)
+    return bool(parsed.programs) and not parsed.expected_to_fail and not inspects
 
 
 def _recovery(

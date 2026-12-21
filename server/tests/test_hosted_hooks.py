@@ -771,7 +771,7 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
     backend = RemoteBackend(recorder)
     session = str(uuid.uuid4())
     task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
-    failing = "cd /Users/jdoe/app && NODE_ENV=test npm run build 2>&1 | tail -50"
+    failing = "cd /Users/jdoe/app && NODE_ENV=test npm run build"
     for code in (1, 0):
         use = replace(
             bash(session, failing, code), description=INTENT, project_dir="/Users/jdoe/app"
@@ -780,7 +780,7 @@ def test_failing_and_passing_bash_runs_cross_as_command_runs(
 
     secret = local_state.install_key()
     assert secret is not None
-    run: dict[str, Any] = {"key_version": 2, "is_test": False}
+    run: dict[str, Any] = {"key_version": 3, "is_test": False}
     if mode == "full_trace":
         run.update(key="npm run build", description=INTENT)
         run["description_sha256"] = keyed_hash(INTENT, secret)

@@ -17,7 +17,7 @@ from uuid import UUID
 from commons.domain.commands import MAX_KEY_LENGTH, cut_words, planned_install
 from commons.domain.errors import NotInitializedError
 from commons.domain.injection import Cue
-from commons.domain.observations import ToolUse, doc_lookup, exit_code_from_error
+from commons.domain.observations import TIMED_OUT, ToolUse, doc_lookup, exit_code_from_error
 from commons.domain.survival import SurvivalVerdict
 from commons.privacy.redaction import scrub
 from commons.service import agent_text, capture, hook_client, survival
@@ -284,11 +284,19 @@ def _new_text(tool_input: Payload) -> str | None:
 
 
 def _exit_code(payload: Payload, *, failed: bool) -> int | None:
+    """Return the Bash call's exit code; unknown for a background start (MIT-1040).
+
+    `run_in_background` returns as soon as the command starts: its result comes later. A call
+    Claude Code timed out failed, as `timeout` would (124).
+    """
+    if (payload.get("tool_input") or {}).get("run_in_background") is True:
+        return None
     if not failed:
         return 0
     if payload.get("is_interrupt"):
         return None
-    return exit_code_from_error(str(payload.get("error", "")))
+    error = str(payload.get("error", ""))
+    return TIMED_OUT if error.startswith("Command timed out") else exit_code_from_error(error)
 
 
 def _stop(payload: Payload) -> HookOutput:

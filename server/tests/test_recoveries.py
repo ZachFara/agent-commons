@@ -245,6 +245,12 @@ def test_the_most_reliable_match_names_the_row() -> None:
     assert found.error_signatures == {"5" * 16}
 
 
+def test_an_inspection_is_no_check() -> None:
+    """MIT-1040: `git status` failing outside a repo, then passing, fixed nothing."""
+    task = Task().run("git status", 128).edit().run("git status", 128).edit()
+    assert detect_recoveries(task.run("git status", 0).events) == []
+
+
 def test_unknown_exit_codes_are_not_failures() -> None:
     task = Task().run(SUITE, None).edit().run(SUITE, 1).edit().run(SUITE, 0)
     assert detect_recoveries(task.events) == []

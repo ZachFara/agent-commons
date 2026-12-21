@@ -44,6 +44,12 @@ PLUMBING = frozenset(
     | {"source", ".", "exit", "cat", "head", "tail", "sed", "awk", "sort", "uniq", "wc"}
     | {"tee", "cut", "tr", "mkdir", "rm", "cp", "mv", "touch"}
 )
+# Commands that only look at state: a failure is a wrong question, not a broken check, and a
+# call's check is never one of them (MIT-1040).
+INSPECTIONS = frozenset(
+    {"git log", "git show", "git status", "git blame", "git rev-parse", "git ls-files"}
+    | {"git ls-remote", "pgrep", "ps", "df", "du", "date", "id", "whoami", "uname"}
+)
 _WRAPPERS = frozenset({"sudo", "env", "time", "timeout", "nice", "nohup"})
 # Wrapper options whose value is the next word: `sudo -u root`, `timeout -s KILL`, `nice -n 5`.
 _VALUE_OPTIONS = {
@@ -56,6 +62,15 @@ _RUNNERS = frozenset(
     {("uv", "run"), ("poetry", "run"), ("pnpm", "exec"), ("bundle", "exec"), ("python", "-m")}
 )
 _BARE_RUNNERS = frozenset({"npx", "uvx"})
+# Shell keywords before a command (`do pytest`, `then make`, `{ cargo test`), and the words
+# that only close a compound command: neither is a program (MIT-1040).
+_KEYWORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{"})
+_CLOSERS = frozenset({"done", "fi", "}", "esac"})
+_LOOPS = frozenset({"for", "select", "case"})  # `for t in a b`: a header, not a command
+# Package managers' directory options: `pnpm -C ui exec vitest` runs what `cd ui && pnpm exec
+# vitest` does.
+_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_DIRECTORY_OPTIONS = frozenset({"-C", "--dir", "--prefix", "--cwd"})
 CI_CHECK = "CI check"
 PENDING = 8  # `gh pr checks`: some checks are still running
 
@@ -163,9 +178,14 @@ def heredoc_bodies(command: str) -> list[str]:
     return [found.group() for found in _HEREDOC.finditer(command)]
 
 
+def without_heredocs(command: str) -> str:
+    """Return the command with each heredoc's body left out, the rest of its `<<` line kept."""
+    return _HEREDOC.sub(r"\3", command)
+
+
 def shell_segments(command: str) -> list[tuple[str, list[str], list[str]]]:
     """Like `command_segments`, each also with the files its stdout redirections write."""
-    text = _HEREDOC.sub(r"\3", command)
+    text = without_heredocs(command)
     commands: list[tuple[str, list[str], list[str]]] = [("", [], [])]
     target = ""  # the redirection whose file the next word is
     position = 0
@@ -205,6 +225,11 @@ def program_of(words: Sequence[str]) -> Program | None:
     return Program(name, after if _NAME.fullmatch(after) else "")
 
 
+def is_inspection(program: Program) -> bool:
+    """Whether the program only looks at state (`INSPECTIONS`)."""
+    return program.name in INSPECTIONS or f"{program.name} {program.subcommand}" in INSPECTIONS
+
+
 def program_name(word: str) -> str:
     """Name the program without its directory, and `python3.12` as `python`."""
     name = PurePosixPath(word).name
@@ -221,15 +246,27 @@ def _gh(arguments: Sequence[str]) -> Program:
 
 
 def past_launchers(words: Sequence[str]) -> Sequence[str]:
-    """Skip `VAR=value` words, wrappers and runners, each with its options."""
+    """Skip shell keywords, `VAR=value` words, wrappers and runners, each with its options.
+
+    A loop header (`for t in a b`) and a closing word (`done`, `fi`) run nothing: none left.
+    A package manager's directory option goes (`pnpm -C ui exec x` is `pnpm exec x`).
+    """
+    if words and (words[0] in _LOOPS or all(word in _CLOSERS for word in words)):
+        return []
     while words:
         name = program_name(words[0])
-        if _ASSIGNMENT.match(words[0]) or name in _WRAPPERS or name in _BARE_RUNNERS:
+        if words[0] in _KEYWORDS:
+            words = words[1:]
+        elif name in _MANAGERS and words[1:2] and words[1] in _DIRECTORY_OPTIONS:
+            words = [words[0], *words[3:]]  # the option and its directory
+        elif _ASSIGNMENT.match(words[0]) or name in _WRAPPERS or name in _BARE_RUNNERS:
             words = _past_options(words[1:], _VALUE_OPTIONS.get(name, frozenset()))
         elif len(words) > 1 and (name, words[1]) in _RUNNERS:
             words = _past_options(words[2:], frozenset())
         else:
             break
+    if words and words[0].endswith(".py"):  # `uv run x.py` runs what `python x.py` does
+        return ["python", *words]
     return words
 
 

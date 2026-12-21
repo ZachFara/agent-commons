@@ -5,7 +5,14 @@ import time
 
 import pytest
 
-from commons.domain.commands import MAX_KEY_LENGTH, UNPARSED, command_key, cut_words
+from commons.domain.commands import (
+    KEY_VERSION,
+    MAX_KEY_LENGTH,
+    UNPARSED,
+    check_exit_code,
+    command_key,
+    cut_words,
+)
 from commons.privacy.command_runs import shared_command_run
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
@@ -131,8 +138,9 @@ def test_different_checks_keep_different_keys(first: str, second: str) -> None:
 
 def test_a_configured_runner_is_the_main_command() -> None:
     """The key names the command whose result `is_test` and the exit code carry."""
-    assert command_key("make check && git status") == "git status"
-    assert command_key("make check && git status", extra_patterns=[r"make check"]) == "make check"
+    both = "make check && npm run build"
+    assert command_key(both) == "npm run build"
+    assert command_key(both, extra_patterns=[r"make check"]) == "make check"
 
 
 def test_without_a_project_every_absolute_path_is_a_placeholder() -> None:
@@ -264,3 +272,61 @@ def test_a_thousand_keys_take_under_fifty_milliseconds() -> None:
             command_key(command, PROJECT)
         timings.append(time.perf_counter() - start)
     assert min(timings) < 0.050
+
+
+@pytest.mark.parametrize(
+    ("command", "key"),
+    [
+        # MIT-1040: a compound call is keyed by its check, past shell keywords and launchers.
+        ("for t in a b; do cargo test -p core --test $t; done", "cargo test -p core --test $t"),
+        ("if true; then npm run build; fi", "npm run build"),
+        (
+            "cd app && sed -i 's/a/b/' x.rs && cargo test -p core | tail; git status",
+            "cargo test -p core",
+        ),
+        ("make check && git log --oneline -3", "make check"),  # an inspection is no check
+        ("pnpm -C ui exec vitest run src/a.test.ts", "vitest run src/a.test.ts"),
+        ("pnpm exec vitest run src/a.test.ts", "vitest run src/a.test.ts"),
+        ("uv run scripts/check.py", "python scripts/check.py"),
+        ("python3 scripts/check.py", "python scripts/check.py"),
+        ("pytest /tmp/xyz/test_a.py", "pytest <tmp>/test_a.py"),
+        ("python3 - <<'EOF'\nprint('it''s')\nEOF\npytest", "pytest"),  # heredoc body is no command
+    ],
+)
+def test_a_compound_call_is_keyed_by_its_check(command: str, key: str) -> None:
+    assert command_key(command) == key
+    assert KEY_VERSION == 3
+
+
+def _has_error(text: str) -> bool:
+    return "error" in text.lower()
+
+
+@pytest.mark.parametrize(
+    ("command", "exit_code", "output", "code"),
+    [
+        # Behind a masking pipe: an error in the output is a failure, a clean output a pass.
+        ("npm run build 2>&1 | tail -5", 0, "src/a.ts(3,1): error TS2304: x", 1),
+        ("npm run build 2>&1 | tail -5", 0, "built in 2s", 0),
+        ("npm run build 2>&1 | tail -5", 1, "built in 2s", None),  # tail's or grep's 1
+        ("pnpm build | tail -3", 0, "zsh: command not found: vite", 1),
+        ("pytest -q 2>&1 | tail -5", 0, "", None),  # a test run's pass needs its summary
+        ("pytest -q 2>&1 | tail -5", 0, "1 failed in 0.1s", 1),
+        # A fix step chained before the check: its failure is not the check's.
+        ("sed -i 's/a/b/' a.py && pytest -q", 1, "sed: 1: bad", None),
+        ("sed -i 's/a/b/' a.py && pytest -q", 1, "1 failed in 0.1s", 1),
+        ("cd app && pytest -q", 1, "", 1),  # no file written first: the code is the check's
+        # A call that can't fail is no check.
+        ("npm run lint || true", 0, "", None),
+        ("pytest; exit 0", 0, "1 failed in 0.1s", None),
+        # Two runs: an error after the last pass is the last run's.
+        ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "3 passed in 0.1s\nE ImportError", 1),
+        ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "E ImportError\n3 passed in 0.1s", 0),
+        ("pytest", None, "", None),
+    ],
+)
+def test_the_exit_code_is_the_checks(
+    command: str, exit_code: int | None, output: str, code: int | None
+) -> None:
+    """MIT-1040: a compound Bash call is judged by its check part, unknown where it can't be."""
+    assert check_exit_code(command, exit_code, output, has_error=_has_error) == code

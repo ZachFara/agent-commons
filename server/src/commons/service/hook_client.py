@@ -25,6 +25,7 @@ from commons.domain.commands import (
     MAX_KEY_LENGTH,
     MAX_SCOPES,
     SHORT_HASH,
+    check_exit_code,
     command_key,
     command_setup,
     command_target,
@@ -55,7 +56,7 @@ from commons.domain.observations import (
 from commons.domain.prompts import PromptVersion
 from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
 from commons.domain.reporters import PrivacyDefault
-from commons.domain.retries import CommandRun, fixed_failing_command
+from commons.domain.retries import CommandRun, fixed_failing_command, without_heredocs
 from commons.domain.shell_changes import UNKNOWN_FILE, env_changes, written_files
 from commons.domain.survival import SurvivalVerdict, fix_lines
 from commons.domain.test_results import parse_test_results
@@ -921,18 +922,15 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | N
 
     The command run is None when this install has no whole key to hash its key with.
 
-    A test command's exit code is the runner's, read past a masking pipe; any other's is the
-    shell's. Both carry this machine's clock, the one `matched_at` uses.
+    The exit code is the call's check's (`check_exit_code`, MIT-1040): a test runner's summary
+    read past a masking pipe, unknown where the shell's code may be another command's. Both
+    carry this machine's clock, the one `matched_at` uses.
     """
     command = use.command or ""
     at = datetime.now(UTC).isoformat()
     runners = configured_test_runners()
-    is_test = is_test_command(command, runners)
-    code = (
-        observed_exit_code(command, use.exit_code, use.output or "", runners)
-        if is_test
-        else use.exit_code
-    )
+    is_test = is_test_command(without_heredocs(command), runners)
+    code = check_exit_code(command, use.exit_code, use.output or "", runners, has_error=_errs)
     test_run: dict[str, object] | None = None
     if is_test and code is not None:
         test_run = {"command": scrub(command_tail(command)), "exit_code": code, "at": at}
@@ -968,6 +966,10 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | N
     scoped = is_test and (code != 0 or ran_tests(use.output or ""))
     command_run |= _matching_hashes(command, key, runners, secret, is_test=is_test, scoped=scoped)
     return test_run, command_run
+
+
+def _errs(text: str) -> bool:
+    return error_signature(text) is not None
 
 
 def _matching_hashes(

@@ -86,6 +86,9 @@ PYTEST_TAIL = "uv run pytest -q 2>&1 | tail -5"
         ("npx vitest run | tail", "      Tests  4 passed (4)", 0),
         ("python -m unittest 2>&1 | tail -3", "Ran 3 tests in 0.001s\n\nFAILED (failures=1)", 1),
         ("python -m unittest 2>&1 | tail -3", "Ran 3 tests in 0.001s\n\nOK", 0),
+        # MIT-1040: cargo's "0 failed ... finished in" is a pass, not pytest's "N failed in".
+        ("cargo test | tail", "test result: ok. 0 passed; 0 failed; 0 measured; finished in 0s", 0),
+        ("cargo test | tail", "error: could not compile `core` (lib) due to 1 previous error", 101),
     ],
 )
 def test_a_masked_exit_code_is_read_from_the_runner_summary(
