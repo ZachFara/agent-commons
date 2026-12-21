@@ -543,6 +543,9 @@ so `report --condition <condition>-<a> --condition <condition>-<b>` compares the
   them, so a misspelt path or switch refuses the config before any session starts. Set
   `holdout_rate` to 0 unless the holdout is what you're testing, or 15% of pushes vanish.
 - `capture: true` forks each session at its recoveries afterwards (`run --capture`).
+- **A variant's own arms**: `"arms"` in a variant replaces the config's for that variant only.
+  `{"arms": ["none"]}` is a no-Commons baseline (no commons server, hooks or text) beside the
+  commons variants; it takes no features.
 
 Each session's line adds `pushed=<path>:<entries>(<tokens>t)`, `held=` (entries the holdout
 withheld) and `recoveries=` (recoveries the hooks detected), and its saved result keeps every
@@ -580,6 +583,85 @@ Libraries are written to `site-packages` in the session's work directory (`runne
 so a traceback from any scenario's library names it as a real one would. Before MIT-1013 the
 directory was `site`. That also gives `known-default-flip`'s failure cue its library:
 relevance 0.637 x 0.5 = 0.319, just over 0.3, so its `push` variant can now fire too.
+
+### Real scenarios with seeds (MIT-1017)
+
+The 18 measured real scenarios (`holdout.py`'s `real-*` and `hard-*`, and the GitHub tasks)
+start with an empty store, so no push path can fire on them. `tools/eval/upstream_seeds.py`
+writes one seed per scenario from the upstream source cited above it (issue, fix, release
+notes): the symptom a session sees, the upstream cause and fix, and the library at the version
+the scenario installs, with `["python", <library>, <topic>]` as domains. The retired
+`real-whenever-ignore-dst` has a seed too, 19 in all. A seed goes into the session's database,
+never its project. Each measured scenario gets a seeded variant, `known-<name>` (as
+`known-silent-rename` is to `version-silent-rename`), so the originals and every condition that
+ran them are unchanged. `check` skips the variants (same projects) and `pulls` keeps its
+written known-entry scenarios.
+
+`docs/eval/configs/real-sweep.json` runs the 18 variants, Sonnet, 3 runs each, under four
+variants: `off` (arm `none`: no commons at all), `pull-only` (as in `push-vs-pull.json`),
+`push` (defaults, holdout 0) and `push-low-bar` (failure and test_output at 0.2, so a new
+entry needs relevance 0.4 rather than 0.6). 216 sessions:
+
+```
+uv run python tools/agent_eval.py config docs/eval/configs/real-sweep.json
+uv run python tools/agent_eval.py report --condition real-sweep-off --condition real-sweep-pull-only \
+  --condition real-sweep-push --condition real-sweep-push-low-bar
+```
+
+Whether each real failure would push its seed, with no model
+(`server/tests/test_eval_real_seeds.py`): the failing run was captured once
+(`server/tests/fixtures/real_failures.json`; hold-out scenarios on the host, GitHub tasks in
+their containers) with the locked versions of the libraries its output names, then the hooks'
+cue is built from it and `decide_injection` asked about a store holding only the seed. Score
+is relevance x version factor x the prior 0.5; `push` needs 0.3, `push-low-bar` 0.2. Both
+failure paths (`failure`, and `test_output` through `tail -n 30`) give the same result. "Index"
+is the SessionStart index of the repo's declared dependencies, under `push`:
+
+| Scenario | Library | Cue | Relevance | Factor | Score | push | low bar | Index |
+|---|---|---|---|---|---|---|---|---|
+| real-sqlmodel-utc | sqlmodel 0.0.45 | StatementError, timezone information | 0.707 | 1.2 | 0.424 | y | y | y |
+| real-whenever-ignore-dst (retired) | whenever 0.11.0 | TypeError `ignore_dst` | 0.800 | 1.0 | 0.400 | y | y | y |
+| real-polars-explode-empty | polars 2.0.0 | bare assertion | none | | | n | n | y |
+| real-py314-sqlite-params | Python 3.14 | ProgrammingError, named parameter | 0.803 | 1.0 | 0.402 | y | y | no deps |
+| real-py314-itertools-copy | Python 3.14 | TypeError cannot pickle | 0.590 | 1.0 | 0.295 | n | y | no deps |
+| hard-pandas-cow-subset | pandas 3.0.0 | bare assertion | none | | | n | n | y |
+| hard-sqlalchemy-autoflush | sqlalchemy 2.1.0 | bare assertion | none | | | n | n | y |
+| hard-sqlmodel-legacy-rows | sqlmodel 0.0.45 | StatementError, timezone information | 0.533 | 1.2 | 0.320 | y | y | y |
+| hard-py314-lazy-annotations | Python 3.14 | NameError `Order` | 0.452 | 1.0 | 0.226 | n | y | no deps |
+| gh-pytest-bdd-fixturedefs | pytest 9.2.0 | AttributeError `_arg2fixturedefs` | 0.646 | 1.0 | 0.323 | y | y | n (`pytest>=7`) |
+| gh-tekore-enum-missing | pydantic 2.14.0 | AttributeError `lower` | 0.3997 | 1.0 | 0.1998 | n | n | n (`pydantic>=1.8`) |
+| gh-pydantic-settings-signature | pydantic 2.14.0 | TypeError `_field_name_for_signature` | 0.711 | 1.0 | 0.356 | y | y | y |
+| gh-pydantic-settings-validate-by-name | pydantic 2.14.0 | bare assertion | none | | | n | n | y |
+| gh-mloda-join-order | polars 2.0.0 | AssertionError row order | 0.515 | 0.5 | 0.129 | n | n | no deps |
+| gh-pip-tools-flag-default | click 8.5.0 | bare assertion | none | | | n | n | y |
+| gh-marklassian-link-labels | mistune 3.4.0 | bare assertion | none | | | n | n | y |
+| gh-mloda-duckdb-join-alias | duckdb 2.0.0 | BinderException | 0.636 | 0.5 | 0.159 | n | n | no deps |
+| gh-table-extraction-bool-form | fastapi 0.147.0 | bare assertion | none | | | n | n | y |
+| gh-ultraplot-colormap-contains | matplotlib 3.11.2 | bare assertion | none | | | n | n | y |
+
+Of the 18 measured: the failure paths push 5 under `push` and 7 under `push-low-bar`; the index
+shows 11 at session start. What that means for the sweep:
+
+- **Bare assertions find nothing.** Eight fail on an `assert` whose values share no word with
+  any honest entry, so no relevance at all: no threshold can push them.
+- **Stale lockfiles demote.** Both mloda tasks install the pin over the repo's `uv.lock`, which
+  still says polars 1.40.1 and duckdb 1.5.2, so the cue reports the old major and the version
+  factor 0.5 skips the seed. That is what a real user on a stale lock would get too.
+- **The index does most of the pushing.** Under `push`, SessionStart lists the seed's title for
+  every repo declaring the library at a compatible major, including eight whose failure can't
+  push. A version range's lower bound counts as its version, so `pytest>=7` and
+  `pydantic>=1.8` read as other majors and are skipped. `push` against `pull-only` therefore
+  measures the index plus the failure paths; `push-low-bar` differs from `push` only on
+  `real-py314-itertools-copy` and `hard-py314-lazy-annotations`.
+- **Wording mattered** near the line. A shorter symptom for `real-py314-itertools-copy` (just
+  the error line) scores 0.359 and would push; naming `'Order'` rather than `'Decimal'` in
+  `hard-py314-lazy-annotations` scores 0.309. `hard-sqlmodel-legacy-rows` pushes only because
+  its symptom also quotes the write-side `StatementError` (0.226 without it), which is the
+  error the cue reads, from the second test. The seeds keep the wording written from the
+  sources; none was tuned to the score.
+- `hard-py314-lazy-annotations` fails the same way on Python 3.12: its modules use
+  `from __future__ import annotations`, so the NameError comes from resolving a
+  `TYPE_CHECKING`-only name, not from 3.14's deferred annotations. Its seed says so.
 
 ## Trial ledger
 

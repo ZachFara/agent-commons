@@ -42,17 +42,19 @@ def failing_output(name: str, tmp_path: Path) -> tuple[Path, str, int]:
     return project, run.stdout + run.stderr, run.returncode
 
 
-def cue_for(project: Path, output: str, code: int, *, piped: bool) -> Cue:
+def cue_for(
+    project: Path, output: str, code: int, *, piped: bool, test_command: str = TEST_COMMAND
+) -> Cue:
     """The cue the PostToolUse hooks build from Claude Code's payload: a failed run's `error`,
     or a run piped through `tail`, which exits 0, in `tool_response`."""
     payload: dict[str, object] = {"session_id": str(uuid.uuid4()), "tool_name": "Bash"}
     payload["cwd"] = str(project)
     if piped:
-        command = f"{TEST_COMMAND} 2>&1 | tail -n {TAIL}"
+        command = f"{test_command} 2>&1 | tail -n {TAIL}"
         tail = "\n".join(output.splitlines()[-TAIL:])
         payload["tool_response"] = {"stdout": tail, "stderr": ""}
     else:
-        command = TEST_COMMAND
+        command = test_command
         payload["error"] = f"Exit code {code}\n{output}"
     payload["tool_input"] = {"command": command}
     cue = hook_client.failure_cue(_tool_use(payload, failed=not piped), failed=not piped)
