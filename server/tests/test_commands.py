@@ -310,6 +310,18 @@ def test_a_compound_call_is_keyed_by_its_check(command: str, key: str) -> None:
     assert KEY_VERSION == 3
 
 
+@pytest.mark.parametrize(
+    ("command", "key"),
+    [
+        ("pnpm -C ui", "pnpm -C ui"),  # nothing after the directory: once looped forever
+        ("pnpm -C", "pnpm -C"),
+        ("pnpm -C a -C b build", "pnpm build -C a -C b"),
+    ],
+)
+def test_a_directory_option_with_nothing_after_it_ends(command: str, key: str) -> None:
+    assert command_key(command) == key
+
+
 JEST_PASS, JEST_FAIL = "Tests:       3 passed, 3 total", "Tests:       1 failed, 5 passed, 6 total"
 VITEST_PASS, VITEST_FAIL = "      Tests  3 passed (3)", "      Tests  1 failed | 5 passed (6)"
 
