@@ -75,6 +75,7 @@ class PendingEntry:
     cause: str
     fix: str
     repro: str | None
+    docs_say: str | None  # a correction's claim about the docs: published, so reviewed too
     domains: list[str]
     proposed_by_model: str
     agent_reviews: int

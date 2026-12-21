@@ -31,6 +31,7 @@ from commons.store.duplicates import save_candidates
 from commons.store.models import model_id
 from commons.store.prompt_versions import prompt_version_id
 from commons.store.reporters import upsert_reporter
+from commons.store.reviews import pending_entries
 from commons.store.rows import returned_id
 from commons.store.seeds import insert_seed_entry
 from commons.store.tasks import start_task
@@ -697,6 +698,17 @@ def test_queue_shows_what_was_redacted(
     report = {"scanned": True, "findings": [{"field": "fix", "kind": "github_token", "count": 2}]}
     factories.entry(db, reporter, status="pending", redaction_report=report)
     assert "2 github token in fix" in client.get("/queue").text
+
+
+def test_queue_shows_what_a_correction_says_the_docs_say(
+    client: TestClient, db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    """docs_say reaches agents, so the reviewer sees it before approving (MIT-1030)."""
+    claim = "The markupsafe docs say soft_unicode is still exported."
+    entry_id = factories.entry(db, reporter, status="pending", docs_say=claim)
+    assert claim in client.get("/queue").text
+    queued = {e.entry_id: e for e in pending_entries(db, 50)}
+    assert queued[entry_id].docs_say == claim
 
 
 def test_after_a_review_you_return_to_the_page_you_were_on(

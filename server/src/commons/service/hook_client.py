@@ -846,7 +846,7 @@ def others_code(file: Path) -> bool:
     symlink loop. A session never stays full_trace because blame could not clear the file.
     """
     try:
-        file = file.resolve()
+        file = _as_listed(file.resolve())  # blame and ls-files both get the folder's spelling
     except (OSError, RuntimeError):  # 3.11 and 3.12 raise RuntimeError on a symlink loop
         return True
     folder = file.parent
@@ -865,7 +865,11 @@ def _blamed_on_others(file: Path, top: Path) -> bool:
     except subprocess.TimeoutExpired:
         return True
     if blame is None:  # not in HEAD, git failed, or git declined: only "untracked" clears it
-        return survival.run_git(top, lambda env: _list_file(file, env)) != ""
+        # The repo's own config can make blame fail on purpose (`blame.ignoreRevsFile`), so the
+        # file must be untracked by git's account and absent from HEAD; git failing fails closed.
+        listed = survival.run_git(top, lambda env: _list_file(file, env)) or ""
+        in_head = survival.run_git(top, lambda env: _in_head(file, env))
+        return listed.strip() != file.name or in_head != ""
     user = survival.run_git(
         top,
         lambda env: subprocess.run(
@@ -904,13 +908,54 @@ def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]
     )
 
 
-def _list_file(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
-    """Run `git ls-files` on the file alone: empty output means untracked (MIT-1038)."""
+def _as_listed(file: Path) -> Path:
+    """Name the file the way its folder lists it: on a case-insensitive disk `A.py` is `a.py`.
+
+    Git matches the name it is given, so a wrongly cased name of a tracked file would look
+    untracked; the folder's own spelling of the same file closes that gap.
+    """
+    try:
+        entries = list(file.parent.iterdir())
+    except OSError:
+        return file
+    folded = file.name.casefold()
+    for entry in entries:
+        try:
+            if entry.name.casefold() == folded and entry.samefile(file):
+                return entry
+        except OSError:  # gone, or the asked-for name doesn't exist (a case-sensitive disk)
+            continue
+    return file
+
+
+def _in_head(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """List the file if HEAD has it: empty output means HEAD doesn't (a failure is None)."""
     return subprocess.run(
         [
             "/bin/sh",
             "-c",
-            'exec git --literal-pathspecs ls-files -- "$COMMONS_BLAME_FILE"',
+            'exec git --literal-pathspecs ls-tree --name-only HEAD -- "$COMMONS_BLAME_FILE"',
+        ],
+        cwd=file.parent,
+        env={**env, "COMMONS_BLAME_FILE": file.name},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=BLAME_TIMEOUT,
+    )
+
+
+def _list_file(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """List the file only if git calls it untracked (MIT-1038): naming it is the only pass.
+
+    `--others` names it only when it is not tracked; any other answer (tracked, an error, a
+    name git doesn't match) fails closed.
+    """
+    return subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            'exec git --literal-pathspecs ls-files --others -- "$COMMONS_BLAME_FILE"',
         ],
         cwd=file.parent,
         env={**env, "COMMONS_BLAME_FILE": file.name},

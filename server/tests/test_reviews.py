@@ -149,6 +149,15 @@ class TestHumanReviewCli:
         assert f"{committed_entry}  pending" in (out := capsys.readouterr().out)
         assert "0 agent review(s)" in out.split(str(committed_entry))[1].splitlines()[0]
 
+    def test_pending_cli_shows_what_a_correction_says_the_docs_say(
+        self, committed_entry: uuid.UUID, database_url: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        claim = "The markupsafe docs say soft_unicode is still exported."
+        with psycopg.connect(database_url) as conn:
+            conn.execute("UPDATE entries SET docs_say = %s WHERE id = %s", (claim, committed_entry))
+        assert main(["pending"]) == 0
+        assert f"docs say: {claim} (correction)" in capsys.readouterr().out
+
     def test_cli_errors_exit_1(
         self, committed_entry: uuid.UUID, capsys: pytest.CaptureFixture[str]
     ) -> None:
