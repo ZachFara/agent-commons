@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from commons.domain.observations import ToolUse
+from commons.domain.observations import TIMED_OUT, ToolUse
 from commons.domain.recoveries import (
     MATCHING_STEPS,
     CaptureConfig,
@@ -179,9 +179,14 @@ def _output(found: dict[str, Any], step: dict[str, Any]) -> str:
 
 
 def _exit_code(step: dict[str, Any]) -> int | None:
-    """Return the exit code the hook sees: a masked failure and a background start look like 0."""
-    if step.get("status") in {"pass", "fail_in_output", "background"}:
+    """Return the exit code the hook sees (`cli/hooks.py`).
+
+    A masked failure looks like 0, a background start is unknown, a timeout is `TIMED_OUT`.
+    """
+    if step.get("status") in {"pass", "fail_in_output"}:
         return 0
+    if step.get("status") == "timeout":
+        return TIMED_OUT
     code = step.get("exit")
     return code if isinstance(code, int) else None
 
