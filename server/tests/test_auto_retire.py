@@ -7,6 +7,7 @@ The retirement is an automatic review the dashboard lists, and a human restore u
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 
 import psycopg
 import pytest
@@ -183,3 +184,67 @@ def test_evidence_that_does_not_retire(
 
     assert entry_id not in retired
     assert auto_retires(db, entry_id) == []
+
+
+def versioned(
+    db: psycopg.Connection, entry_id: uuid.UUID, by: list[uuid.UUID], runs: list[tuple[str, str]]
+) -> None:
+    """Hook-observed used outcomes from askers on (jinja2 version, result), taking turns."""
+    for index, (version, result) in enumerate(runs):
+        task, when, who = uuid.uuid4(), datetime.now(UTC), by[index % len(by)]
+        factories.search(
+            db,
+            who,
+            task,
+            privacy_mode="full_trace",
+            environment={"libraries": {"Jinja2": version}},
+            created_at=when,
+        )
+        outcome: dict[str, object] = {"used": "yes", "outcome": result}
+        factories.retrieval(db, entry_id, who, task, outcome, created_at=when)
+
+
+@pytest.mark.parametrize("harmed_by", [2, 1])  # one reporter alone can't retire it
+def test_an_entry_that_turns_harmful_after_a_library_version_is_retired(
+    db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID], harmed_by: int
+) -> None:
+    entry_id = approved(db, reporter)
+    db.execute(
+        "UPDATE entries SET environment = %s WHERE id = %s",
+        (Jsonb({"language": "python", "libraries": {"jinja2": "2.11"}}), entry_id),
+    )
+    versioned(db, entry_id, others, [("2.11", "tests_passed")] * 6)
+    versioned(db, entry_id, others[:harmed_by], [("3.1.2", "tests_failed")] * 5)
+
+    _count, retired = rank(db)  # 5 of 11 harmful overall: only the version rule can retire it
+
+    assert (entry_id in retired) is (harmed_by == 2)
+    if harmed_by == 2:
+        (reason,) = auto_retires(db, entry_id)
+        assert "5 of 5 (100%) from 2 reporters from jinja2 3.1 on with claude-opus-5-5" in reason
+
+
+def test_an_entry_that_has_not_helped_in_a_long_time_is_retired(
+    db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
+) -> None:
+    idle, helped, restored = (
+        factories.entry(db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}") for _ in range(3)
+    )
+    db.execute(
+        "UPDATE entries SET created_at = now() - interval '200 days' WHERE id = ANY(%s)",
+        ([idle, helped, restored],),
+    )
+    outcomes(db, helped, others, {"tests_passed": 1})
+    db.execute(
+        "INSERT INTO reviews (entry_id, reviewed_by, decision, source) "
+        "VALUES (%s, %s, 'restore', 'human')",
+        (restored, reporter),
+    )
+
+    _count, retired = rank(db)
+
+    assert idle in retired
+    assert helped not in retired
+    assert restored not in retired
+    (reason,) = auto_retires(db, idle)
+    assert reason.startswith("no credited helpful verdict in 180 days")

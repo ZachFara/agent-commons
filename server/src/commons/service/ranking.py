@@ -7,7 +7,7 @@ from commons.ranking.difficulty import command_length_signal, difficulty
 from commons.ranking.reliability import reliability
 from commons.ranking.score import score
 from commons.service.fallback import promote
-from commons.service.lifecycle import retire_harmful
+from commons.service.lifecycle import auto_retire
 from commons.service.trust import confirm_by_outcomes, update_trust_levels
 from commons.store.connection import Connection
 from commons.store.difficulty import episodes, replace_difficulty
@@ -27,7 +27,7 @@ def rank(conn: Connection) -> tuple[int, list[UUID]]:
     """Recompute reliability, then snapshot entries' scores and signatures' difficulty.
 
     Difficulty per error signature is MIT-964. Returns how many snapshots were written, and
-    the entries retired for a harmful rate (MIT-1029), which happens before reopening.
+    the entries retired automatically (MIT-1029), which happens before reopening.
     Reliability (reporter weighting) is measured, but no score depends on it: credited
     verdicts never rest on what an agent says (MIT-1024).
     """
@@ -36,7 +36,7 @@ def rank(conn: Connection) -> tuple[int, list[UUID]]:
         pairs = reliability_pairs(conn)
         set_reliabilities(conn, {reporter: reliability(p) for reporter, p in pairs.items()})
         update_trust_levels(conn)
-        retired = retire_harmful(conn)
+        retired = auto_retire(conn)
         confirm_by_outcomes(conn)
         promote(conn)  # fallback entries that earned a review (MIT-966)
         samples = outcome_samples(conn)

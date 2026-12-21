@@ -2,16 +2,30 @@
 
 import re
 from dataclasses import dataclass
+from uuid import UUID
 
+from commons.domain.decay import UsedOutcome
 from commons.domain.errors import InvalidInputError
 
 _NUMBERS = re.compile(r"\d+")
 
 # Automatic retirement (note section 9, MIT-1029): what the credited harmful rate needs.
 RETIRE_WINDOW_DAYS = 90  # credited verdicts this recent count, as for reopening (0026)
+RETIRE_UNHELPFUL_DAYS = 180  # no credited helpful verdict this long retires an entry
 RETIRE_MIN_VERDICTS = 5  # helpful or harmful credited verdicts before the rate means anything
 RETIRE_REPORTERS = 2  # distinct reporters behind the harm, so one reporter can't retire an entry
 DEFAULT_RETIRE_HARMFUL_RATE = 0.5
+
+
+@dataclass(frozen=True)
+class CreditedVerdict:
+    """A credited helpful or harmful verdict on a retrieval by someone other than the author."""
+
+    entry_id: UUID
+    author: UUID
+    reporter: UUID
+    recent: bool  # within RETIRE_WINDOW_DAYS
+    use: UsedOutcome  # success means helpful; model and asker's versions for the version rule
 
 
 @dataclass(frozen=True)

@@ -1,30 +1,46 @@
 from typing import Any
 from uuid import UUID
 
+from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from commons.domain.decay import UsedOutcome
 from commons.domain.entries import Proposal
 from commons.domain.errors import NotFoundError
-from commons.domain.lifecycle import FixedIn
+from commons.domain.lifecycle import CreditedVerdict, FixedIn
 from commons.store.connection import Connection
+from commons.store.decay import asked_versions
+from commons.store.insights import _RETRIEVALS_OF_SEARCH
 
-# Per live approved entry: its credited verdicts (layered, 0063) that decided helpful or
-# harmful in the window, since the latest human review or reopen, from reporters other than
-# its author; and how many reporters the harmful ones came from (MIT-1029).
-_HARMFUL_EVIDENCE = """
-SELECT e.id, e.created_by, count(*) FILTER (WHERE v.result = 'harmful'), count(*),
-       count(DISTINCT r.reporter_id) FILTER (WHERE v.result = 'harmful')
+# Every credited verdict (layered, 0063) that decided helpful or harmful on a live approved
+# entry, since its latest human review or reopen, from reporters other than its author; with
+# the using model and the asker's libraries, as for decay flags, for the version rule (MIT-1029).
+_SINCE_REVIEW = """coalesce((SELECT max(rv.created_at) FROM reviews rv
+    WHERE rv.entry_id = e.id AND (rv.source = 'human' OR rv.decision = 'reopen')), '-infinity')"""
+_LIVE = "e.status = 'approved' AND e.deleted_at IS NULL AND e.superseded_by IS NULL"
+_CREDITED = sql.SQL("""
+SELECT e.id, e.created_by, r.reporter_id, v.created_at > now() - make_interval(days => %(days)s),
+       trim(m.name || ' ' || m.version), m.created_at, v.created_at, v.result = 'helpful',
+       e.environment->'libraries', s.environment->'libraries'
 FROM credited_verdicts v
 JOIN counted_retrievals r ON r.id = v.retrieval_id
-JOIN entries e ON e.id = r.entry_id
-WHERE e.status = 'approved' AND e.deleted_at IS NULL AND e.superseded_by IS NULL
-  AND v.result IN ('helpful', 'harmful') AND r.reporter_id <> e.created_by
-  AND v.created_at > now() - make_interval(days => %(days)s)
-  AND v.created_at > coalesce((SELECT max(rv.created_at) FROM reviews rv
-      WHERE rv.entry_id = e.id AND (rv.source = 'human' OR rv.decision = 'reopen')), '-infinity')
-GROUP BY e.id, e.created_by
-"""
+JOIN entries e ON e.id = r.entry_id JOIN models m ON m.id = r.model_id
+LEFT JOIN counted_searches s ON {linked}
+WHERE {live} AND v.result IN ('helpful', 'harmful') AND r.reporter_id <> e.created_by
+  AND v.created_at > {since}
+""").format(linked=_RETRIEVALS_OF_SEARCH, live=sql.SQL(_LIVE), since=sql.SQL(_SINCE_REVIEW))
+
+# Live approved entries with no credited helpful verdict in the last `days` days, that are
+# older than that and had no human review or reopen in them (a restore starts over).
+_UNHELPFUL = """
+SELECT e.id, e.created_by FROM entries e
+WHERE {live} AND greatest(e.created_at, {since}) < now() - make_interval(days => %(days)s)
+  AND NOT EXISTS (SELECT 1 FROM credited_verdicts v
+      JOIN counted_retrievals r ON r.id = v.retrieval_id
+      WHERE r.entry_id = e.id AND v.result = 'helpful'
+        AND v.created_at > now() - make_interval(days => %(days)s))
+""".replace("{live}", _LIVE).replace("{since}", _SINCE_REVIEW)
 
 # Entries still retired by the automatic rule: their latest review is an automatic retire.
 _AUTO_RETIRED = """
@@ -118,10 +134,24 @@ def entry_status(conn: Connection, entry_id: UUID) -> str | None:
     return None if row is None else str(row[0])
 
 
-def harmful_evidence(conn: Connection, days: int) -> list[tuple[UUID, UUID, int, int, int]]:
-    """(entry, author, harmful, decided, harmful reporters) per entry with credited verdicts."""
-    rows = conn.execute(_HARMFUL_EVIDENCE, {"days": days}).fetchall()
-    return [(row[0], row[1], row[2], row[3], row[4]) for row in rows]
+def credited_verdicts(conn: Connection, days: int) -> list[CreditedVerdict]:
+    """Credited verdicts that can retire an entry; `recent` marks those within `days`."""
+    rows = conn.execute(_CREDITED, {"days": days}).fetchall()
+    return [
+        CreditedVerdict(
+            entry_id,
+            author,
+            reporter,
+            recent,
+            UsedOutcome(model, seen, at, helpful, asked_versions(libraries, asked)),
+        )
+        for entry_id, author, reporter, recent, model, seen, at, helpful, libraries, asked in rows
+    ]
+
+
+def unhelpful_entries(conn: Connection, days: int) -> list[tuple[UUID, UUID]]:
+    """(entry, author) of live entries no credited verdict found helpful in `days` days."""
+    return [(row[0], row[1]) for row in conn.execute(_UNHELPFUL, {"days": days}).fetchall()]
 
 
 def auto_retired(conn: Connection) -> list[dict[str, Any]]:

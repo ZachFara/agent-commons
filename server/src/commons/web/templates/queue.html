@@ -3,7 +3,7 @@
 {% block title %}Review queue{% endblock %}
 {% block content %}
 <header class="page"><div><h1>Review queue</h1><div class="sub">Entries no human has reviewed yet: hardest error signature first (by attempts agents needed to fix it), then oldest. Your review overrides agent reviews. {% if health[1] is not none %}{{ health[0] }} waiting; the oldest for {{ "%.1f" | format(health[1]) }} days.{% endif %} Trusted contributors' entries go live provisionally, and a sample of them appears here (decision 0028). <a href="/entries?status=provisional&amp;order=newest">{{ live_unreviewed }} went live provisionally without review</a>.</div></div></header>
-{% if auto_retired %}<section class="card" style="margin-bottom: 16px"><h2>Retired automatically <span class="hint">their credited harmful rate rose above the threshold (COMMONS_RETIRE_HARMFUL_RATE); open one and restore it if that's wrong</span></h2><div class="table-wrap"><table>
+{% if auto_retired %}<section class="card" style="margin-bottom: 16px"><h2>Retired automatically <span class="hint">their credited harmful rate rose above COMMONS_RETIRE_HARMFUL_RATE, overall or from a library or model version on, or no credited verdict found them helpful in 180 days; open one and restore it if that's wrong</span></h2><div class="table-wrap"><table>
   <thead><tr><th>Entry</th><th>Why</th><th>When</th></tr></thead><tbody>
   {% for r in auto_retired %}<tr><td><a href="/entries/{{ r.id }}">{{ r.symptom | truncate(90) }}</a></td><td>{{ r.reason }}</td><td>{{ r.created_at.strftime("%b %d") }}</td></tr>{% endfor %}
   </tbody></table></div></section>{% endif %}

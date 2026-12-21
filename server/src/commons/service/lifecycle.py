@@ -6,12 +6,15 @@ Every edit is a new revision that goes through the same validation and redaction
 
 import os
 from dataclasses import replace
+from itertools import groupby
 from uuid import UUID
 
 from commons.domain.entries import Proposal, validate_proposal
 from commons.domain.errors import InvalidInputError
 from commons.domain.lifecycle import (
+    RETIRE_UNHELPFUL_DAYS,
     RETIRE_WINDOW_DAYS,
+    CreditedVerdict,
     FixedIn,
     harmful_enough,
     require_reason,
@@ -20,6 +23,7 @@ from commons.domain.lifecycle import (
 from commons.domain.reviews import ReviewDecision, ReviewRequest, review_state
 from commons.privacy.redaction import redact_proposal, scrub
 from commons.privacy.risks import scan_proposal
+from commons.ranking.decay import at_or_after, model_drop, version_drop
 from commons.service import rescan
 from commons.service.anchors import store_derived
 from commons.service.identity import current_pseudonym, current_reporter
@@ -89,31 +93,80 @@ def restore(conn: Connection, entry_id: UUID, reason: str) -> None:
         rescan.rescan_entry(conn, entry_id)
 
 
-def retire_harmful(conn: Connection) -> list[UUID]:
-    """Retire every entry whose credited harmful rate rose above the threshold; return them.
+def auto_retire(conn: Connection) -> list[UUID]:
+    """Retire every entry that turned harmful or hasn't helped in a long time; return them.
 
-    Note section 9, MIT-1029. Each gets an automatic retire review with the numbers, which the
+    Note section 9, MIT-1029. Each gets an automatic retire review with its reason, which the
     dashboard lists until a human restores the entry; restoring starts the count over. Runs
     with `commons rank`, inside its transaction.
     """
     threshold = retire_harmful_rate(os.environ.get("COMMONS_RETIRE_HARMFUL_RATE"))
-    retired: list[UUID] = []
-    for entry_id, author, harmful, decided, reporters in store.harmful_evidence(
-        conn, RETIRE_WINDOW_DAYS
-    ):
-        if not harmful_enough(harmful, decided, reporters, threshold):
-            continue
-        reason = (
-            f"credited harmful rate {harmful} of {decided} ({harmful / decided:.0%}) from "
-            f"{reporters} reporters in {RETIRE_WINDOW_DAYS} days, above "
-            f"{threshold:.0%}: retired automatically (MIT-1029)"
+    reasons: dict[UUID, tuple[UUID, str]] = {}
+    by_entry = sorted(store.credited_verdicts(conn, RETIRE_WINDOW_DAYS), key=_entry_key)
+    for (entry_id, author), verdicts in groupby(by_entry, key=_entry_key):
+        if reason := _harmful(list(verdicts), threshold):
+            reasons[entry_id] = (author, reason)
+    for entry_id, author in store.unhelpful_entries(conn, RETIRE_UNHELPFUL_DAYS):
+        reasons.setdefault(
+            entry_id,
+            (author, f"no credited helpful verdict in {RETIRE_UNHELPFUL_DAYS} days: {_AUTO}"),
         )
+    for entry_id, (author, reason) in reasons.items():
         # Automatic reviews name the entry's author, as automatic approvals and reopens do.
         add_review(conn, ReviewRequest(entry_id, "retire", reason, "auto"), reviewed_by=author)
         status, human = review_state(entry_reviews(conn, entry_id))
         set_review_state(conn, entry_id, status, human_reviewed=human)
-        retired.append(entry_id)
-    return retired
+    return list(reasons)
+
+
+_AUTO = "retired automatically (MIT-1029)"
+
+
+def _entry_key(verdict: CreditedVerdict) -> tuple[UUID, UUID]:
+    return verdict.entry_id, verdict.author
+
+
+def _harmful(verdicts: list[CreditedVerdict], threshold: float) -> str | None:
+    """Why the credited verdicts retire the entry: harmful in the window, or since a version."""
+    recent = [v for v in verdicts if v.recent]
+    return _harm_in(recent, f"in {RETIRE_WINDOW_DAYS} days", threshold) or _version_harm(
+        verdicts, threshold
+    )
+
+
+def _version_harm(verdicts: list[CreditedVerdict], threshold: float) -> str | None:
+    """Say why verdicts from the version where the helpful rate fell retire the entry, if so.
+
+    A library version is looked for within each model's own verdicts (oldest model first), so
+    a model change can't pass for a library one; then across model versions.
+    """
+    ordered = sorted(verdicts, key=lambda v: (v.use.model_seen, v.use.model))
+    for model, group in groupby(ordered, key=lambda v: v.use.model):
+        same = list(group)
+        if (drop := version_drop([v.use for v in same])) and (
+            reason := _harm_in(
+                [v for v in same if at_or_after(v.use, drop[0], drop[1])],
+                f"from {drop[0]} {drop[1]} on with {model}",
+                threshold,
+            )
+        ):
+            return reason
+    if by_model := model_drop([v.use for v in ordered]):
+        first = next(i for i, v in enumerate(ordered) if v.use.model == by_model[0])
+        return _harm_in(ordered[first:], f"from {by_model[0]} on", threshold)
+    return None
+
+
+def _harm_in(verdicts: list[CreditedVerdict], where: str, threshold: float) -> str | None:
+    harmful = [v for v in verdicts if not v.use.success]
+    reporters = len({v.reporter for v in harmful})
+    if not harmful_enough(len(harmful), len(verdicts), reporters, threshold):
+        return None
+    return (
+        f"credited harmful rate {len(harmful)} of {len(verdicts)} "
+        f"({len(harmful) / len(verdicts):.0%}) from {reporters} reporters {where}, above "
+        f"{threshold:.0%}: {_AUTO}"
+    )
 
 
 def mark_superseded(conn: Connection, entry_id: UUID, successor: UUID) -> None:

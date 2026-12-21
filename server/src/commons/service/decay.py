@@ -1,7 +1,8 @@
 """Decay and absorption flags for status, `commons report` and the Entries page (MIT-965).
 
-Flags are advice for a human: nothing here retires, edits or reopens an entry. Retiring on a
-harmful rate is `lifecycle.retire_harmful` (MIT-1029).
+Flags are advice for a human: nothing here retires, edits or reopens an entry. Retiring an
+entry that turned harmful, also after a version change, or that hasn't helped in a long time
+is `lifecycle.auto_retire` (MIT-1029).
 """
 
 from collections.abc import Mapping, Sequence

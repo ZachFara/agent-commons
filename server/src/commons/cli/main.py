@@ -937,7 +937,7 @@ def _rank(_args: argparse.Namespace) -> int:
     sys.stdout.write(
         f"ranked {count} approved entries\n"
         + "".join(
-            f"retired {entry_id}: credited harmful rate above the threshold; restore it from the "
+            f"retired {entry_id} automatically; the Queue page says why, restore it from the "
             "dashboard if that's wrong\n"
             for entry_id in retired
         )
