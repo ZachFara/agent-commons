@@ -74,15 +74,18 @@ _SETTINGS = frozenset(
 )
 
 
-def injection_config(raw: object, *, holdout_off: bool = False) -> InjectionConfig:
-    """Parse a config's `injection` object over the defaults; InvalidInputError if malformed.
+def injection_config(
+    raw: object, *, holdout_off: bool = False, default: InjectionConfig | None = None
+) -> InjectionConfig:
+    """Parse a config's `injection` object over `default`; InvalidInputError if malformed.
 
     Shape: `{"failure": {"enabled": false, "min_score": 0.4}, "session_token_budget": 800}`.
     Unknown keys are refused, so a misspelt path never silently keeps its default.
     `holdout_off` lets `holdout_rate` be 0: eval and test sessions only. Elsewhere a 0 runs at
     the default rate, so an old config keeps its pushes and the holdout stays on.
+    `default` is the design's defaults unless given (a hosted store's own config, MIT-1039).
     """
-    default = InjectionConfig()
+    default = default or InjectionConfig()
     if raw is None:
         return default
     if not isinstance(raw, dict):

@@ -340,6 +340,11 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     )
     vouch.add_argument("pseudonym")
     vouch.add_argument("--off", action="store_true", help="Stop vouching for them.")
+    _injection_arguments(
+        actions.add_parser(
+            "injection", help="Show or set what this store pushes; clients can only narrow it."
+        )
+    )
     revoke = actions.add_parser("revoke", help="Revoke a reporter's keys; --purge their data.")
     revoke.add_argument("pseudonym")
     revoke.add_argument("--purge", action="store_true", help="Also retire, exclude, suspend.")
@@ -375,6 +380,15 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
         "refresh-packages", help="Refresh the public package list (daily; MIT-970)."
     )
     packages.add_argument("--force", action="store_true", help="Refresh even if fresh.")
+
+
+def _injection_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--reporter", help="One reporter's settings, over the deployment's.")
+    change = parser.add_mutually_exclusive_group()
+    change.add_argument(
+        "--set", dest="settings", help='An injection object, e.g. \'{"edit": {"enabled": true}}\'.'
+    )
+    change.add_argument("--clear", action="store_true", help="Remove them: back to the defaults.")
 
 
 def _correct_arguments(parser: argparse.ArgumentParser) -> None:
@@ -424,6 +438,7 @@ def _admin(args: argparse.Namespace) -> int:
         "revoke": _revoke,
         "role": _role,
         "vouch": _vouch,
+        "injection": _injection,
         "rescan": _rescan,
         "backfill-anchors": _backfill_anchors,
         "relevance-candidates": _relevance_candidates,
@@ -504,6 +519,32 @@ def _vouch(args: argparse.Namespace) -> int:
     state = "no longer vouched" if args.off else "vouched"
     sys.stdout.write(f"{args.pseudonym} is {state}, trust level {level}\n")
     return 0
+
+
+def _injection(args: argparse.Namespace) -> int:
+    reporter: str | None = args.reporter
+    settings: str | None = args.settings
+    with connect() as conn:
+        if settings is None and not args.clear:
+            stored = injection_service.stored_store_injection(conn, reporter)
+        else:
+            stored = injection_service.configure_store_injection(
+                conn, reporter, None if args.clear else _json_object(settings)
+            )
+    sys.stdout.write(json.dumps(stored or {}, sort_keys=True) + "\n")
+    return 0
+
+
+def _json_object(text: str | None) -> dict[str, object]:
+    try:
+        value = json.loads(text or "")
+    except json.JSONDecodeError as error:
+        msg = f"--set must be a JSON object: {error.msg}."
+        raise InvalidInputError(msg) from error
+    if not isinstance(value, dict):
+        msg = "--set must be a JSON object."
+        raise InvalidInputError(msg)
+    return value
 
 
 def _backfill_anchors(args: argparse.Namespace) -> int:
