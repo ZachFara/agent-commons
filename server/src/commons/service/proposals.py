@@ -8,11 +8,11 @@ from commons.privacy.risks import scan_proposal
 from commons.service.anchors import store_derived
 from commons.service.duplicates import flag_duplicates
 from commons.service.environments import for_sharing
-from commons.service.identity import current_model, current_reporter
+from commons.service.identity import current_agent, current_model, current_reporter
 from commons.service.rates import limit
 from commons.service.trust import after_propose
 from commons.store.connection import Connection
-from commons.store.entries import insert_entry, set_risk_report
+from commons.store.entries import insert_entry, set_author_agent, set_risk_report
 from commons.store.prompt_versions import prompt_version_id
 
 
@@ -53,6 +53,7 @@ def propose(
             created_by_model=model_row,
             prompt_version_id=prompt_version_id(conn, prompt),
         )
+        set_author_agent(conn, entry_id, current_agent().as_json())
         set_risk_report(conn, entry_id, risk_report)
         store_derived(conn, entry_id, redacted.symptom, redacted.fix, redacted.environment)
         # Flagged for the reviewer only: the reply to the agent is unchanged (decision 0027).

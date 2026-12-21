@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
 
+from psycopg.types.json import Jsonb
+
 from commons.domain.injection import PUSH_PATHS, PullPath, PushPath
 from commons.domain.search import SearchHit, SearchRequest
 from commons.store.connection import Connection
@@ -11,16 +13,18 @@ from commons.store.searches import Searcher
 _INSERT = (
     "INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
     "rank_position, score_at_retrieval, relevance, version_factor, outcome_score, "
-    "excluded, revision, prompt_version_id, search_id, path, injected, template_version_id, "
-    "tokens_injected, error_signature_hash, check_event_id, pointed_by, holdout_rate) "
+    "excluded, revision, prompt_version_id, using_agent, search_id, path, injected, "
+    "template_version_id, tokens_injected, error_signature_hash, check_event_id, pointed_by, "
+    "holdout_rate) "
     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-    "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 
 def _row(
     hit: SearchHit, rank: int, task_id: UUID, query: str | None, searcher: Searcher
 ) -> tuple[object, ...]:
+    agent = searcher.agent.as_json()
     return (
         hit.entry_id,
         searcher.reporter_id,
@@ -35,6 +39,7 @@ def _row(
         searcher.excluded,
         hit.revision,
         searcher.prompt_version_id,
+        None if agent is None else Jsonb(agent),
     )
 
 

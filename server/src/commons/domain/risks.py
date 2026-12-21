@@ -1,5 +1,10 @@
 """What the risk scanner's findings are called where people and agents read them (0029)."""
 
+# The scanner as `entries.injection_check` names it (note §17). Bump the version whenever the
+# patterns in privacy/risks.py change; tests/test_risks.py pins it to them.
+RISK_DETECTOR = "risk_patterns"
+RISK_DETECTOR_VERSION = 1
+
 RISK_LABELS = {
     "pipe_to_shell": "pipe-to-shell",
     "destructive_delete": "deletes broad paths",
