@@ -44,11 +44,30 @@ _MAJOR_MINOR = re.compile(r"(\d+)(?:\.(\d+))?")
 # A normalized registry name: PyPI's, or npm's with its scope. npm caps names at 214 characters.
 _PUBLIC_NAME = re.compile(r"(?:@[a-z0-9][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*", re.ASCII)
 _MAX_NAME_LENGTH = 214
-# A dependency's version spec with no direct reference: no URL (which can carry a token), path,
-# `@`, `git+`, `file:` or local `+suffix`; anything else drops the library (MIT-994).
-_PLAIN_SPEC = re.compile(r"[\w.*,<>=!~^| -]{0,64}", re.ASCII)
-# A leading release, without a local suffix such as `+acme.internal`, which can name a company.
-_EXACT = re.compile(r"^[\s^~=<>!v]*(\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?)")
+# A release number: PEP 440's pre, dev and post parts, or a semver pre-release from a fixed list.
+# No local `+suffix` and no free-form pre-release: either can name a company.
+_RELEASE = (
+    r"\d+(?:\.\d+)*(?:(?:a|b|rc|\.?dev|\.?post)\d*)?(?:-(?:alpha|beta|rc|next|pre)(?:\.\d+)*)?"
+)
+# A leading release, without a local suffix such as `+acme.internal`.
+_EXACT = re.compile(rf"^[\s^~=<>!v]*({_RELEASE})", re.ASCII)
+# One clause of a version spec: operators, then a release or a wildcard (`1.*`, `1.x`, `*`).
+_CLAUSE = re.compile(rf"[\^~=<>!]*v?(?:{_RELEASE}(?:\.[*xX])?|\*)", re.ASCII)
+_MAX_SPEC_LENGTH = 64
+
+
+def plain_spec(spec: str) -> bool:
+    """Whether `spec` is only a version spec, nothing a name could hide in (MIT-994, MIT-1044).
+
+    Release clauses joined by `,`, `||` or spaces (`>=2.31,<3`, `^18.2.0`, `~= 1.4`), or
+    `latest` or nothing. A URL, path, `@`, `git+`, `file:`, local `+suffix` or any other word
+    fails.
+    """
+    text = re.sub(r"([\^~=<>!])\s+", r"\1", spec.strip())  # `~= 1.4` is one clause
+    if text in {"", "latest"}:
+        return True
+    clauses = re.split(r"\s*(?:,|\|\|)\s*|\s+", text)
+    return len(text) <= _MAX_SPEC_LENGTH and all(_CLAUSE.fullmatch(c) for c in clauses)
 
 
 def package_name(name: str) -> str:
@@ -262,15 +281,16 @@ def shared_libraries(
 ) -> dict[str, str]:
     """Return the libraries a push cue may send a hosted server: names with plain version specs.
 
-    A library whose spec is a direct reference is dropped. With `known_public_packages`
-    (normalized names; entry mode), only those names are kept: internal ones name a company.
+    A library whose spec isn't only a version spec (`plain_spec`) is dropped. With
+    `known_public_packages` (normalized names; entry mode), only those names are kept: internal
+    ones name a company.
     """
     return {
         name: " ".join(spec.split())
         for name, spec in libraries.items()
         if isinstance(name, str)
         and isinstance(spec, str)
-        and _PLAIN_SPEC.fullmatch(spec)
+        and plain_spec(spec)
         and (known_public_packages is None or package_name(name) in known_public_packages)
     }
 

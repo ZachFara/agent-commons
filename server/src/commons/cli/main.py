@@ -65,7 +65,12 @@ from commons.service import (
 from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
-from commons.service.hook_client import LocalBackend, RemoteBackend, remote_client
+from commons.service.hook_client import (
+    LocalBackend,
+    RemoteBackend,
+    observed_environment,
+    remote_client,
+)
 from commons.service.hook_install import (
     default_settings_path,
     install_hooks,
@@ -1144,7 +1149,9 @@ def _capture(args: argparse.Namespace) -> int:
     config = configured_capture()
     server = hosted_server_or_none()
     cwd = str(Path.cwd())
-    claimed = capture.Claimed(args.recovery_id, args.session)
+    claimed = capture.Claimed(
+        args.recovery_id, args.session, observed_environment(args.session, cwd)
+    )
     if server is None:
         status = capture.run(LocalBackend(connect), claimed, cwd, config=config)
     else:

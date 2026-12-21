@@ -6,6 +6,7 @@ sends only derived data to a backend: the local database, or a hosted server.
 
 import hashlib
 import json
+import platform
 import re
 import subprocess
 import sys
@@ -40,7 +41,7 @@ from commons.domain.errors import (
 )
 from commons.domain.event_rule import anchors_touched_at
 from commons.domain.injection import Cue
-from commons.domain.lockfiles import is_lockfile, parse_lockfile
+from commons.domain.lockfiles import is_lockfile, named_libraries, parse_lockfile
 from commons.domain.matcher import description_words
 from commons.domain.observations import (
     MAX_COMMAND_LENGTH,
@@ -69,7 +70,12 @@ from commons.domain.usage import (
     quote_match,
 )
 from commons.privacy.command_runs import program_words, shared_command_run
-from commons.privacy.environment import public_names, shared_libraries
+from commons.privacy.environment import (
+    generalize_environment,
+    package_name,
+    public_names,
+    shared_libraries,
+)
 from commons.privacy.error_signatures import error_signature, shared_signature
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
@@ -1108,8 +1114,22 @@ def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
     cue = error_cue("failure" if failed else "test_output", output)
     if cue is None:
         return None
-    named = _named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
+    named = named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
     return replace(cue, environment={"libraries": named}) if named else cue
+
+
+def observed_environment(session_id: str, project_dir: str) -> capture.Observed:
+    """Return what this machine observed of the session's environment, for its capture fork.
+
+    The OS family (as a shared store generalizes it) and the repo's locked versions, the same
+    read the failure push path keeps for the session; never what an agent said.
+    """
+    found = generalize_environment({"os": platform.system()}, ()).get("os")
+    return capture.Observed(
+        found if isinstance(found, str) else None,
+        _locked_libraries(session_id, project_dir),
+        frozenset(package_name(name) for name in repo_libraries(project_dir)),
+    )
 
 
 def _locked_libraries(session_id: str, project_dir: str | None) -> dict[str, str]:
@@ -1127,19 +1147,6 @@ def _locked_libraries(session_id: str, project_dir: str | None) -> dict[str, str
             continue  # a malformed lockfile gives no versions, never a failed hook
     save_libraries(session_id, locked)
     return locked
-
-
-def _named_libraries(locked: dict[str, str], output: str) -> dict[str, str]:
-    """Return the locked libraries the output names; only these leave the machine."""
-    text = output.lower()
-    return {
-        name: version
-        for name, version in locked.items()
-        if any(
-            re.search(rf"(?<![\w.@-]){re.escape(spelling)}(?![\w-])", text)
-            for spelling in {name, name.replace("-", "_")}
-        )
-    }
 
 
 def _command_record(use: ToolUse) -> dict[str, object]:
