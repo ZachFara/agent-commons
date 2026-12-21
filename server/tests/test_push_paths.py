@@ -353,7 +353,7 @@ def pointer(entry_id: uuid.UUID) -> str:
 
 def search(session: Session, word: str) -> None:
     arguments = {"query": word, "task_id": session.task_id, "model": "self-reported"}
-    assert call(build_server(), "search", arguments)["data"]
+    assert call(build_server(), agent_text.variant().search_name, arguments)["data"]
 
 
 def test_stop_notes_entries_for_the_error_still_failing_and_never_blocks(session: Session) -> None:

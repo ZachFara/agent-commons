@@ -6,6 +6,8 @@ import psycopg
 from fastmcp import FastMCP
 
 import factories
+from commons.domain.reviews import ReviewRequest
+from commons.service import reviews
 from mcp_client import call
 
 SECRET = "sk-ant-api03-" + "q" * 40
@@ -16,7 +18,9 @@ def test_search_query_is_logged_redacted(
 ) -> None:
     factories.entry(db, reporter)
     task_id = str(uuid.uuid4())
-    call(server, "search", {"query": f"markupsafe soft_unicode {SECRET}", "task_id": task_id})
+    call(
+        server, "commons_search", {"query": f"markupsafe soft_unicode {SECRET}", "task_id": task_id}
+    )
     (query,) = db.execute(
         "SELECT DISTINCT query FROM retrievals WHERE task_id = %s", (task_id,)
     ).fetchone() or ("",)
@@ -28,7 +32,7 @@ def test_report_assessment_and_evidence_are_redacted(
 ) -> None:
     entry_id = factories.entry(db, reporter)
     task_id = str(uuid.uuid4())
-    call(server, "search", {"query": "soft_unicode", "task_id": task_id})
+    call(server, "commons_search", {"query": "soft_unicode", "task_id": task_id})
     call(
         server,
         "report",
@@ -50,10 +54,9 @@ def test_report_assessment_and_evidence_are_redacted(
     )
 
 
-def test_review_reason_is_redacted(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
-) -> None:
+def test_review_reason_is_redacted(db: psycopg.Connection, reporter: uuid.UUID) -> None:
     entry_id = factories.entry(db, reporter, status="pending")
-    call(server, "reject", {"entry_id": str(entry_id), "reason": f"Leaks {SECRET}"})
+    request = ReviewRequest(entry_id, "reject", f"Leaks {SECRET}", "agent")
+    reviews.review(db, request)
     row = db.execute("SELECT reason FROM reviews WHERE entry_id = %s", (entry_id,)).fetchone()
     assert row == ("Leaks [REDACTED:anthropic_key]",)

@@ -41,7 +41,7 @@ When no entry clears the matching threshold, nothing is pushed.
 
 ## Looking something up
 
-The search tool takes the error text, or a short description of what you saw when there is
+`commons_search` takes the error text, or a short description of what you saw when there is
 none, and an optional language to filter by:
 
 ```json

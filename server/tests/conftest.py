@@ -45,7 +45,7 @@ def no_machine_identity(
     # Nor the client's background download of the registries' lists (MIT-1003).
     monkeypatch.setattr(hook_client, "launch_registry_refresh", lambda: None)
     # Nor a capture fork's background `claude`, on by default since MIT-1021.
-    monkeypatch.setattr(capture, "launch", lambda _recovery_id, _cwd: None)
+    monkeypatch.setattr(capture, "launch", lambda _recovery_id, _session_id, _cwd: None)
 
 
 @pytest.fixture(scope="session")
@@ -85,10 +85,10 @@ def reporter(db: psycopg.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 @pytest.fixture
 def server(db: psycopg.Connection) -> FastMCP:
-    """An MCP server whose tools use the test's rolled-back connection."""
+    """The capture fork's MCP server (every tool), on the test's rolled-back connection."""
 
     @contextmanager
     def test_connection() -> Iterator[Connection]:
         yield db
 
-    return build_server(test_connection)
+    return build_server(test_connection, capture=True)

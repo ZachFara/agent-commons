@@ -28,9 +28,9 @@ HOOK_LIMIT = 1000
 OTHER_WORDS = {"uuidgen"}
 
 
-def served(variant: str = "baseline") -> tuple[str, list[mt.Tool]]:
+def served(variant: str = "baseline", *, capture: bool = False) -> tuple[str, list[mt.Tool]]:
     async def run() -> tuple[str, list[mt.Tool]]:
-        async with Client(build_server()) as client:
+        async with Client(build_server(capture=capture)) as client:
             tools = await client.list_tools()
             text = client.instructions
         assert text
@@ -57,9 +57,11 @@ def test_instructions_and_descriptions_fit_the_client_limit(variant: str) -> Non
         assert len(tool.description or "") <= DESCRIPTION_LIMIT, tool.name
 
 
+@pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("variant", sorted(agent_text.VARIANTS))
-def test_text_names_only_real_tools_arguments_and_values(variant: str) -> None:
-    text, tools = served(variant)
+def test_text_names_only_real_tools_arguments_and_values(variant: str, *, capture: bool) -> None:
+    """Instructions and every tool description, on the working agent's and the fork's server."""
+    text, tools = served(variant, capture=capture)
     named = set(re.findall(r"`([a-z_]+)`", text))
     for tool in tools:
         named |= set(re.findall(r"`([a-z_]+)`", tool.description or ""))
@@ -77,6 +79,16 @@ def test_the_shipped_instructions_state_facts_and_give_no_orders() -> None:
     for order in (*orders, "must", "call ", "before finishing", "Search first"):
         assert order not in text
     assert len(text) <= INSTRUCTIONS_LIMIT // 2
+
+
+def test_the_capture_fork_must_pass_its_task_id_to_search() -> None:
+    """Without it, search falls back to the user's live session task (section 16, MIT-1023)."""
+    _text, tools = served(capture=True)
+    search = next(tool for tool in tools if tool.name == agent_text.SEARCH_NAME)
+    assert "task_id" in search.input_schema["required"]
+    _text, tools = served()
+    search = next(tool for tool in tools if tool.name == agent_text.SEARCH_NAME)
+    assert "task_id" not in search.input_schema.get("required", [])
 
 
 def test_the_agent_driven_instructions_still_cover_the_old_workflow() -> None:
@@ -121,14 +133,21 @@ def test_the_last_adopted_wording_is_the_agent_driven_variant() -> None:
         baseline
         == agent_text.VARIANTS[agent_text.SHIPPED]
         == dataclasses.replace(
-            agent_driven, instructions=agent_text.FACTS, start_line=None, agent_driven=False
+            agent_driven,
+            instructions=agent_text.FACTS,
+            start_line=None,
+            agent_driven=False,
+            search_name="commons_search",
+            invite_note=None,
+            propose=agent_driven.propose,
+            report=agent_driven.report.replace("`search`", "`commons_search`"),
         )
     )
 
 
 @pytest.mark.parametrize("name", SINGLE_CHANGES)
 def test_each_wording_option_names_only_real_things_and_changes_one_surface(name: str) -> None:
-    test_text_names_only_real_tools_arguments_and_values(name)
+    test_text_names_only_real_tools_arguments_and_values(name, capture=False)
     baseline, shown = agent_text.VARIANTS["original"], agent_text.resolve(name)
     assert shown != baseline
     assert agent_text.fingerprint(shown) != agent_text.fingerprint(baseline)
@@ -211,3 +230,24 @@ def test_argument_descriptions_are_overridden_only_where_the_variant_says() -> N
 def test_no_session_start_line_asks_for_a_call() -> None:
     for line in agent_text.START_LINES:
         assert line is None or "`" not in line
+
+
+def test_a_working_agent_gets_commons_search_and_commons_get_and_needs_no_task_id() -> None:
+    """The note's section 14 (MIT-1023): two tools, and the agent carries no task id."""
+    _text, tools = served()
+    assert [tool.name for tool in tools] == ["commons_search", "commons_get"]
+    for tool in tools:
+        assert "task_id" not in tool.input_schema.get("required", []), tool.name
+
+
+def test_propose_and_report_are_the_capture_forks_and_agent_driven_variants() -> None:
+    """Agent-driven variants keep every tool they had before MIT-1023, so evals reproduce."""
+    _text, driven = served(agent_text.AGENT_DRIVEN)
+    old = ["propose", "search", "report", "approve", "reject", "pending", "status", "commons_get"]
+    assert [tool.name for tool in driven] == old
+
+    async def capture_tools() -> list[str]:
+        async with Client(build_server(capture=True)) as client:
+            return [tool.name for tool in await client.list_tools()]
+
+    assert asyncio.run(capture_tools()) == ["propose", "commons_search", "report", "commons_get"]

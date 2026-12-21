@@ -35,7 +35,7 @@ from commons.web.app import build_app
 from commons.web.telemetry import REDACTED
 from mcp_client import call
 from test_call_log import recorded_prompt
-from test_hosted_server import mcp_status
+from test_hosted_server import mcp_tools
 
 QUERY = "zyxwvut frobnicator exploded in qwertyuiop"
 TOOL_HISTOGRAM = "commons.tool_call.duration"
@@ -172,14 +172,14 @@ def test_a_tool_call_leaves_a_span_a_sample_and_a_line_that_share_a_trace(
 ) -> None:
     del reporter
     task_id = str(uuid.uuid4())
-    call(server, "search", {"query": QUERY, "task_id": task_id, "model": "claude-opus-5-5"})
+    call(server, "commons_search", {"query": QUERY, "task_id": task_id, "model": "claude-opus-5-5"})
 
-    span = captured.call_span("search")
+    span = captured.call_span("commons_search")
     attributes = attributes_of(span)
     ours = {k: v for k, v in attributes.items() if k.startswith("commons.") or k == TOOL_NAME}
     assert attributes[MCP_METHOD] == "tools/call"
     assert ours == {
-        TOOL_NAME: "search",
+        TOOL_NAME: "commons_search",
         "commons.task_id": task_id,
         "commons.model": "claude-opus-5-5",
         "commons.prompt": recorded_prompt(db, task_id),
@@ -187,7 +187,7 @@ def test_a_tool_call_leaves_a_span_a_sample_and_a_line_that_share_a_trace(
     }
     assert span.status.status_code is StatusCode.UNSET
 
-    miss = {TOOL_NAME: "search", "commons.results": "none"}
+    miss = {TOOL_NAME: "commons_search", "commons.results": "none"}
     (point,) = [p for p in captured.points(TOOL_HISTOGRAM) if dict(p.attributes or {}) == miss]
     assert point.count >= 1
     assert list(point.explicit_bounds)[:3] == [0.005, 0.01, 0.025]
@@ -201,7 +201,7 @@ def test_sql_spans_hold_statements_and_nothing_an_agent_wrote(
     server: FastMCP, reporter: uuid.UUID, captured: Captured
 ) -> None:
     del reporter
-    call(server, "search", {"query": QUERY, "task_id": str(uuid.uuid4())})
+    call(server, "commons_search", {"query": QUERY, "task_id": str(uuid.uuid4())})
     spans = captured.finished_spans()
     sql = [a for a in map(attributes_of, spans) if a.get("db.system.name") == "postgresql"]
     assert sql, [s.name for s in spans]
@@ -218,11 +218,11 @@ def test_a_refused_call_is_marked_with_its_error_code(
     server: FastMCP, reporter: uuid.UUID, captured: Captured
 ) -> None:
     del reporter
-    result = call(server, "search", {"query": "  ", "task_id": str(uuid.uuid4())})
+    result = call(server, "commons_search", {"query": "  ", "task_id": str(uuid.uuid4())})
     assert result["error"]["code"] == "invalid_input"
 
-    assert attributes_of(captured.call_span("search"))["commons.error"] == "invalid_input"
-    failed = {TOOL_NAME: "search", "error.type": "invalid_input"}
+    assert attributes_of(captured.call_span("commons_search"))["commons.error"] == "invalid_input"
+    failed = {TOOL_NAME: "commons_search", "error.type": "invalid_input"}
     assert any(dict(p.attributes or {}) == failed for p in captured.points(TOOL_HISTOGRAM))
 
 
@@ -231,7 +231,7 @@ def test_a_call_rejected_on_argument_shape_carries_the_prompt_version(
 ) -> None:
     del reporter
     task_id = str(uuid.uuid4())
-    call(server, "search", {"query": QUERY, "task_id": task_id})
+    call(server, "commons_search", {"query": QUERY, "task_id": task_id})
     captured.clear()
     result = call(server, "propose", {"symptom": QUERY, "task_id": task_id})
     assert result["error"]["code"] == "invalid_input"
@@ -264,9 +264,9 @@ def test_mcp_requests_are_the_mcp_route_and_parent_the_tool_span(
 ) -> None:
     app = hosted.build_hosted_app(connection_to(db))
     key = create_key(db, "telemetry-admin", admin=True)
-    mcp_status(app, key)
+    mcp_tools(app, key, search="telemetryroute")
 
-    call_span = captured.call_span("status")
+    call_span = captured.call_span("commons_search")
     requests = captured.named("POST /mcp")
     assert requests
     assert all(attributes_of(r)["http.route"] == "/mcp" for r in requests)

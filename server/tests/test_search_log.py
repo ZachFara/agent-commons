@@ -22,7 +22,7 @@ NOTHING_MATCHES = "zyxwvut frobnicator exploded in qwertyuiop"
 def search(server: FastMCP, query: str, task_id: str, **arguments: object) -> dict[str, Any]:
     return call(
         server,
-        "search",
+        "commons_search",
         {"query": query, "task_id": task_id, "model": "claude-opus-5-5", **arguments},
     )
 

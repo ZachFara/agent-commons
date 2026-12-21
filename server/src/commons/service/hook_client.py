@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx2
 
@@ -237,10 +237,10 @@ class LocalBackend:
         with self._connection() as conn:
             return capture.claim(conn, session_id, config)
 
-    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
-        """Record that a fork starts on the recovery; return its window and prompt."""
+    def begin_capture(self, recovery_id: UUID) -> capture.ForkStart | None:
+        """Record that a fork starts on the recovery; return its window and prompt version."""
         with self._connection() as conn:
-            return capture.begin(conn, recovery_id, capture_task)
+            return capture.begin(conn, recovery_id)
 
     def finish_capture(
         self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
@@ -250,8 +250,11 @@ class LocalBackend:
             return finish_capture(conn, recovery_id, capture_task, cost, failed=failed)
 
     def fork_server(self) -> dict[str, object]:
-        """Return this install's stdio MCP server, on the environment the copy inherits."""
-        return {"command": str(commons_executable().with_name("commons-mcp"))}
+        """Return this install's stdio MCP server with the fork's tools, on its environment."""
+        return {
+            "command": str(commons_executable().with_name("commons-mcp")),
+            "args": ["--capture"],
+        }
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
@@ -472,17 +475,20 @@ class RemoteBackend:
             return []
         return [UUID(item) for item in claimed]
 
-    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
-        """Fetch the window and the prompt the server rendered; it records the fork's start."""
-        body = {"recovery_id": str(recovery_id), "capture_task_id": str(capture_task)}
+    def begin_capture(self, recovery_id: UUID) -> capture.ForkStart | None:
+        """Fetch the window, prompt version and tool names; the server records the fork's start.
+
+        Only data comes back: `capture.render` builds the prompt from this client's own text,
+        or refuses. A server that sends no version (one from before MIT-1037 sends its own
+        prompt, which is never used) gets no fork. Such a server requires a capture task id, so
+        a throwaway one is sent; this release ignores it.
+        """
+        body = {"recovery_id": str(recovery_id), "capture_task_id": str(uuid4())}
         result = self._post("capture-begin", body)
         window = result["window"]
         if window is None:
             return None
         search, propose = result["tools"]
-        if not (str(search).isidentifier() and str(propose).isidentifier()):  # no wildcards
-            msg = f"capture-begin named tools {search!r} and {propose!r}."
-            raise ValueError(msg)
         return capture.ForkStart(
             CaptureWindow(
                 window["session_id"],
@@ -494,7 +500,7 @@ class RemoteBackend:
                 tuple(window["errors"]),
                 window["model"],
             ),
-            str(result["prompt"]),
+            str(result.get("prompt_version") or ""),
             (str(search), str(propose)),
         )
 
@@ -512,12 +518,13 @@ class RemoteBackend:
         return status
 
     def fork_server(self) -> dict[str, object]:
-        """Return the server's MCP endpoint with this machine's key, as `commons join` adds it."""
-        return {
-            "type": "http",
-            "url": str(self._client.base_url).rstrip("/") + "/mcp",
-            "headers": {"Authorization": self._client.headers["authorization"]},
-        }
+        """Return the local proxy to the server's MCP endpoint (`commons-mcp --fork-proxy`).
+
+        It reads the server and key from this machine's config, so the key is in no file the
+        fork is given, and it scrubs what the copy sends first (`capture.outgoing`).
+        """
+        mcp = commons_executable().with_name("commons-mcp")
+        return {"command": str(mcp), "args": ["--fork-proxy"]}
 
     def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
         """Send a retrieval's survival verdict (model H): its three values only."""

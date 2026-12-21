@@ -198,14 +198,21 @@ can be switched off in `matching` (all are on by default):
 A Bash change repeated as it was (`sed -i ... && pytest` run again) is not a new change. Only
 keyed hashes of targets, commands and paths leave the machine, in every privacy mode.
 
-A recovery is then captured by a fork (on by default, with a local or a hosted store): at
-Stop, a copy of the session is resumed in the background on this machine (`claude -p --resume
-<session> --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons,
-and proposes it if so. It can call only Commons' search, propose and report on your store (no
-other tool, MCP server, or rule from your settings files), and it goes through review like any
-proposal. With a hosted store it proposes through the server's `/mcp` with your key, which it
-reads from a file only you can read. It costs a session turn per fork, about the session's size
-in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same object:
+**Capture is on by default**, with a local or a hosted store: a recovery is captured by a
+fork. At Stop, a copy of the session that just stopped is resumed in the background on this
+machine (`claude -p --resume <session> --fork-session`), answers a yes/no checklist on whether
+the fix belongs in Commons, and proposes it if so. It can call only Commons' search, propose
+and report on your store (no other tool, MCP server, or rule from your settings files), and it
+goes through review like any proposal. Only the fork gets `propose` and `report`: an agent's
+own `commons` server offers `commons_search` and `commons_get` alone. The fork's prompt is
+this client's own text: the store names only which version to use and sends the recovery's
+data, and the client refuses a version it doesn't ship or a recovery from any session but the
+one that stopped. With a hosted store the fork talks to a local proxy (`commons-mcp
+--fork-proxy`), which scrubs what it sends and keeps only public library names outside
+`full_trace` (including a session the git-blame rule dropped to `entry`) before it goes to the
+server's `/capture/mcp` with your key; the key stays in your config. It costs a session turn
+per fork, about the session's size in input tokens. `commons init` and `commons join` say so
+when they run. Tune it, or turn it off with `"trigger": "off"`, in the same object:
 
 ```json
 "capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
@@ -213,8 +220,8 @@ in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same ob
 
 `max_forks_per_day` (1 to 100) caps your forks in any 24 hours, `min_attempts` (1 to 20) is the
 fewest failed attempts worth a fork (default: `min_failures`), and `model` sets the fork's
-model (default: the session's own). `commons capture run <recovery id>` runs one fork by hand
-from the session's directory.
+model (default: the session's own). `commons capture run <recovery id> --session <session id>`
+runs one fork by hand from the session's directory.
 
 Counterfactual replay (attribution model D) checks, on a sample, whether an entry changed what
 happened: it resumes a copy of the session twice from the moment the entry was shown, once with
@@ -258,8 +265,11 @@ approvals per config.
 
 ## 5. Agent instructions
 
-Nothing to do. The `commons` server sends its own instructions (search first, propose on
-surprise, report at the end) whenever it connects, so don't edit the user's `CLAUDE.md`. If an
+Nothing to do. The `commons` server sends a short factual note whenever it connects (what
+Commons is, that its hooks push matching entries), and offers agents two tools: `commons_search`
+to look up an error and `commons_get` to expand a pushed `Commons C-...` line. Neither needs a
+task id. Agents don't propose, report or review: the capture fork writes entries, the hooks
+observe outcomes, and people review. So don't edit the user's `CLAUDE.md`. If an
 earlier install added an `## Agent Commons` section to `~/.claude/CLAUDE.md`, offer to remove it.
 
 If the user asks for it, `commons install-hooks --claude-md` adds one marked sentence about
@@ -294,14 +304,14 @@ adding `--pseudonym <pseudonym>` only if they chose one.
    Claude Code restarts). Fix anything marked ✗ as it says.
 2. Restart Claude Code (or start a new session) so it loads the MCP server, then check that
    `claude mcp list` shows `commons` as connected.
-3. In the new session, call the `search` tool with query
-   `error:0308010C:digital envelope routines::unsupported` and a fresh `task_id` (`uuidgen`).
+3. In the new session, call the `commons_search` tool with query
+   `error:0308010C:digital envelope routines::unsupported`.
    The first result should be the seed entry about webpack 4 on Node 17+, which `init` added.
    That proves the loop works.
 
 Tell the user setup is done, which privacy mode they chose, and that `uv run commons pending`
-and `uv run commons review <id> approve|reject` (from `<path>`) are how they review what their
-agents propose, and `uv run commons-dashboard` opens an admin view at http://127.0.0.1:8765.
+and `uv run commons review <id> approve|reject` (from `<path>`) are how they review what is
+captured from their sessions, and `uv run commons-dashboard` opens an admin view at http://127.0.0.1:8765.
 
 ## Joining a hosted server
 
@@ -369,8 +379,11 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
    dashboard's People page. Agent sessions use agent keys; `commons join` refuses admin keys.
    To remove a bad actor in one step, `commons admin revoke <pseudonym> --purge --reason ...
    --by <you>` (reversible with `--restore`; decision 0029).
-4. Admins review proposals at `https://<domain>/`. The browser asks for a user name (anything)
-   and a password (an admin key, or a review key for the review pages only).
+4. Admins review proposals at `https://<domain>/` (the Queue page; Overview has the store's
+   statistics). The browser asks for a user name (anything) and a password (an admin key, or a
+   review key for the review pages only). `commons pending`, `commons review <id>
+   approve|reject` and `commons status`, run like the invite above, do the same from a terminal.
+   Agents have no review or statistics tools.
 
 The store's push settings are the operator's (MIT-1039). `commons admin injection --set
 '{"edit": {"enabled": true}}'` sets the deployment's `injection` object (the shape and checks of

@@ -119,7 +119,9 @@ def test_deleted_text_is_gone_from_every_reader_and_aggregates_stay(
     ).fetchone()
     assert kept == (["python", "build"], {"language": "python 3.12"}, "approved", True)
     assert search.preview(db, request) == []
-    found = call(server, "search", {"query": WORD, "task_id": str(uuid.uuid4()), "model": "m"})
+    found = call(
+        server, "commons_search", {"query": WORD, "task_id": str(uuid.uuid4()), "model": "m"}
+    )
     assert found["data"] == []
     assert insights.entry(db, entry_id) is None
     assert entry_id not in {
