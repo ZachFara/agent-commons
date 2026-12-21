@@ -76,6 +76,18 @@ def test_a_file_in_a_partial_clone_is_others_code(repo: Path) -> None:
     assert others_code(repo / "new.py")
 
 
+def test_blame_runs_no_program_the_repos_config_names(repo: Path, tmp_path: Path) -> None:
+    """A downloaded checkout, or a .git/config the agent wrote, must not run code in the hook."""
+    marker = tmp_path / "ran"
+    for key in ("filter.evil.clean", "diff.evil.textconv", "core.fsmonitor"):
+        repos.run(["git", "config", key, f"touch '{marker}'; cat"], repo)
+    (repo / ".git" / "info" / "attributes").write_text("* filter=evil diff=evil\n", "utf-8")
+
+    assert others_code(repo / "shared.py")
+    assert not others_code(repo / "mine.py")
+    assert not marker.exists()
+
+
 def test_a_blame_that_runs_out_of_time_counts_as_others_code(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

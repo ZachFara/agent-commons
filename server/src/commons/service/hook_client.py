@@ -733,9 +733,13 @@ def others_code(file: Path) -> bool:
 
 
 def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
-    """Run `git blame --porcelain` on the file; its name goes through env, never the argv."""
+    """Run `git blame --porcelain` on the file; its name goes through env, never the argv.
+
+    It blames HEAD with textconv off: the working tree would run the repo's own clean filter
+    and textconv. Uncommitted lines then get no author, which keeps them the user's.
+    """
     return subprocess.run(
-        ["/bin/sh", "-c", 'exec git blame --porcelain -- "$COMMONS_BLAME_FILE"'],
+        ["/bin/sh", "-c", 'exec git blame --porcelain --no-textconv HEAD -- "$COMMONS_BLAME_FILE"'],
         cwd=file.parent,
         env={**env, "COMMONS_BLAME_FILE": file.name},
         capture_output=True,
