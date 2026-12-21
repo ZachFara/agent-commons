@@ -29,9 +29,8 @@ class Session:
         self.transcript = tmp_path / "transcript.jsonl"
         # Entries are committed and shared across tests; a unique word keeps searches apart.
         self.word = f"stopcheck{uuid.uuid4().hex[:8]}"
-        out = env.run("session-start", {"session_id": self.session_id, "source": "startup"})
-        assert out is not None
-        self.task_id = out["hookSpecificOutput"]["additionalContext"].split(": ")[1].split(".")[0]
+        env.run("session-start", {"session_id": self.session_id, "source": "startup"})
+        self.task_id = env.task_id(self.session_id)
         with psycopg.connect(database_url) as conn:
             reporter = find_reporter(conn, env.pseudonym)
             assert reporter is not None
@@ -145,18 +144,13 @@ def session(database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     return Session(env, database_url, tmp_path)
 
 
-def test_stop_observes_used_outcome_and_model_then_asks_for_a_report(session: Session) -> None:
+def test_stop_observes_used_outcome_and_model_and_asks_for_nothing(session: Session) -> None:
     session.tool("Bash", {"command": "pytest -q"}, error="Exit code 1\nFAILED")  # before search
     session.search()
     session.tool("Edit", {"file_path": "/r/requirements.txt", "new_string": "markupsafe<2.1"})
     session.tool("Bash", {"command": "pytest -q"})
 
-    output = session.stop()
-
-    assert output is not None
-    assert output["decision"] == "block"
-    assert str(session.entry_id) in output["reason"]
-    assert session.task_id in output["reason"]
+    assert session.stop() is None  # no report reminder since MIT-1022: hooks observed it
     used, outcome, evidence, model = session.outcome()
     assert (used, outcome, model) == ("partial", "tests_passed", "claude-observed-1")
     assert evidence["outcome_source"] == "hook"
