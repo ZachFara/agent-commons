@@ -81,6 +81,17 @@ def test_the_prompt_gives_the_window_the_checklist_and_the_task_id() -> None:
     assert "call `propose` with" in prompt
 
 
+def test_the_prompt_asks_for_a_correction_when_the_fix_contradicts_the_docs() -> None:
+    """The correction-entry prompt (note sections 7 and 15) is part of the capture version."""
+    prompt = render(window(), uuid.uuid4())
+    assert agent_text.CAPTURE_CORRECTION in prompt
+    assert "also pass docs_say" in prompt
+    surfaces = agent_text.capture_version().surfaces
+    assert surfaces is not None
+    assert surfaces["correction"] == agent_text.CAPTURE_CORRECTION
+    assert prompt.endswith("`CAPTURE: proposed` or `CAPTURE: declined`.")
+
+
 def test_the_prompt_leaves_out_what_the_hooks_did_not_record() -> None:
     prompt = render(window(command=None, errors=()), uuid.uuid4())
     assert "recorded" not in prompt

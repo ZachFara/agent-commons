@@ -114,6 +114,7 @@ def _scan(row: dict[str, Any], before: dict[Finding, int]) -> dict[Finding, int]
         repro=row["repro"],
         task_id=row["task_id"],
         failed_approaches=tuple(row["failed_approaches"]),
+        docs_say=row["docs_say"],
     )
     _, report = scan_proposal(proposal)  # the stripped text is dropped: report, never strip
     after = _counts(report)

@@ -169,6 +169,7 @@ fix = 'What to change; include a diff or command.'
 domains = "1-16 topic tags, e.g. ['python', 'packaging']."
 repro = 'Minimal failing case that passes with the fix.'
 failed_approaches = 'Optional. Fixes you tried that did not work.'
+docs_say = "Optional, for a correction: what the library's documentation says that this fix contradicts, in one sentence. The environment gives the version where it is wrong."
 
 [argument.report]
 agent_assessment = 'Your honest judgement: did the entry help, and why?'

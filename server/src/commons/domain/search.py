@@ -79,6 +79,7 @@ class SearchHit:
     risks: tuple[str, ...] = ()  # labels from the risk scanner (decision 0029)
     confirmed: bool = False  # provisional, but confirmed by others' observed outcomes (0028)
     imported_from: dict[str, str] | None = None  # moved from a local store (decision 0031)
+    docs_say: str | None = None  # set on a correction entry: what the docs say (MIT-1030)
 
     @property
     def score(self) -> float:
@@ -86,11 +87,13 @@ class SearchHit:
         return self.relevance * self.version_factor * self.outcome_score
 
     def as_json(self) -> dict[str, Any]:
-        """Return what `search` gives the agent for this hit."""
+        """Return what `search` gives the agent for this hit; a correction adds `docs_say`."""
+        correction = {} if self.docs_say is None else {"docs_say": self.docs_say}
         return {
             "entry_id": str(self.entry_id),
             "symptom": self.symptom,
             "environment": self.environment,
+            **correction,
             "cause": self.cause,
             "fix": self.fix,
             "repro": self.repro,

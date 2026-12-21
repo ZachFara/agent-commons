@@ -569,7 +569,8 @@ def injection_version() -> PromptVersion:
 
 # The fallback summarizer (MIT-966). The instructions go in the system prompt; the outside
 # text goes in the user turn, each source fenced, so nothing in an issue reads as ours.
-FALLBACK_SUMMARIZER = _FALLBACK.text("system")
+FALLBACK_CORRECTION = _FALLBACK.text("correction")
+FALLBACK_SUMMARIZER = _FALLBACK.text("system") + "\n\n" + FALLBACK_CORRECTION
 FALLBACK_REQUEST = _FALLBACK.text("request")
 FALLBACK_SOURCE = _FALLBACK.text("source")
 
@@ -577,7 +578,8 @@ FALLBACK_SOURCE = _FALLBACK.text("source")
 def fallback_version() -> PromptVersion:
     """Return the version of the fallback summarizer's prompt; its entries point at it."""
     surfaces = {
-        "system": FALLBACK_SUMMARIZER,
+        "system": _FALLBACK.text("system"),
+        "correction": FALLBACK_CORRECTION,
         "request": FALLBACK_REQUEST,
         "source": FALLBACK_SOURCE,
     }
@@ -591,6 +593,7 @@ def fallback_version() -> PromptVersion:
 CAPTURE_PROMPT = _CAPTURE.text("prompt")
 CAPTURE_RECORDED = _CAPTURE.text("recorded")
 CAPTURE_LINE = _CAPTURE.text("line")
+CAPTURE_CORRECTION = _CAPTURE.text("correction")
 MAX_CAPTURE_LINE = 300
 
 
@@ -602,5 +605,10 @@ REPLAY_PROMPT = prompt_file("replay").text("prompt")
 
 def capture_version() -> PromptVersion:
     """Return the version of the capture fork's prompt; recoveries it was sent for point at it."""
-    surfaces = {"prompt": CAPTURE_PROMPT, "recorded": CAPTURE_RECORDED, "line": CAPTURE_LINE}
+    surfaces = {
+        "prompt": CAPTURE_PROMPT,
+        "recorded": CAPTURE_RECORDED,
+        "line": CAPTURE_LINE,
+        "correction": CAPTURE_CORRECTION,
+    }
     return prompt_version("capture", surfaces, kind="capture")

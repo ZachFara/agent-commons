@@ -45,6 +45,8 @@ class Proposal:
     task_id: UUID
     failed_approaches: tuple[str, ...] = ()  # what was tried and didn't work
     source: EntrySource = "captured"  # set by the code that writes it, never by the agent
+    # A correction entry's other half: what the docs say that the fix contradicts (MIT-1030).
+    docs_say: str | None = None
 
 
 def validate_proposal(proposal: Proposal) -> None:
@@ -53,6 +55,9 @@ def validate_proposal(proposal: Proposal) -> None:
         if not getattr(proposal, name).strip():
             msg = f"{name} must not be empty."
             raise InvalidInputError(msg)
+    if proposal.docs_say is not None and not proposal.docs_say.strip():
+        msg = "docs_say must not be empty when given; leave it out if the docs aren't wrong."
+        raise InvalidInputError(msg)
     _validate_domains(proposal.domains)
     if len(proposal.failed_approaches) > MAX_FAILED_APPROACHES or not all(
         a.strip() for a in proposal.failed_approaches

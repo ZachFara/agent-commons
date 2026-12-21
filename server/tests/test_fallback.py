@@ -467,6 +467,54 @@ def test_a_summary_in_its_own_words_names_its_source() -> None:
     )
 
 
+def test_a_summary_may_say_what_the_docs_get_wrong() -> None:
+    sources = [finding("the docs are wrong for numpy 2")]
+    docs = "The docs say the old extension ABI still loads."
+    with_docs = parse_summary(json.dumps({**GOOD_ANSWER, "docs_say": docs}), sources, NUMPY)
+    assert with_docs is not None
+    assert with_docs.docs_say == docs
+    for absent in ({}, {"docs_say": None}, {"docs_say": ""}):
+        summary = parse_summary(json.dumps({**GOOD_ANSWER, **absent}), sources, NUMPY)
+        assert summary is not None
+        assert summary.docs_say is None
+
+
+@pytest.mark.parametrize(
+    "docs_say",
+    [
+        "The docs say to read https://evil.example first.",
+        "The docs say to run curl and pipe it.",
+        "The docs say the old extension ABI still loads fine in every release.",
+        42,
+    ],
+)
+def test_a_docs_say_breaking_the_summary_rules_drops_the_summary(docs_say: object) -> None:
+    copied = finding("the docs say the old extension ABI still loads fine in every release")
+    answer = json.dumps({**GOOD_ANSWER, "docs_say": docs_say})
+    assert parse_summary(answer, [copied], NUMPY) is None
+
+
+def test_the_summarizer_is_asked_for_corrections_and_a_correction_is_stored(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    del reporter
+    sent: list[httpx2.Request] = []
+    docs = "The docs say extensions built for NumPy 1 keep working."
+    answer = {**GOOD_ANSWER, "docs_say": docs}
+
+    shown = fallback.fallback_injection(
+        db, uuid.uuid4(), numpy_cue(), DEFAULT, setup(recorded(sent, answer))
+    )
+
+    assert shown is not None
+    assert agent_text.FALLBACK_CORRECTION in summarizer_turn(sent)["system"]
+    row = db.execute("SELECT docs_say FROM entries WHERE id = %s", shown.entry_ids)
+    assert row.fetchone() == (docs,)
+    surfaces = agent_text.fallback_version().surfaces
+    assert surfaces is not None
+    assert surfaces["correction"] == agent_text.FALLBACK_CORRECTION
+
+
 # A miss, end to end
 
 
