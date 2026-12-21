@@ -55,15 +55,22 @@ class ContributorHistory:
     harmful_rejections: int  # rejected by a human with risk findings, or purged
     duplicates: int
     reliability: float | None
+    vouched: bool = False  # an admin vouched for them (MIT-1016)
 
 
 def trust_level(history: ContributorHistory, settings: TrustSettings) -> TrustLevel:
-    """Return TL0, TL1 or TL2 for the reporter's record."""
-    if history.harmful_rejections or history.approved < settings.tl1_approved:
+    """Return TL0, TL1 or TL2 for the reporter's record; a vouched reporter is TL2.
+
+    A harmful rejection is TL0 whoever vouched.
+    """
+    if history.harmful_rejections:
         return 0
+    if history.vouched:
+        return 2
+    duplicate_rate = history.duplicates / history.proposed if history.proposed else 0
     if (
-        history.proposed
-        and history.duplicates / history.proposed >= settings.tl1_max_duplicate_rate
+        history.approved < settings.tl1_approved
+        or duplicate_rate >= settings.tl1_max_duplicate_rate
     ):
         return 0
     reliable = history.reliability is not None and (

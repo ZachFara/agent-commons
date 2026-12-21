@@ -320,6 +320,35 @@ def test_key_forms_refuse_cross_site_posts_and_bad_scopes(
     assert keys.list_keys(db, "csrf-friend") == []
 
 
+def test_the_people_page_vouches_for_a_reporter(app: Starlette, db: psycopg.Connection) -> None:
+    """MIT-1016: admin only, same-origin only."""
+    new_key(db, "vouch-friend", "agent")
+    reviewer = TestClient(app, base_url=ORIGIN, headers=basic(new_key(db, "vouch-rev", "review")))
+    admin = new_key(db, "vouch-admin", "admin")
+    client = TestClient(app, base_url=ORIGIN, headers=basic(admin), follow_redirects=False)
+    path = "/people/vouch-friend/vouch"
+
+    assert reviewer.post(path, headers={"origin": ORIGIN}).status_code == 403
+    assert client.post(path, headers={"origin": "https://evil"}).status_code == 403
+    assert trust_and_vouched(db, "vouch-friend") == (0, False)
+
+    response = client.post(path, data={"action": "vouch"}, headers={"origin": ORIGIN})
+    assert response.status_code == 303
+    assert trust_and_vouched(db, "vouch-friend") == (2, True)
+    assert "Unvouch" in client.get("/people").text
+
+    client.post(path, data={"action": "unvouch"}, headers={"origin": ORIGIN})
+    assert trust_and_vouched(db, "vouch-friend") == (0, False)
+
+
+def trust_and_vouched(db: psycopg.Connection, pseudonym: str) -> tuple[int, bool]:
+    found = db.execute(
+        "SELECT trust_level, vouched FROM reporters WHERE pseudonym = %s", (pseudonym,)
+    ).fetchone()
+    assert found
+    return found[0], found[1]
+
+
 # CLI
 
 
