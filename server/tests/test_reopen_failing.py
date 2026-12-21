@@ -64,12 +64,11 @@ def outcomes(
     ids: list[uuid.UUID] = []
     for result in [result for result, times in results.items() for _ in range(times)]:
         outcome_id = factories.outcome(db, entry_id, by[len(ids) % len(by)], result, created_at)
-        if source:
-            db.execute(
-                "UPDATE outcomes SET evidence = coalesce(evidence, '{}') "
-                "|| jsonb_build_object('outcome_source', %s::text) WHERE id = %s",
-                (source, outcome_id),
-            )
+        db.execute(
+            "UPDATE outcomes SET evidence = jsonb_strip_nulls(evidence "
+            "|| jsonb_build_object('outcome_source', %s::text)) WHERE id = %s",
+            (source, outcome_id),
+        )
         ids.append(outcome_id)
     return ids
 

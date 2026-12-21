@@ -56,7 +56,7 @@ def reporter_reliability(db: psycopg.Connection, reporter: uuid.UUID) -> float |
     return value
 
 
-def test_rank_computes_reliability_and_weights_self_reports_with_it(
+def test_rank_computes_reliability_but_scores_no_self_report(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     for _ in range(4):
@@ -70,7 +70,7 @@ def test_rank_computes_reliability_and_weights_self_reports_with_it(
     score = db.execute(
         "SELECT score FROM ranking_snapshots WHERE entry_id = %s", (self_reported,)
     ).fetchone()
-    assert score == (pytest.approx((1 + 0.8) / (2 + 0.8)),)
+    assert score == (0.5,)  # only the agent said it passed: no credit (MIT-1024)
 
 
 def test_too_few_pairs_leave_reliability_unknown(
