@@ -121,10 +121,8 @@ class Session:
         self.url = url
         self.project = project
         self.session_id = str(uuid.uuid4())
-        output = env.run("session-start", {"session_id": self.session_id})
-        assert output is not None
-        context = output["hookSpecificOutput"]["additionalContext"]
-        self.task_id = context.split("task_id for this session: ")[1].split(".", 1)[0]
+        env.run("session-start", {"session_id": self.session_id})
+        self.task_id = env.task_id(self.session_id)
 
     def entry(
         self, anchors: list[dict[str, str | None]], libraries: dict[str, str] | None = None

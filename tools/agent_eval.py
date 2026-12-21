@@ -358,21 +358,25 @@ def arm_variant(arm: str) -> str:
 
 
 # Stable names for `--config`, so a re-run keeps meaning the same thing after the text changes.
-# Both map to wording names, which the ledger and `effects` count.
+# `original` and `agent-driven` map to wording names, which the ledger and `effects` count;
+# `shipped` to the shipped variant (`facts` since MIT-1022), which is no wording: `report`
+# compares it.
 ALIASES = {
     "shipped": agent_text.SHIPPED,
+    agent_text.AGENT_DRIVEN: agent_text.WIDER_TRIGGER,
     "original": agent_text.wording_name(dict.fromkeys(agent_text.SURFACES, 0)),
 }
 
 
 def plan_configs(named: list[str] | None, count: int, seed: int) -> list[str]:
-    """Return the named configs to repeat, or the shipped text plus `count` balanced ones."""
+    """Return the named configs to repeat, or the last shipped wording and `count` balanced ones."""
     if named:
         names = [ALIASES.get(name, name) for name in named]
         for name in names:
             agent_text.resolve(name)  # fail before any session starts
         return names
-    return [agent_text.SHIPPED, *balanced_configs(count, seed)]  # what ships, as the anchor
+    # the last wording that shipped (agent-driven since MIT-1022), as the anchor
+    return [agent_text.WIDER_TRIGGER, *balanced_configs(count, seed)]
 
 
 def finished(transcripts: Path, condition: str, job: runner.Job) -> bool:

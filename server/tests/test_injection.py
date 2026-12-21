@@ -388,8 +388,10 @@ def test_context_goes_out_as_additional_context(event: ContextEvent) -> None:
     }
 
 
-def test_stop_shows_it_as_the_reason_to_go_on() -> None:
-    assert context_output("Stop", "Commons C-1") == {"decision": "block", "reason": "Commons C-1"}
+def test_stop_shows_it_as_a_note_never_a_block() -> None:
+    # Injection Points section 5: block only what can't be undone; everything else is a note.
+    note = {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "Commons C-1"}}
+    assert context_output("Stop", "Commons C-1") == note
 
 
 def test_hook_output_is_capped_and_empty_text_shows_nothing() -> None:
