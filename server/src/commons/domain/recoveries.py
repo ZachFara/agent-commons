@@ -3,10 +3,11 @@
 A recovery is the hooks' own evidence that the agent solved something non-trivial, so it can
 trigger capture without the agent deciding to propose. Over a task's events, in order:
 
-- A *check* is what failed and later passed, matched four ways (design note section 8):
+- A *check* is what failed and later passed, matched five ways (design note section 8):
   the same test id; the same command key (`domain/commands.py`); the same error signature,
   across commands with different keys; and, for a command whose key no failing check has,
-  the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats a failing command. A
+  the agent's stated intent (the same Bash description as a failing command's, MIT-1031),
+  then the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats one. A
   command is a check only if it runs a program that doesn't fail with nothing wrong (`grep`,
   `ls` and plumbing are not checks).
 - A failure is a new *attempt* only if a file changed since the check's previous failure:
@@ -30,13 +31,13 @@ from datetime import datetime, timedelta
 from typing import Literal, get_args
 
 from commons.domain.errors import InvalidInputError
-from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check
+from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check, same_intent
 from commons.domain.models import model_name
 from commons.domain.retries import parse_command
 
 CheckKind = Literal["test", "command"]  # mirrors recovery_check_kind
 # mirrors recovery_match
-MatchKind = Literal["test_id", "command_key", "error_signature", "classifier"]
+MatchKind = Literal["test_id", "command_key", "error_signature", "description", "classifier"]
 CaptureStatus = Literal["pending", "skipped", "forked", "captured", "declined", "failed"]
 CaptureTrigger = Literal["fork", "off"]
 _PREFERENCE: tuple[MatchKind, ...] = get_args(MatchKind)  # most reliable first
@@ -56,10 +57,12 @@ class TaskEvent:
 class CaptureConfig:
     """The `capture` section of the commons config (INSTALL.md).
 
-    `enabled`, `min_failures` and `window_minutes` tune detection, which a hosted server runs
-    too. The rest is the capture fork (MIT-947), which only a local store starts: `trigger`
-    (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a recovery
-    needs to be forked, and the fork's model (None: the session's own, so its cache is reused).
+    `enabled`, `min_failures`, `window_minutes` and `match_description` (whether a command
+    joins a failing one by the same stated intent, MIT-1031) tune detection, which a hosted
+    server runs too. The rest is the capture fork (MIT-947), which only a local store starts:
+    `trigger` (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a
+    recovery needs to be forked, and the fork's model (None: the session's own, so its cache is
+    reused).
     `variants` (MIT-948) are the `capture.configs` a `capture.randomize` config assigns
     sessions from; `for_session` picks one.
     """
@@ -67,6 +70,7 @@ class CaptureConfig:
     enabled: bool = True
     min_failures: int = 2
     window_minutes: int = 60
+    match_description: bool = True
     trigger: CaptureTrigger = "off"
     max_forks_per_day: int = 5
     min_attempts: int = 2
@@ -82,11 +86,14 @@ class CaptureConfig:
 
     def detection(self) -> dict[str, object]:
         """Return the detection settings, which is all a hosted server is sent."""
-        return {
+        sent: dict[str, object] = {
             "enabled": self.enabled,
             "min_failures": self.min_failures,
             "window_minutes": self.window_minutes,
         }
+        if not self.match_description:  # sent only when off: servers before MIT-1031 refuse it
+            sent["match_description"] = False
+        return sent
 
 
 # What a capture config records (MIT-948): named settings and our own version ids, never paths
@@ -94,6 +101,7 @@ class CaptureConfig:
 CAPTURE_RECORD_FIELDS = (
     "min_failures",
     "window_minutes",
+    "match_description",
     "trigger_type",
     "capture_prompt_version",
     "checklist_version",
@@ -103,7 +111,9 @@ CAPTURE_RECORD_FIELDS = (
 )
 # What one of `capture.configs` may set: only settings the record names, so variants differ
 # by hash.
-_VARIANT_KEYS = frozenset({"min_failures", "window_minutes", "trigger", "model"})
+_VARIANT_KEYS = frozenset(
+    {"min_failures", "window_minutes", "match_description", "trigger", "model"}
+)
 MAX_VARIANTS = 20
 
 
@@ -130,16 +140,12 @@ def capture_config(raw: object) -> CaptureConfig:
     """Parse a config's `capture` object over the defaults; InvalidInputError if malformed."""
     if raw is None:
         return CaptureConfig()
-    keys = {"enabled", "trigger", "model", "randomize", "configs", *_LIMITS}
+    keys = {"enabled", "match_description", "trigger", "model", "randomize", "configs", *_LIMITS}
     if not isinstance(raw, dict) or not set(raw) <= keys:
         msg = (
-            "capture must be an object with enabled, trigger, model, randomize, configs, "
-            f"{', '.join(_LIMITS)}."
+            "capture must be an object with enabled, match_description, trigger, model, "
+            f"randomize, configs, {', '.join(_LIMITS)}."
         )
-        raise InvalidInputError(msg)
-    enabled = raw.get("enabled", True)
-    if not isinstance(enabled, bool):
-        msg = "capture.enabled must be true or false."
         raise InvalidInputError(msg)
     trigger = raw.get("trigger", "off")
     if trigger not in get_args(CaptureTrigger):
@@ -157,15 +163,25 @@ def capture_config(raw: object) -> CaptureConfig:
             raise InvalidInputError(msg)
         counts[key] = value
     return CaptureConfig(
-        enabled,
+        _flag(raw, "enabled"),
         counts["min_failures"],
         counts["window_minutes"],
+        _flag(raw, "match_description"),
         trigger,
         counts["max_forks_per_day"],
         counts["min_attempts"],
         model,
         _variants(raw),
     )
+
+
+def _flag(raw: dict[str, object], key: str) -> bool:
+    """Return a true-or-false setting, true when absent."""
+    value = raw.get(key, True)
+    if not isinstance(value, bool):
+        msg = f"capture.{key} must be true or false."
+        raise InvalidInputError(msg)
+    return value
 
 
 def _variants(raw: dict[str, object]) -> tuple[CaptureConfig, ...]:
@@ -292,6 +308,7 @@ class _Episode:
     files: set[str] = field(default_factory=set)
     signatures: set[str] = field(default_factory=set)
     keys: set[str] = field(default_factory=set)  # command keys that failed in it
+    joined: dict[str, MatchKind] = field(default_factory=dict)  # other keys: how each matched
     failed_runs: set[datetime] = field(default_factory=set)
     last: _Run | None = None  # its latest failure, which the matcher compares a new run with
 
@@ -418,7 +435,7 @@ def _stream_recoveries(
         for check, episode in list(failing.items()):
             if item.at - episode.first_failed_at > window:
                 dropped.append(failing.pop(check))
-        closed = _apply(item, failing)
+        closed = _apply(item, failing, by_description=config.match_description)
         fixed.update(at for episode in closed for at in episode.failed_runs)
         recovery = _recovery(closed, item, config, searches)
         if recovery is not None:
@@ -456,16 +473,16 @@ def _abandoned(
     ]
 
 
-def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
+def _apply(run: _Run, failing: dict[Check, _Episode], *, by_description: bool) -> list[_Episode]:
     """Count the run's failures into their episodes; return the episodes its passes close."""
     closed: list[_Episode] = []
-    for check, failed in _results(run, failing):
+    for check, failed in _results(run, failing, by_description=by_description):
         if failed:
             _fail(failing, check, run)
         elif check in failing:
             episode = failing.pop(check)
             if check[0] == "command_key" and check[1] != run.key:
-                episode.matched_by = "classifier"  # the learned matcher matched the pass
+                _weaken(episode, run.key)  # the pass's key joined by description or matcher
             closed.append(episode)
     # A signature's or command's episode passes when a check that failed in the same runs
     # passes: the same failures were fixed (a narrower test command before the full one).
@@ -478,24 +495,29 @@ def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
     return closed
 
 
-def _results(run: _Run, failing: dict[Check, _Episode]) -> list[tuple[Check, bool]]:
+def _results(
+    run: _Run, failing: dict[Check, _Episode], *, by_description: bool = True
+) -> list[tuple[Check, bool]]:
     """Each check the run failed (True) or passed (False)."""
     results: list[tuple[Check, bool]] = [(("test_id", t), True) for t in run.failed_tests]
     results += [(("test_id", test), False) for test in run.passed_tests]
     if run.exit_code is not None and _is_check(run.key):
-        results.append((_command_check(run, failing), run.exit_code != 0))
+        results.append(
+            (_command_check(run, failing, by_description=by_description), run.exit_code != 0)
+        )
         if run.exit_code != 0 and run.signature:
             results.append((("error_signature", run.signature), True))
     return results
 
 
-def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
+def _command_check(run: _Run, failing: dict[Check, _Episode], *, by_description: bool) -> Check:
     """Return the run's command check: its own key's, or a failing command's it repeats.
 
-    A command whose key no failing check has goes to the failing command the learned matcher
-    scores highest, if any clears its threshold, and later runs of its key join that episode
-    without asking again. An episode any such run fails or passes in is matched by the
-    classifier, whichever key its pass has.
+    A command whose key no failing check has goes to a failing command whose latest failure
+    the agent described in the same words (when `capture.match_description` is on), else to
+    the one the learned matcher scores highest, if any clears its threshold. Later runs of its
+    key join that episode without asking again. An episode any such run fails or passes in is
+    matched by the least reliable of those steps, whichever key its pass has.
     """
     own: Check = ("command_key", run.key)
     commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
@@ -503,6 +525,22 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
         return own
     if joined := [check for check, episode in commands.items() if run.key in episode.keys]:
         return joined[0]
+    repeated = _repeated(run, commands, by_description=by_description)
+    if repeated is None:
+        return own
+    check, kind = repeated
+    commands[check].joined[run.key] = kind
+    return check
+
+
+def _repeated(
+    run: _Run, commands: dict[Check, _Episode], *, by_description: bool
+) -> tuple[Check, MatchKind] | None:
+    """Return the failing command the run repeats: the same stated intent, then the matcher."""
+    for check, episode in commands.items():
+        last = episode.last
+        if by_description and last is not None and same_intent(last.attempt(), run.attempt()):
+            return check, "description"
     scored = [
         (found, check)
         for check, episode in commands.items()
@@ -512,7 +550,14 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
         )
         is not None
     ]
-    return max(scored)[1] if scored else own
+    return (max(scored)[1], "classifier") if scored else None
+
+
+def _weaken(episode: _Episode, key: str) -> None:
+    """Name the episode by the least reliable step that joined a run of `key` to it."""
+    kind = episode.joined[key]
+    if _PREFERENCE.index(kind) > _PREFERENCE.index(episode.matched_by):
+        episode.matched_by = kind
 
 
 def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
@@ -524,7 +569,7 @@ def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
         episode.attempts += 1
         episode.changed = False
     if check[0] == "command_key" and check[1] != run.key:
-        episode.matched_by = "classifier"  # the learned matcher sent this failure here
+        _weaken(episode, run.key)  # the description or the matcher sent this failure here
     episode.keys.add(run.key)
     episode.failed_runs.add(run.at)
     episode.last = run

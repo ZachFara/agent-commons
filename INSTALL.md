@@ -159,6 +159,9 @@ in the `capture` object of the same config:
 
 `min_failures` is how many failures with an edit between them count (1 to 20), and
 `window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
+`match_description` (default true) lets a rewritten command count as a retry of a failing one
+when the agent described both with the same words; set it to false to compare setups without
+that step.
 `commons status` and the dashboard's Overview show the counts.
 
 With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
@@ -201,7 +204,7 @@ without bubblewrap), the arms fail and the replay records `unknown`. The check t
 arm runs outside that sandbox, in the clone, as it ran in your session.
 
 Each session's capture settings are recorded on its task, as named fields and a hash (no paths
-or free text): `min_failures`, `window_minutes`, the trigger, `model`, and the versions of the
+or free text): `min_failures`, `window_minutes`, `match_description`, the trigger, `model`, and the versions of the
 capture prompt, the command matcher and the error signatures. A fork's entries carry the same
 record. To compare settings, let each session run under one of several, picked by its session
 id:
@@ -211,8 +214,8 @@ id:
             "configs": [{"min_failures": 2}, {"min_failures": 3, "window_minutes": 30}]}
 ```
 
-Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `trigger` and `model`
-over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
+Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `match_description`,
+`trigger` and `model` over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
 approvals per config.
 
 ## 5. Agent instructions

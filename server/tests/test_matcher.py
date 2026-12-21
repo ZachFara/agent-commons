@@ -231,6 +231,37 @@ def test_stop_stores_a_classifier_match(
     assert "billing" not in json.dumps(words)
 
 
+def test_stop_stores_a_description_match(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent's stated intent matches on its own (MIT-1031), in the default privacy mode."""
+    monkeypatch.setattr(matcher, "THRESHOLD", None)
+    del reporter
+    session = str(uuid.uuid4())
+    hook_version = agent_text.hook_version(agent_text.VARIANTS["baseline"])
+    task_id = hook_client.on_session_start(local, session, None, hook_version)
+    edit = ToolUse(session, "Edit", None, "/Users/jdoe/app/billing.py", "fix", None)
+    for step in (
+        bash(session, SUITE, 1, "Run billing tests"),
+        edit,
+        bash(session, "npm test billing", 1, "Run billing tests"),
+        edit,
+        bash(session, "npm test billing", 0, "Run billing tests"),
+    ):
+        hook_client.on_tool_use(local, step)
+    hook_client.on_stop(local, session, None)
+
+    row = db.execute(
+        "SELECT matched_by::text, attempts, matcher_version FROM counted_recoveries "
+        "WHERE task_id = %s",
+        (task_id,),
+    ).fetchall()
+    assert row == [("description", 2, None)]
+
+
 def test_the_hosted_api_checks_description_words(
     db: psycopg.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
