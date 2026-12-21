@@ -253,12 +253,14 @@ def past_launchers(words: Sequence[str]) -> Sequence[str]:
     """
     if words and (words[0] in _LOOPS or all(word in _CLOSERS for word in words)):
         return []
+    directories: list[str] = []  # the directory stays a target, moved last
     while words:
         name = program_name(words[0])
         if words[0] in _KEYWORDS:
             words = words[1:]
         elif name in _MANAGERS and words[1:2] and words[1] in _DIRECTORY_OPTIONS:
-            words = [words[0], *words[3:], "-C", *words[2:3]]  # the directory stays a target
+            directories += ["-C", *words[2:3]]
+            words = [words[0], *words[3:]]  # always shorter, so the loop ends
         elif _ASSIGNMENT.match(words[0]) or name in _WRAPPERS or name in _BARE_RUNNERS:
             words = _past_options(words[1:], _VALUE_OPTIONS.get(name, frozenset()))
         elif len(words) > 1 and (name, words[1]) in _RUNNERS:
@@ -266,8 +268,8 @@ def past_launchers(words: Sequence[str]) -> Sequence[str]:
         else:
             break
     if words and words[0].endswith(".py"):  # `uv run x.py` runs what `python x.py` does
-        return ["python", *words]
-    return words
+        return ["python", *words, *directories]
+    return [*words, *directories]
 
 
 def _past_options(words: Sequence[str], valued: frozenset[str]) -> Sequence[str]:
