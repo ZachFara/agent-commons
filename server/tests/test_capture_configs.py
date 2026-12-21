@@ -143,7 +143,7 @@ def test_stop_records_the_sessions_assigned_config_and_a_fork_entry_copies_it(
         "SELECT id FROM recoveries WHERE task_id = %s", (task_id,)
     ).fetchall()
     execute, _ = fork_proposing(db, reporter, propose=True, output=json.dumps(RESULT))
-    assert capture.run(connection(db), recovery_id, str(tmp_path), execute=execute) == "captured"
+    assert capture.run(local, recovery_id, str(tmp_path), execute=execute) == "captured"
     entry = db.execute(
         "SELECT e.capture_config, e.capture_config_hash FROM entries e "
         "JOIN recoveries r ON r.captured_entry_id = e.id WHERE r.id = %s",
