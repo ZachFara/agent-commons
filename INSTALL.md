@@ -164,6 +164,37 @@ when the agent described both with the same words; set it to false to compare se
 that step.
 `commons status` and the dashboard's Overview show the counts.
 
+Each way of telling that two runs are the same check, and each kind of change between them,
+can be switched off in `matching` (all are on by default):
+
+```json
+"capture": {"matching": {"learned_matcher": false, "command_variants": false}}
+```
+
+- `test_id`: the same test id failed and then passed.
+- `command_key`: the same command, normalized. Turning it off also turns off the next three,
+  which add runs to its checks.
+- `learned_matcher`: a reworded command the learned matcher scores as the same.
+- `covering_runs`: a test run covers the narrower failing run of the same runner
+  (`pytest tests` after `pytest tests/test_a.py`), and a passing `pytest -q`, which lists no
+  test ids, passes the failing tests it covers when its summary shows tests ran. A run with
+  an option not known to keep every test (`--deselect`, `-k`, `cargo test -- --skip`,
+  `--testPathIgnorePatterns`, `--collect-only`, `--version`) covers nothing and joins no
+  other command's check.
+- `command_variants`: a failing command run again with the same targets but changed (another
+  flag, a `VAR=value` prefix, another path to the program) is the same check, and the change
+  counts as one. Other targets (`kubectl get svc` after `kubectl get pods`) are other checks.
+- `error_signature`: the same error across different commands.
+- `bash_edits`: files a Bash command writes (`sed -i`, `cat > f`, `tee`, `cp`, `mv`, `patch`,
+  `git apply|restore`, `git checkout -- <paths>`, a write in a heredoc or `-c` code) count as a
+  change. A check's output sent to a file (`pytest > out.log`, `npm run build | tee b.log`)
+  is a log, not an edit.
+- `env_changes`: installs and upgrades, `export`, config commands, logins, IAM role bindings,
+  service restarts and `chmod` count as a change.
+
+A Bash change repeated as it was (`sed -i ... && pytest` run again) is not a new change. Only
+keyed hashes of targets, commands and paths leave the machine, in every privacy mode.
+
 A recovery is then captured by a fork (on by default, with a local or a hosted store): at
 Stop, a copy of the session is resumed in the background on this machine (`claude -p --resume
 <session> --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons,
@@ -178,8 +209,8 @@ in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same ob
 ```
 
 `max_forks_per_day` (1 to 100) caps your forks in any 24 hours, `min_attempts` (1 to 20) is the
-fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
-own). `commons capture run <recovery id>` runs one fork by hand
+fewest failed attempts worth a fork (default: `min_failures`), and `model` sets the fork's
+model (default: the session's own). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
 
 Counterfactual replay (attribution model D) checks, on a sample, whether an entry changed what
@@ -206,7 +237,8 @@ without bubblewrap), the arms fail and the replay records `unknown`. The check t
 arm runs outside that sandbox, in the clone, as it ran in your session.
 
 Each session's capture settings are recorded on its task, as named fields and a hash (no paths
-or free text): `min_failures`, `window_minutes`, `match_description`, the trigger, `model`, and the versions of the
+or free text): `min_failures`, `min_attempts`, `window_minutes`, `match_description`,
+every `matching` switch, the trigger, `model`, and the versions of the
 capture prompt, the command matcher and the error signatures. A fork's entries carry the same
 record. To compare settings, let each session run under one of several, picked by its session
 id:
@@ -217,7 +249,8 @@ id:
 ```
 
 Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `match_description`,
-`trigger` and `model` over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
+`matching`, `trigger` and `model` over the rest of the object. The dashboard's Overview
+shows recoveries, forks, proposals and
 approvals per config.
 
 ## 5. Agent instructions
