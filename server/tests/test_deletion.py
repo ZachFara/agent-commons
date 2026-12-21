@@ -138,6 +138,32 @@ def test_deleted_text_is_gone_from_every_reader_and_aggregates_stay(
     assert logged == [([entry_id],)]
 
 
+def test_deleting_clears_every_section_17_field_derived_from_the_content(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    entry_id = plant(
+        db,
+        reporter,
+        verification="test: pytest <k>",
+        applies_to_versions="acme-internal==7.1",
+        author_agent={"harness": "claude-code", "subagent": False},
+    )
+    before = db.execute("SELECT content_hash FROM entries WHERE id = %s", (entry_id,)).fetchone()
+    assert before
+    assert before[0]
+
+    with acting_as(reporter):
+        deletions.delete_mine(db, entry_id)
+
+    row = db.execute(
+        "SELECT content_hash, verification, applies_to_versions, author_agent, schema_version, "
+        "pool FROM entries WHERE id = %s",
+        (entry_id,),
+    ).fetchone()
+    # What the content said goes; who wrote it, in what shape and where, stays for the figures.
+    assert row == (None, None, None, {"harness": "claude-code", "subagent": False}, 1, "public")
+
+
 def test_a_deleted_entry_leaves_the_queue_ranking_and_trust(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
