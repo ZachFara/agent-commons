@@ -459,6 +459,14 @@ def test_refresh_packages_stores_both_lists_at_most_daily(
         ("https://registry.acme.internal/x-1.0.tgz", None),
         ("../local/pkg", None),
         ("1.0+acme.internal", None),
+        (">=1.2.3 <2.0.0", ">=1.2.3 <2.0.0"),
+        ("^1.0.0 || ^2.0.0", "^1.0.0 || ^2.0.0"),
+        ("1.x", "1.x"),
+        ("v2.0.0-rc.1", "v2.0.0-rc.1"),
+        ("2.0.0-acme.3", None),  # a free-form pre-release can name a company
+        ("deploy acme ledger", None),  # prose: any word but `latest` may be an internal name
+        ("2.43 acme", None),
+        ("--project acme-ledger", None),
     ],
 )
 def test_a_cue_keeps_only_plain_version_specs(spec: str, kept: str | None) -> None:

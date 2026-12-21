@@ -48,7 +48,12 @@ from commons.domain.errors import NotFoundError
 from commons.domain.lockfiles import named_libraries
 from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow, CheckKind
 from commons.domain.reporters import PrivacyDefault
-from commons.privacy.environment import COMMON_TOOLS, package_name, shared_libraries
+from commons.privacy.environment import (
+    COMMON_TOOLS,
+    package_name,
+    plain_spec,
+    shared_libraries,
+)
 from commons.privacy.redaction import scrub_json
 from commons.service import agent_text
 from commons.service.hook_install import commons_executable
@@ -239,14 +244,14 @@ def outgoing(
 def _shared_tool(tool: object, public: frozenset[str]) -> dict[str, str]:
     """Return `tool` as a library would leave: a public or common name, its version only if plain.
 
-    A direct reference, a `+local` suffix or a path leaves the bare name; any other name drops
-    the tool.
+    Anything after the name that isn't only a version spec (`plain_spec`: a direct reference,
+    a `+local` suffix, a path, arguments, prose) leaves the bare name; any other name drops the
+    tool.
     """
     name, _, spec = tool.strip().partition(" ") if isinstance(tool, str) else ("", "", "")
     if not name or not (name.lower() in COMMON_TOOLS or package_name(name) in public):
         return {}
-    version = shared_libraries({name: spec.strip()}, None).get(name, "")
-    return {"tool": f"{name} {version}".strip()}
+    return {"tool": f"{name} {' '.join(spec.split())}".strip() if plain_spec(spec) else name}
 
 
 def fork_observed() -> dict[str, Any]:

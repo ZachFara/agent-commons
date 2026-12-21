@@ -22,7 +22,7 @@ PROPOSAL: dict[str, Any] = {
         "libraries": {"requests": "2.31", "acme-ledger": "4"},
     },
 }
-PUBLIC = frozenset({"requests"})
+PUBLIC = frozenset({"requests", "pytest"})
 
 
 def upstream() -> tuple[FastMCP, list[dict[str, Any]]]:
@@ -68,6 +68,10 @@ def test_full_trace_keeps_library_names_but_still_scrubs() -> None:
         ("requests /Users/jdoe/acme/requests", "requests"),
         ("docker 24.0", "docker 24.0"),  # a common tool names no one
         ("acme-cli 1.2.0", None),
+        ("make deploy-acme-ledger", "make"),  # arguments, not a version
+        ("pytest --project acme-ledger", "pytest"),
+        ("git 2.43 acme", "git"),
+        ("python 3.12.4 (CPython)", None),  # `python` is neither a package nor a common tool
     ],
 )
 def test_outside_full_trace_a_tool_leaves_as_a_library_would(tool: str, shared: str | None) -> None:
