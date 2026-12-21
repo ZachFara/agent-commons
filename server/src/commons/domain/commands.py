@@ -86,7 +86,7 @@ def command_key(
     root = project_dir.rstrip("/") if project_dir else None
     if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
         root = None
-    return " ".join(_normalized(list(past_launchers(chosen)), root, secret))
+    return " ".join(_normalized(chosen[1], root, secret))
 
 
 def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
@@ -97,8 +97,7 @@ def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
     same check, changed. A `cd` before it is noise (design note section 8). Callers hash it:
     assignments can hold secrets.
     """
-    chosen = _main_command(command, extra_patterns) or []
-    launched = list(past_launchers(chosen))
+    chosen, launched = _main_command(command, extra_patterns) or ([], [])
     return " ".join(chosen[: len(chosen) - len(launched)] + launched[:1])
 
 
@@ -114,22 +113,25 @@ def command_target(key: str) -> str | None:
     return " ".join(word for word in key.split() if not word.startswith("-"))
 
 
-def _main_command(command: str, extra_patterns: Sequence[str]) -> list[str] | None:
-    """Return the words of the command's main simple command, launchers kept; None if unparsed."""
+def _main_command(
+    command: str, extra_patterns: Sequence[str]
+) -> tuple[list[str], list[str]] | None:
+    """Return the words of the command's main simple command, as written and past its launchers.
+
+    None if the command doesn't parse.
+    """
     segments = command_segments(command_tail(command))
     if not segments:
         return None
-    candidates = [
-        raw
+    candidates = [  # (as written, past its launchers)
+        (raw, words)
         for separator, raw in segments
         if (words := list(past_launchers(raw)))
         and not (separator == "|" and program_name(words[0]) in _FILTERS)
     ]
-    working = [raw for raw in candidates if program_name(past_launchers(raw)[0]) not in PLUMBING]
-    tests = [
-        raw for raw in working if is_test_command(" ".join(past_launchers(raw)), extra_patterns)
-    ]
-    return (tests or working or candidates or [[]])[-1]
+    working = [pair for pair in candidates if program_name(pair[1][0]) not in PLUMBING]
+    tests = [pair for pair in working if is_test_command(" ".join(pair[1]), extra_patterns)]
+    return (tests or working or candidates or [([], [])])[-1]
 
 
 def cut_words(text: str, limit: int) -> str:
