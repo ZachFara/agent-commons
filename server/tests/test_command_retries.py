@@ -154,9 +154,8 @@ class Replay:
         self.session_id = str(uuid.uuid4())
         self.transcript = tmp_path / f"{self.session_id}.jsonl"
         self.transcript.write_text("", encoding="utf-8")
-        out = env.run("session-start", {"session_id": self.session_id, "source": "startup"})
-        assert out is not None
-        self.task_id = out["hookSpecificOutput"]["additionalContext"].split(": ")[1].split(".")[0]
+        env.run("session-start", {"session_id": self.session_id, "source": "startup"})
+        self.task_id = env.task_id(self.session_id)
 
     def bash(self, command: str, error: str | None = None) -> None:
         payload: dict[str, Any] = {
@@ -171,14 +170,14 @@ class Replay:
             self.env.run("post-tool-use-failure", {**payload, "error": error})
 
     def stop(self, *, active: bool = False) -> str | None:
-        """End the turn; return the reason the hook blocked with, if it did."""
+        """End the turn; return the note the hook showed (never a block since MIT-1022), if any."""
         payload = {
             "session_id": self.session_id,
             "transcript_path": str(self.transcript),
             "stop_hook_active": active,
         }
         out = self.env.run("stop", payload)
-        return None if out is None else str(out["reason"])
+        return None if out is None else str(out["hookSpecificOutput"]["additionalContext"])
 
     def nudge(self) -> str:
         return agent_text.COMMAND_NUDGE.format(task_id=self.task_id)

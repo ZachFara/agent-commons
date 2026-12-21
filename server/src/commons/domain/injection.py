@@ -23,6 +23,7 @@ HOLDOUT_RATE = 0.15
 HOLDOUT_RANGE = (0.10, 0.20)
 # Before an install or edit nothing has gone wrong yet, so these push less than on a failure.
 ACTION_MIN_SCORE = 0.4
+DEFAULT_ON = frozenset({"failure", "test_output", "install", "session_index", "stop"})
 
 
 @dataclass(frozen=True)
@@ -34,12 +35,16 @@ class PathConfig:
 
 
 def _default_paths() -> dict[str, PathConfig]:
-    # The prompt path is off by default: it fires on every prompt and its cue is the weakest.
+    # The note's suggested defaults (§14): failure, install and Stop on, a small start index.
+    # test_output is the same cue as a failed command. Edit and compaction are off; the prompt
+    # path is off too: it fires on every prompt and its cue is the weakest.
     paths: dict[str, PathConfig] = {
-        path: PathConfig(enabled=True, min_score=DEFAULT_MIN_SCORE) for path in PUSH_PATHS
+        path: PathConfig(enabled=path in DEFAULT_ON, min_score=DEFAULT_MIN_SCORE)
+        for path in PUSH_PATHS
     }
     paths["prompt"] = PathConfig(enabled=False, min_score=PROMPT_MIN_SCORE)
-    paths["install"] = paths["edit"] = PathConfig(enabled=True, min_score=ACTION_MIN_SCORE)
+    paths["install"] = PathConfig(enabled=True, min_score=ACTION_MIN_SCORE)
+    paths["edit"] = PathConfig(enabled=False, min_score=ACTION_MIN_SCORE)
     return paths
 
 

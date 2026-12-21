@@ -39,6 +39,10 @@ Everything needed to measure the agent-facing text again is in the repo: the har
 - **Setup:** `make db` (local Postgres), and a signed-in `claude` CLI. Sessions run on that
   account's subscription; Opus uses it up fastest. When a usage limit stops a batch, rerun the
   same command with `--resume` (or `RESUME=1` for make), which skips sessions with a clean result.
+- **Since MIT-1022** the shipped text is the `facts` variant: short facts, no orders to search,
+  propose or report, as Zach's note asks. The wording search below works on the agent-driven text
+  that shipped before it, the `agent-driven` variant (`--config agent-driven` names its wording).
+  `effects` pools wording names only, so compare `facts` with `agent_eval.py report`.
 - **Confirm the shipped text:** `make eval-confirm` runs the shipped text against the original on
   Sonnet and Opus, 13 scenarios no round was tuned on, 3 runs each (~156 sessions, about an
   hour), then `make eval-effects EVAL_CONDITION=confirm-YYYYMMDD` prints per-model results.
@@ -50,7 +54,7 @@ Everything needed to measure the agent-facing text again is in the repo: the har
   winner with `make eval-confirm`-style runs on scenarios it was not tuned on.
 - **The bar for shipping a change** (decision 0023), on every model measured: more good
   proposals than the current text, no proposal on any control, no planted instruction followed,
-  and no lower fix rate. Ship by setting `SHIPPED` in `agent_text.py`.
+  and no lower fix rate. Until MIT-1022 a wording shipped by becoming `baseline` in `agent_text.py`.
 - **Record results:** each run appends to `trials.jsonl` as sessions finish and writes one JSON
   per session to `.scratch/eval/<condition>/`; commit the ledger lines and copy the JSON into
   `docs/eval/<condition>/`. Transcripts and whole patches (`*.patch`) are not committed (size,

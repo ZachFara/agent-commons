@@ -146,7 +146,7 @@ def test_a_hosted_fork_is_sent_the_text_whose_version_its_rows_record(
     app: Starlette, db: psycopg.Connection, tmp_path: Path, launched: list[uuid.UUID]
 ) -> None:
     """The server renders the prompt, so client and server releases can differ (MIT-1021)."""
-    names = agent_text.SHIPPED.replace("n0", "n1")  # find_known_fix, share_fix
+    names = agent_text.WIDER_TRIGGER.replace("n0", "n1")  # find_known_fix, share_fix
     server = server_release(app, "Server release. " + agent_text.CAPTURE_PROMPT, names)
     backend, reporter, _ = keyed(server, db, "old-client")
     session = str(uuid.uuid4())

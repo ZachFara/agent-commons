@@ -156,11 +156,13 @@ def test_the_plugin_ships_the_researcher_subagent_and_the_commons_command() -> N
     assert body.count('`via: "subagent"`') == 2  # on search and on commons_get
     assert "untrusted" in body
     assert "5 lines" in body
+    assert "task id" not in meta["description"] + body  # SessionStart no longer hands one out
 
     meta, body = front_matter(PLUGIN / "commands" / "commons.md")
     assert meta["description"]
     assert "$ARGUMENTS" in body
     assert "ask me what to look up" in body
+    assert "task id" not in body
     assert "untrusted" in body
 
 
