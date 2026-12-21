@@ -521,6 +521,8 @@ def session_files(
         "NODE_PATH": str(workdir / SITE_DIR),
         VARIANT_KEY: variant,  # read by the MCP server and the hooks alike
     }
+    # Eval sessions run on the owner's Claude subscription login, never an API key (billed).
+    env.pop("ANTHROPIC_API_KEY", None)
     if "context7" not in ARM_SERVERS[arm]:
         env.pop(CONTEXT7_KEY, None)  # a session without Context7 has no use for its key
     settings = workdir / "settings.json"

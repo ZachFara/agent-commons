@@ -388,3 +388,13 @@ def test_herding_reads_a_lines_excerpt_and_an_older_lines_whole_patch_by_hash(
     assert "== arms: 1 sessions, grader v1" in first
     assert "share their task's top wrong patch 0/1" in first
     assert "share their task's top wrong patch 0/2" in second
+
+
+def test_a_session_runs_on_the_subscription_not_an_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-planted")
+    env, _settings, _mcp = runner.session_files(
+        tmp_path, "postgresql://unused", agent_text.SHIPPED, hooks=True, arm="commons"
+    )
+    assert "ANTHROPIC_API_KEY" not in env
