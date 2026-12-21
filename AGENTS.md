@@ -10,7 +10,7 @@ human approval. Its novel part is the outcome layer: every retrieval produces an
 outcome report (did the fix get used, did tests pass, which model, what cost), and ranking is
 computed from those outcomes rather than votes.
 
-`DESIGN.md` is the source of truth for what to build. Read the section relevant to your task.
+Zach's Obsidian note "Agent Commons Project" (vault MaghzDovom, `1 - Full Notes/`) is the source of truth for what to build; it wins over `DESIGN.md`, decision records and tickets when they disagree. `DESIGN.md` maps the note onto the code: read the section relevant to your task, and check the note when they differ. Reviewers check work against the note as well as the ticket.
 Decisions about how to build it are in `docs/decisions/`. Cairn is the task list (below);
 `PROGRESS.md` is only a short summary.
 
@@ -196,7 +196,7 @@ SESSION DISCIPLINE (for every coder)
 * Put anything a future session needs under Learned in the PR, not in AGENTS.md.
 * End with the check command passing and .scratch/ emptied.
 
-When a check seems wrong, or a change would deviate from DESIGN.md or a decision record, it
+When a check seems wrong, or a change would deviate from the note, DESIGN.md or a decision record, it
 goes to Zach as a Question ticket (the orchestrator creates it; a coder returns BLOCKED with
 the reason). Never work around it.
 
