@@ -195,12 +195,17 @@ def summary_exit_code(output: str) -> int | None:
 
 
 def summary_lines(output: str) -> list[tuple[int, int]]:
-    """Return each runner summary line in the output: where it ends and the exit code it reports."""
-    found = [
-        (m.end(), code) for pattern, code in _FAILED_SUMMARIES for m in pattern.finditer(output)
-    ]
-    found += [(m.end(), 0) for pattern in _PASSED_SUMMARIES for m in pattern.finditer(output)]
-    return sorted(found)
+    """Return each runner summary line: where it ends and its exit code, a failure winning.
+
+    One line per summary: jest's `Tests: 1 failed, 5 passed` reads as one failure, not two.
+    """
+    lines: dict[int, tuple[int, int]] = {}
+    for pattern, code in (*_FAILED_SUMMARIES, *((p, 0) for p in _PASSED_SUMMARIES)):
+        for match in pattern.finditer(output):
+            end = output.find("\n", match.start())
+            end = len(output) if end < 0 else end
+            lines.setdefault(output.rfind("\n", 0, match.start()), (end, code))
+    return sorted(lines.values())
 
 
 def ran_tests(output: str) -> bool:

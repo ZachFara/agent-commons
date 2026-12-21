@@ -192,7 +192,8 @@ _PIPEFAIL = re.compile(r"\bset\s+(?:-[a-z]+\s+)*-[a-z]*o\s+pipefail\b")
 # Failure lines no error signature reads: the program never ran, or a build tool's step failed.
 _SHELL_FAILURE = re.compile(
     r'command not found|command "[^"]+" not found|ERR_PNPM_\w+|^make: \*\*\* .*Error \d+$'
-    r"|^npm ERR!|^npm error\b|^error Command failed\b|ELIFECYCLE|\bFound [1-9]\d* errors?\b",
+    r"|^npm ERR!|^npm error\b|^error Command failed\b|ELIFECYCLE|\bFound [1-9]\d* errors?\b"
+    r"|^✖ [1-9]\d* problems?\b",  # eslint
     re.IGNORECASE | re.MULTILINE,
 )
 # A command after the check that makes the call exit 0 whatever the check did.
@@ -201,9 +202,10 @@ _WEAKENERS = frozenset(
     | {(";", "true"), (";", "/bin/true"), (";", ":"), (";", "exit 0")}
 )
 _LOOP_HEADS = frozenset({"for", "while", "until", "select"})
-# Steps before a check that don't fail, or that say so when they do (`cd`).
-_NEVER_FAIL = frozenset({"cd", "set", "export", "unset", "echo"})
-_CD_FAILED = re.compile(r"^(?:\S+: )?cd: ", re.MULTILINE)
+# Steps before a check that don't fail, or that say so when they do (`cd`, `mkdir`).
+_NEVER_FAIL = frozenset({"cd", "mkdir", "set", "export", "unset", "echo", "sleep", "true"})
+# zsh `(eval):cd:1: no such file…`, bash `bash: line 0: cd: /x: No such file…`, `mkdir: x: …`
+_STEP_FAILED = re.compile(r"(?:^|[:\s])(?:cd|mkdir):(?:\d+:)?\s", re.MULTILINE)
 _SHELLS = frozenset({"bash", "sh", "zsh"})
 
 
@@ -231,7 +233,12 @@ def check_exit_code(
       summary, another command's error), is unknown: that step may be what failed.
     """
     found = _main_segment(command, tuple(extra_patterns))
-    if exit_code is None or found is None or _cannot_fail(found[0][0], found[2][found[1] + 1 :]):
+    if (
+        exit_code is None
+        or found is None
+        or _cannot_fail(found[0][0], found[2][found[1] + 1 :])
+        or (found[1] > 0 and _STEP_FAILED.search(output) is not None)  # the check never ran
+    ):
         return None
     (_, words), index, segments = found
     later = segments[index + 1 :]
@@ -248,9 +255,7 @@ def check_exit_code(
         return summary if summary is not None else (exit_code or 1) if error_seen else None
     if exit_code == 0:  # nothing after the check: its own 0, but a loop's is its last pass's
         return summary if looped and summary is not None else 0
-    stepped_first = _CD_FAILED.search(output) is not None or any(
-        rest[:1] and rest[0] not in _NEVER_FAIL for _, rest in segments[:index]
-    )
+    stepped_first = any(rest[:1] and rest[0] not in _NEVER_FAIL for _, rest in segments[:index])
     own_output = summary is not None if is_test else error_seen  # a test run's is its summary
     return None if stepped_first and not own_output else exit_code
 
@@ -286,11 +291,11 @@ def _test_summary(
     """
     runs = sum(is_test_command(" ".join(rest), extra_patterns) for _, rest in segments)
     found = summary_lines(output)
-    if runs > 1 and not looped and len(found) < runs:
-        return None
     passed_end = max((end for end, code in found if code == 0), default=0)
     if (runs > 1 or looped) and passed_end and has_error(output[passed_end:]):
         return 1
+    if runs > 1 and not looped and len(found) < runs:
+        return None
     if runs > 1 and not looped:
         return found[-1][1]
     return summary_exit_code(output)

@@ -186,5 +186,16 @@ Pairs: inspections, the `done` key, the chained fix step and the weakened `|| tr
 longer join (5 → 2 false). Missed: invisible failure 15 → 10, pass unknown 0 → 9, keys
 differ 18 → 19.
 
+Keys differ, 11 → 13 episodes (min_failures 1): neither the heredoc-script digest nor the
+package manager's `-C` directory costs a gold item; the run with each of them undone is
+identical. Of the 10 episodes newly labelled keys differ, 8 were misses before under another
+cause (the failure was invisible, or the pass's exit was another command's): the failure is
+seen now, and the narrow and broad runs still key apart. 2 were found before and are missed
+now: one was keyed `pnpm <args>` as a whole and now keys as the `vitest run <files>` it runs,
+while the passing run names renamed test files; the other's failure was a background start,
+now unknown (MIT-1041), and its loop no longer keys as `do`. 8 episodes that were keys
+differ before are now found. Pairs: the 5 new keys-differ misses were all invisible failures
+before; 5 old ones are now found.
+
 Background starts are now unknown, not passes, but the misses stay: the gold pass is the
 start itself. Crediting the later read of the task's output is MIT-1041.

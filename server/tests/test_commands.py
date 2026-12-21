@@ -310,6 +310,10 @@ def test_a_compound_call_is_keyed_by_its_check(command: str, key: str) -> None:
     assert KEY_VERSION == 3
 
 
+JEST_PASS, JEST_FAIL = "Tests:       3 passed, 3 total", "Tests:       1 failed, 5 passed, 6 total"
+VITEST_PASS, VITEST_FAIL = "      Tests  3 passed (3)", "      Tests  1 failed | 5 passed (6)"
+
+
 def _has_error(text: str) -> bool:
     return "error" in text.lower()
 
@@ -359,6 +363,11 @@ def _has_error(text: str) -> bool:
         ("sed -i 's/a/b/' a.py && pytest -q", 1, "1 failed in 0.1s", 1),
         ("pip install foo && pytest", 1, "ERROR: no matching distribution", None),
         ("cd /nope && pytest", 1, "cd: no such file or directory: /nope", None),
+        ("cd /nope && pytest", 1, "(eval):cd:1: no such file or directory: /nope", None),  # zsh
+        ("cd /nope && make", 2, "bash: line 0: cd: /nope: No such file or directory", None),
+        ("sleep 5 && curl -sf localhost:3000", 22, "", 22),
+        ("true && make", 2, "", 2),
+        ("npm ci && npm run lint", 1, "  3:1  error  'x' is not defined\n\n✖ 1 problem", 1),
         ("cd app && pytest -q", 1, "", 1),  # `cd` says when it fails
         ("set -o pipefail; make | tail", 2, "", 2),  # nor does `set`
         # Several runs: the last summary is the main run's, if each run printed one.
@@ -371,6 +380,10 @@ def _has_error(text: str) -> bool:
             0,
         ),
         ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "3 passed in 0.1s\nE ImportError", 1),
+        # One summary per line, its failure winning: jest's "1 failed, 5 passed" is one failure.
+        ("npx jest a | tail -3; npx jest b | tail -3", 0, f"{JEST_PASS}\n{JEST_FAIL}", 1),
+        ("npx jest a | tail -3; npx jest b | tail -3", 0, f"{JEST_FAIL}\n{JEST_PASS}", 0),
+        ("npx vitest run a | tail; npx vitest run b | tail", 0, f"{VITEST_PASS}\n{VITEST_FAIL}", 1),
         # In a loop any failure is the check's.
         ("for t in a b; do pytest $t; done", 0, "1 failed in 0.1s\n3 passed in 0.1s", 1),
         ("for t in a b; do pytest $t; done", 0, "3 passed in 0.1s\nE   AssertionError", 1),
