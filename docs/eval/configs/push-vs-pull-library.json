@@ -1,0 +1,28 @@
+{
+  "condition": "push-vs-pull-library",
+  "scenarios": [
+    "known-push-subscriber-rename",
+    "known-push-removed-import",
+    "known-push-unit-rename"
+  ],
+  "arms": ["commons"],
+  "models": ["sonnet"],
+  "runs": 2,
+  "variants": {
+    "push": {
+      "injection": {"holdout_rate": 0}
+    },
+    "pull-only": {
+      "injection": {
+        "holdout_rate": 0,
+        "session_index_size": 0,
+        "failure": {"enabled": false},
+        "test_output": {"enabled": false},
+        "install": {"enabled": false},
+        "edit": {"enabled": false},
+        "stop": {"enabled": false},
+        "compaction": {"enabled": false}
+      }
+    }
+  }
+}

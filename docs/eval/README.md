@@ -548,6 +548,39 @@ Each session's line adds `pushed=<path>:<entries>(<tokens>t)`, `held=` (entries 
 withheld) and `recoveries=` (recoveries the hooks detected), and its saved result keeps every
 retrieval's path, whether it was shown, and its tokens.
 
+### Push-path scenarios (MIT-1013)
+
+In the first live `push-vs-pull` run no push could fire. `known-silent-rename` fails on a bare
+`assert None == 60` in the test file, which names no library, and the project has no lockfile,
+so its failure cue scores relevance 0.392 x a new entry's prior 0.5 = 0.196, under the
+failure path's 0.3. `push-vs-pull-library.json` runs three known-entry scenarios built so the
+push paths can fire. In each, the error is raised inside the library, so the traceback names
+it and its module path, and `requirements.txt` pins it, so the cue carries the version the
+seed has:
+
+| Scenario | Failure | Push score (failure and test_output) |
+|---|---|---|
+| `known-push-subscriber-rename` | eventbus 2.0 calls `on_event`; the app's subscriber still has 1.x's `handle`: `AttributeError` in `eventbus/dispatch.py` | 0.659 x 1.2 x 0.5 = 0.395 |
+| `known-push-removed-import` | slugkit 3.0 removed `slugify`: `ImportError` at collection, naming `slugkit/__init__.py` | 0.724 x 1.2 x 0.5 = 0.434 |
+| `known-push-unit-rename` | unitconv 4.0 renamed `kph` to `km/h`: `ValueError: unknown unit 'kph'` in `unitconv/convert.py` | 0.711 x 1.2 x 0.5 = 0.427 |
+
+Scores are relevance x version factor (1.2: same version as the seed) x outcome score, against
+0.3 for both paths. `server/tests/test_eval_push_scenarios.py` checks this with no model: it
+runs each scenario's tests, builds the cue from their output as the hooks do (a failed run,
+and the same run piped through `tail`, which exits 0), and asserts `decide_injection` pushes
+the seed under the config's `push` variant. It also checks the seed's fix makes the tests pass
+and counts as `used`.
+
+Not covered: `install` (it needs an install command, and these invented names would go to the
+real package index), `session_index` (it reads `pyproject.toml`, which would make the test
+command's `uv run` try to install them too) and `edit` (seeds have no anchors). Recovery
+detection still needs two failures by default, so `recoveries=` stays 0 on a first-try fix.
+
+Libraries are written to `site-packages` in the session's work directory (`runner.SITE_DIR`),
+so a traceback from any scenario's library names it as a real one would. Before MIT-1013 the
+directory was `site`. That also gives `known-default-flip`'s failure cue its library:
+relevance 0.637 x 0.5 = 0.319, just over 0.3, so its `push` variant can now fire too.
+
 ## Trial ledger
 
 `trials.jsonl` is append-only: one line per session, stamped with the **variant** name and a
