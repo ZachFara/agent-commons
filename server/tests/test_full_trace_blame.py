@@ -148,6 +148,15 @@ def test_a_wrongly_cased_name_of_others_code_out_of_the_index_is_others_code(rep
     assert others_code(repo / "SHARED.py")
 
 
+def test_a_repo_that_makes_blame_fail_cannot_clear_others_code(repo: Path) -> None:
+    """A repo's own config can break blame; the colleague's lines in HEAD still count."""
+    repos.run(["git", "config", "blame.ignoreRevsFile", "nonexistent"], repo)
+    repos.run(["git", "rm", "--cached", "--quiet", "shared.py"], repo)
+    assert others_code(repo / "shared.py")
+    (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
+    assert not others_code(repo / "new.py")
+
+
 @pytest.mark.skipif(not CASE_INSENSITIVE, reason="the disk is case-sensitive")
 def test_a_wrongly_cased_name_of_an_untracked_file_is_cleared(repo: Path) -> None:
     (repo / "untracked.py").write_text("x = 1\n", encoding="utf-8")

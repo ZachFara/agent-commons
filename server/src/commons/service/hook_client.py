@@ -865,8 +865,11 @@ def _blamed_on_others(file: Path, top: Path) -> bool:
     except subprocess.TimeoutExpired:
         return True
     if blame is None:  # not in HEAD, git failed, or git declined: only "untracked" clears it
+        # The repo's own config can make blame fail on purpose (`blame.ignoreRevsFile`), so the
+        # file must be untracked by git's account and absent from HEAD; git failing fails closed.
         listed = survival.run_git(top, lambda env: _list_file(file, env)) or ""
-        return listed.strip() != file.name
+        in_head = survival.run_git(top, lambda env: _in_head(file, env))
+        return listed.strip() != file.name or in_head != ""
     user = survival.run_git(
         top,
         lambda env: subprocess.run(
@@ -923,6 +926,23 @@ def _as_listed(file: Path) -> Path:
         except OSError:  # gone, or the asked-for name doesn't exist (a case-sensitive disk)
             continue
     return file
+
+
+def _in_head(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """List the file if HEAD has it: empty output means HEAD doesn't (a failure is None)."""
+    return subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            'exec git --literal-pathspecs ls-tree --name-only HEAD -- "$COMMONS_BLAME_FILE"',
+        ],
+        cwd=file.parent,
+        env={**env, "COMMONS_BLAME_FILE": file.name},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=BLAME_TIMEOUT,
+    )
 
 
 def _list_file(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
