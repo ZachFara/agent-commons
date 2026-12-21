@@ -78,6 +78,23 @@ def test_init_again_reuses_reporter_and_updates_privacy(cli_env: Path, database_
     assert reporter_row(database_url, pseudonym) == [(first[0], "local")]
 
 
+def test_init_without_a_pseudonym_mints_a_random_id_once(
+    cli_env: Path, database_url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["init"]) == 0
+    anonymous = json.loads(cli_env.read_text())["pseudonym"]
+    assert re.fullmatch(r"anon-[0-9a-f]{12}", anonymous)
+    assert f"reporter {anonymous} ready" in capsys.readouterr().out
+    (first,) = reporter_row(database_url, anonymous)
+    # Running it again keeps this install's ID; a chosen pseudonym is still taken.
+    assert main(["init", "--privacy", "local"]) == 0
+    assert json.loads(cli_env.read_text()) == {"pseudonym": anonymous}
+    assert reporter_row(database_url, anonymous) == [(first[0], "local")]
+    chosen = unique_pseudonym()
+    assert main(["init", "--pseudonym", chosen]) == 0
+    assert json.loads(cli_env.read_text()) == {"pseudonym": chosen}
+
+
 @pytest.mark.parametrize(
     ("pseudonym", "message"),
     [
