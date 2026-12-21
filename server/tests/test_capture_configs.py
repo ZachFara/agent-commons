@@ -55,6 +55,10 @@ def test_a_sessions_settings_hold_only_named_fields_and_versions() -> None:
     assert record["capture_prompt_version"] == agent_text.capture_version().hash
     assert record["trigger_type"] == "fork"
     assert "model" not in capture_settings(CaptureConfig())  # the session's own model
+    # MIT-1031: the stated-intent step is recorded, so setups with it off hash apart
+    off = capture_settings(CaptureConfig(match_description=False))
+    assert (record["match_description"], off["match_description"]) == (True, False)
+    assert capture_record_hash(off) != capture_record_hash(capture_settings(CaptureConfig()))
 
 
 def test_the_hash_is_canonical_and_stable() -> None:

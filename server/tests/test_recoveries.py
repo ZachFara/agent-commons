@@ -244,7 +244,18 @@ def test_capture_config_reads_the_config_section() -> None:
         enabled=False, min_failures=3
     )
     bad: object
-    for bad in ({"min_failures": 0}, {"window_minutes": True}, {"enabled": "yes"}, {"x": 1}, []):
+    off = capture_config({"match_description": False})
+    assert off == CaptureConfig(match_description=False)
+    assert off.detection()["match_description"] is False  # a hosted server detects the same way
+    assert "match_description" not in CaptureConfig().detection()
+    for bad in (
+        {"min_failures": 0},
+        {"window_minutes": True},
+        {"enabled": "yes"},
+        {"match_description": "no"},
+        {"x": 1},
+        [],
+    ):
         with pytest.raises(InvalidInputError):
             capture_config(bad)
 
@@ -329,3 +340,15 @@ def test_an_episode_is_named_by_its_least_reliable_join(monkeypatch: pytest.Monk
     assert [(r.matched_by, r.matcher_version) for r in detect_recoveries(task.events)] == [
         ("classifier", matcher.MATCHER_VERSION)
     ]
+
+
+def test_turning_the_stated_intent_step_off_falls_through_to_the_classifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # the classifier would match anything
+    said = "Run the billing tests"
+    task = Task().run(SUITE, 1, description=said).edit().run(REWRITTEN, 1, description=said)
+    task.edit().run(REWRITTEN, 0, description=said)
+    on, off = CaptureConfig(), CaptureConfig(match_description=False)
+    assert [r.matched_by for r in detect_recoveries(task.events, on)] == ["description"]
+    assert [r.matched_by for r in detect_recoveries(task.events, off)] == ["classifier"]

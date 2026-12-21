@@ -57,10 +57,12 @@ class TaskEvent:
 class CaptureConfig:
     """The `capture` section of the commons config (INSTALL.md).
 
-    `enabled`, `min_failures` and `window_minutes` tune detection, which a hosted server runs
-    too. The rest is the capture fork (MIT-947), which only a local store starts: `trigger`
-    (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a recovery
-    needs to be forked, and the fork's model (None: the session's own, so its cache is reused).
+    `enabled`, `min_failures`, `window_minutes` and `match_description` (whether a command
+    joins a failing one by the same stated intent, MIT-1031) tune detection, which a hosted
+    server runs too. The rest is the capture fork (MIT-947), which only a local store starts:
+    `trigger` (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a
+    recovery needs to be forked, and the fork's model (None: the session's own, so its cache is
+    reused).
     `variants` (MIT-948) are the `capture.configs` a `capture.randomize` config assigns
     sessions from; `for_session` picks one.
     """
@@ -68,6 +70,7 @@ class CaptureConfig:
     enabled: bool = True
     min_failures: int = 2
     window_minutes: int = 60
+    match_description: bool = True
     trigger: CaptureTrigger = "off"
     max_forks_per_day: int = 5
     min_attempts: int = 2
@@ -83,11 +86,14 @@ class CaptureConfig:
 
     def detection(self) -> dict[str, object]:
         """Return the detection settings, which is all a hosted server is sent."""
-        return {
+        sent: dict[str, object] = {
             "enabled": self.enabled,
             "min_failures": self.min_failures,
             "window_minutes": self.window_minutes,
         }
+        if not self.match_description:  # sent only when off: servers before MIT-1031 refuse it
+            sent["match_description"] = False
+        return sent
 
 
 # What a capture config records (MIT-948): named settings and our own version ids, never paths
@@ -95,6 +101,7 @@ class CaptureConfig:
 CAPTURE_RECORD_FIELDS = (
     "min_failures",
     "window_minutes",
+    "match_description",
     "trigger_type",
     "capture_prompt_version",
     "checklist_version",
@@ -104,7 +111,9 @@ CAPTURE_RECORD_FIELDS = (
 )
 # What one of `capture.configs` may set: only settings the record names, so variants differ
 # by hash.
-_VARIANT_KEYS = frozenset({"min_failures", "window_minutes", "trigger", "model"})
+_VARIANT_KEYS = frozenset(
+    {"min_failures", "window_minutes", "match_description", "trigger", "model"}
+)
 MAX_VARIANTS = 20
 
 
@@ -131,16 +140,12 @@ def capture_config(raw: object) -> CaptureConfig:
     """Parse a config's `capture` object over the defaults; InvalidInputError if malformed."""
     if raw is None:
         return CaptureConfig()
-    keys = {"enabled", "trigger", "model", "randomize", "configs", *_LIMITS}
+    keys = {"enabled", "match_description", "trigger", "model", "randomize", "configs", *_LIMITS}
     if not isinstance(raw, dict) or not set(raw) <= keys:
         msg = (
-            "capture must be an object with enabled, trigger, model, randomize, configs, "
-            f"{', '.join(_LIMITS)}."
+            "capture must be an object with enabled, match_description, trigger, model, "
+            f"randomize, configs, {', '.join(_LIMITS)}."
         )
-        raise InvalidInputError(msg)
-    enabled = raw.get("enabled", True)
-    if not isinstance(enabled, bool):
-        msg = "capture.enabled must be true or false."
         raise InvalidInputError(msg)
     trigger = raw.get("trigger", "off")
     if trigger not in get_args(CaptureTrigger):
@@ -158,15 +163,25 @@ def capture_config(raw: object) -> CaptureConfig:
             raise InvalidInputError(msg)
         counts[key] = value
     return CaptureConfig(
-        enabled,
+        _flag(raw, "enabled"),
         counts["min_failures"],
         counts["window_minutes"],
+        _flag(raw, "match_description"),
         trigger,
         counts["max_forks_per_day"],
         counts["min_attempts"],
         model,
         _variants(raw),
     )
+
+
+def _flag(raw: dict[str, object], key: str) -> bool:
+    """Return a true-or-false setting, true when absent."""
+    value = raw.get(key, True)
+    if not isinstance(value, bool):
+        msg = f"capture.{key} must be true or false."
+        raise InvalidInputError(msg)
+    return value
 
 
 def _variants(raw: dict[str, object]) -> tuple[CaptureConfig, ...]:
@@ -420,7 +435,7 @@ def _stream_recoveries(
         for check, episode in list(failing.items()):
             if item.at - episode.first_failed_at > window:
                 dropped.append(failing.pop(check))
-        closed = _apply(item, failing)
+        closed = _apply(item, failing, by_description=config.match_description)
         fixed.update(at for episode in closed for at in episode.failed_runs)
         recovery = _recovery(closed, item, config, searches)
         if recovery is not None:
@@ -458,10 +473,10 @@ def _abandoned(
     ]
 
 
-def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
+def _apply(run: _Run, failing: dict[Check, _Episode], *, by_description: bool) -> list[_Episode]:
     """Count the run's failures into their episodes; return the episodes its passes close."""
     closed: list[_Episode] = []
-    for check, failed in _results(run, failing):
+    for check, failed in _results(run, failing, by_description=by_description):
         if failed:
             _fail(failing, check, run)
         elif check in failing:
@@ -480,25 +495,29 @@ def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
     return closed
 
 
-def _results(run: _Run, failing: dict[Check, _Episode]) -> list[tuple[Check, bool]]:
+def _results(
+    run: _Run, failing: dict[Check, _Episode], *, by_description: bool = True
+) -> list[tuple[Check, bool]]:
     """Each check the run failed (True) or passed (False)."""
     results: list[tuple[Check, bool]] = [(("test_id", t), True) for t in run.failed_tests]
     results += [(("test_id", test), False) for test in run.passed_tests]
     if run.exit_code is not None and _is_check(run.key):
-        results.append((_command_check(run, failing), run.exit_code != 0))
+        results.append(
+            (_command_check(run, failing, by_description=by_description), run.exit_code != 0)
+        )
         if run.exit_code != 0 and run.signature:
             results.append((("error_signature", run.signature), True))
     return results
 
 
-def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
+def _command_check(run: _Run, failing: dict[Check, _Episode], *, by_description: bool) -> Check:
     """Return the run's command check: its own key's, or a failing command's it repeats.
 
     A command whose key no failing check has goes to a failing command whose latest failure
-    the agent described in the same words, else to the one the learned matcher scores
-    highest, if any clears its threshold. Later runs of its key join that episode without
-    asking again. An episode any such run fails or passes in is matched by the least reliable
-    of those steps, whichever key its pass has.
+    the agent described in the same words (when `capture.match_description` is on), else to
+    the one the learned matcher scores highest, if any clears its threshold. Later runs of its
+    key join that episode without asking again. An episode any such run fails or passes in is
+    matched by the least reliable of those steps, whichever key its pass has.
     """
     own: Check = ("command_key", run.key)
     commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
@@ -506,7 +525,7 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
         return own
     if joined := [check for check, episode in commands.items() if run.key in episode.keys]:
         return joined[0]
-    repeated = _repeated(run, commands)
+    repeated = _repeated(run, commands, by_description=by_description)
     if repeated is None:
         return own
     check, kind = repeated
@@ -514,10 +533,13 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
     return check
 
 
-def _repeated(run: _Run, commands: dict[Check, _Episode]) -> tuple[Check, MatchKind] | None:
+def _repeated(
+    run: _Run, commands: dict[Check, _Episode], *, by_description: bool
+) -> tuple[Check, MatchKind] | None:
     """Return the failing command the run repeats: the same stated intent, then the matcher."""
     for check, episode in commands.items():
-        if episode.last is not None and same_intent(episode.last.attempt(), run.attempt()):
+        last = episode.last
+        if by_description and last is not None and same_intent(last.attempt(), run.attempt()):
             return check, "description"
     scored = [
         (found, check)
