@@ -180,6 +180,17 @@ def pointing_push(
     return None if row is None else row[0]
 
 
+def pointed_task(conn: Connection, entry_id: UUID, reporter_id: UUID) -> UUID | None:
+    """Return the task of the latest push that showed this entry to the reporter in the last day."""
+    row = conn.execute(
+        "SELECT task_id FROM retrievals WHERE entry_id = %s AND reporter_id = %s "
+        "AND path = ANY(%s) AND injected AND created_at > now() - interval '1 day' "
+        "ORDER BY created_at DESC LIMIT 1",
+        (entry_id, reporter_id, list(PUSH_PATHS)),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 @dataclass(frozen=True)
 class Get:
     """One entry an agent expanded with `commons_get`, and the push that pointed to it."""

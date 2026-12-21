@@ -29,3 +29,17 @@ def start_task(
     )
     row = cursor.fetchone()
     return None if row is None else returned_id(row)
+
+
+def latest_task(conn: Connection, reporter_id: UUID) -> UUID | None:
+    """Return the reporter's most recently started or resumed task of the last day, if any.
+
+    shortcut: two sessions open at once share the newer one's task; a session id from the MCP
+    client would tell them apart, when Claude Code sends one.
+    """
+    row = conn.execute(
+        "SELECT id FROM tasks WHERE reporter_id = %s AND updated_at > now() - interval '1 day' "
+        "ORDER BY updated_at DESC LIMIT 1",
+        (reporter_id,),
+    ).fetchone()
+    return None if row is None else returned_id(row)

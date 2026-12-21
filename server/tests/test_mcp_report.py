@@ -17,7 +17,9 @@ def retrieved(server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID) -> t
     """Search once so an entry is retrieved; return (task_id, entry_id)."""
     entry_id = factories.entry(db, reporter)
     task_id = str(uuid.uuid4())
-    result = call(server, "search", {"query": "soft_unicode markupsafe", "task_id": task_id})
+    result = call(
+        server, "commons_search", {"query": "soft_unicode markupsafe", "task_id": task_id}
+    )
     assert str(entry_id) in [hit["entry_id"] for hit in result["data"]]
     return task_id, str(entry_id)
 
@@ -149,7 +151,7 @@ def test_repeated_searches_in_a_task_get_one_outcome(
     server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
 ) -> None:
     task_id, entry_id = retrieved
-    call(server, "search", {"query": "markupsafe", "task_id": task_id})
+    call(server, "commons_search", {"query": "markupsafe", "task_id": task_id})
     report(server, task_id, entry_id)
     assert len(outcome_rows(db, retrieved[0])) == 1
 

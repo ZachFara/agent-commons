@@ -1,6 +1,8 @@
 """Decision 0034: the gated helpers for reliable propose and report.
 
-All ship switched off except `/commons:record`, which is on by default (owner, 2026-11-08).
+All ship switched off except `/commons:record`, which is on by default (owner, 2026-11-08) for
+the agent-driven variants: it asks for propose and report, which the shipped agent server no
+longer serves (MIT-1023).
 """
 
 import asyncio
@@ -106,6 +108,8 @@ def prompts(monkeypatch: pytest.MonkeyPatch, setting: str | None) -> list[str]:
 
 def test_the_record_prompt_is_offered_unless_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("COMMONS_RECORD_PROMPT", raising=False)
+    assert prompts(monkeypatch, None) == []  # the shipped server has no propose or report
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
     assert prompts(monkeypatch, None) == ["record"]
     assert prompts(monkeypatch, "off") == []
     assert prompts(monkeypatch, "OFF") == []
@@ -114,6 +118,7 @@ def test_the_record_prompt_is_offered_unless_turned_off(monkeypatch: pytest.Monk
 
 def test_the_record_prompt_serves_the_record_text(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("COMMONS_RECORD_PROMPT", raising=False)
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
 
     async def served() -> list[str]:
         async with Client(build_server()) as client:

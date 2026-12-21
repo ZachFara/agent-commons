@@ -36,13 +36,8 @@ COMMONS_INIT: dict[str, Any] = {
         "Read",
         "ToolSearch",
         "Write",
-        "mcp__commons__approve",
-        "mcp__commons__pending",
-        "mcp__commons__propose",
-        "mcp__commons__reject",
-        "mcp__commons__report",
-        "mcp__commons__search",
-        "mcp__commons__status",
+        "mcp__commons__commons_get",  # the baseline serves these two only (MIT-1023)
+        "mcp__commons__commons_search",
     ],
     "mcp_servers": [{"name": "commons", "status": "connected", "source": "dynamic"}],
     "model": "claude-sonnet-5-5",
@@ -175,7 +170,7 @@ def test_a_session_with_its_arms_servers_connected_is_fine(arm: str) -> None:
 
 @pytest.mark.parametrize(
     ("arm", "missing"),
-    [("context7", "mcp__context7__query-docs"), ("both", "mcp__commons__search")],
+    [("context7", "mcp__context7__query-docs"), ("both", "mcp__commons__commons_search")],
 )
 def test_a_session_that_lacks_an_allowed_mcp_tool_is_a_problem(arm: str, missing: str) -> None:
     """A wrong Context7 tool name would otherwise leave the arm blind without a word."""

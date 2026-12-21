@@ -131,7 +131,7 @@ def test_merging_a_pending_duplicate_rejects_it_and_its_wording_finds_the_canoni
     ).fetchone()
     assert row == ("rejected", existing)
     search = {"query": f"{word} zzalias", "task_id": str(uuid.uuid4()), "model": "m"}
-    found = [r["entry_id"] for r in call(server, "search", search)["data"]]
+    found = [r["entry_id"] for r in call(server, "commons_search", search)["data"]]
     assert found[0] == str(existing)
     with pytest.raises(InvalidInputError, match="itself"):
         duplicates.merge(db, existing, existing)

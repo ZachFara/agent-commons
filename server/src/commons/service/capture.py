@@ -3,15 +3,17 @@
 At Stop, each new recovery (`domain/recoveries.py`) may start a fork: a detached
 `commons capture run <recovery id>`, which resumes the session as a copy
 (`claude -p --resume <session> --fork-session`) and asks it, with a strict yes/no checklist,
-whether the fix belongs in Commons. The copy has the session's whole context and the normal
-MCP tools, so its `propose` goes through redaction, risk scanning, duplicates and review
-unchanged. Its proposals carry a task id of their own, which is how they are found afterwards.
+whether the fix belongs in Commons. The copy has the session's whole context and the capture
+MCP server (`commons-mcp --capture`, hosted `/capture/mcp`), the only one that serves `propose`
+and `report` (MIT-1023), so its `propose` goes through redaction, risk scanning, duplicates and
+review unchanged. Its proposals carry a task id of their own, which is how they are found
+afterwards.
 
 The fork is on by default and always runs on the user's machine, where the transcript is
 (MIT-1021). The store it talks to is a `CaptureStore`: the local database, or a hosted server
-through its hook API, whose MCP endpoint then takes the copy's `propose`. The store renders the
-prompt and records its version, so a hosted fork is sent the server's text, the version its
-rows name, whatever release the client runs.
+through its hook API, whose capture MCP endpoint then takes the copy's `propose`. The store
+renders the prompt and records its version, so a hosted fork is sent the server's text, the
+version its rows name, whatever release the client runs.
 
 The launcher sets COMMONS_FORK=1, and every hook exits at once when it is set
 (`cli/hooks.run_hook`), so a fork records nothing and never forks again. The instruction goes
@@ -45,6 +47,8 @@ from commons.store.recoveries import capture_window, claim_forks, start_capture
 from commons.store.task_events import task_for_session
 
 FORK_ENV = "COMMONS_FORK"
+# Where a hosted server serves the fork's MCP tools (propose, report); agents use `/mcp`.
+CAPTURE_MCP_PATH = "/capture/mcp"
 FORK_TIMEOUT = 900  # seconds, as an eval session's
 # Token counts read from the fork's `usage`, as Claude Code reports them.
 USAGE_KEYS = (

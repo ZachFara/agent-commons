@@ -79,7 +79,7 @@ def test_a_hosted_sessions_recovery_is_forked_here_and_scored_there(
     assert environment["COMMONS_FORK_MODEL"] == "claude-sonnet-4-5"
     server = json.loads(environment["COMMONS_FORK_MCP"])["mcpServers"]["commons"]
     assert server["type"] == "http"
-    assert server["url"] == "https://commons.test/mcp"
+    assert server["url"] == "https://commons.test/capture/mcp"
     assert server["headers"] == {"Authorization": headers["authorization"]}
     _, stored, entry_id, cost, version = recovery_of(db, task_id)
     assert (stored, cost["cache_read_input_tokens"]) == ("captured", 18508)

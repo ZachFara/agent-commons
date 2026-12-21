@@ -1,4 +1,10 @@
-"""The Agent Commons MCP server (DESIGN.md §4). Tools are thin: parse, call service, shape JSON."""
+"""The Agent Commons MCP server (DESIGN.md §4). Tools are thin: parse, call service, shape JSON.
+
+A working agent gets `commons_search` and `commons_get` only (the note's section 14, MIT-1023):
+hooks push entries and the capture fork writes them. The fork's server (`--capture`, or
+`/capture/mcp` hosted) adds `propose` and `report`. Review and statistics are the owner's, on
+the dashboard and the CLI, never an agent's tools.
+"""
 
 import argparse
 import json
@@ -16,18 +22,14 @@ from fastmcp.utilities.json_schema import dereference_refs
 from pydantic import BaseModel, Field
 
 from commons.domain.entries import Proposal
-from commons.domain.models import model_name
 from commons.domain.outcomes import Applied, OutcomeKind, Report
 from commons.domain.prompts import PromptVersion, prompt_version
-from commons.domain.reviews import PendingEntry, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
-from commons.domain.status import StoreStatus
-from commons.mcp.auth import ApiKeyVerifier, calling_reporter, require_review_scope
+from commons.mcp.auth import ApiKeyVerifier, calling_reporter
 from commons.mcp.call_log import CallLog, log_calls_to_stdout
 from commons.mcp.errors import StructuredValidationErrors, structured_errors
-from commons.service import agent_text, proposals, reports, reviews, telemetry
+from commons.service import agent_text, proposals, reports, telemetry
 from commons.service import search as search_service
-from commons.service import status as status_service
 from commons.service.contributors import FEEDBACK_SETTING
 from commons.service.identity import serving_hosted
 from commons.store.connection import Connection, connect
@@ -43,6 +45,10 @@ LOCAL_STORE = "local"
 SERVICE = "commons-mcp"
 
 TaskIdArg = Annotated[uuid.UUID, Field(description="The current task id.")]
+OptionalTaskIdArg = Annotated[
+    uuid.UUID | None,
+    Field(description="Optional. The current task id, if you were given one."),
+]
 EntryIdArg = Annotated[uuid.UUID, Field(description="The entry's id.")]
 
 
@@ -65,10 +71,13 @@ ViaArg = Annotated[
 ]
 
 
-def build_server(connection: ConnectionFactory = connect, *, hosted: bool = False) -> FastMCP:
+def build_server(
+    connection: ConnectionFactory = connect, *, hosted: bool = False, capture: bool = False
+) -> FastMCP:
     """Build the server. `connection` opens a database connection per tool call.
 
-    Hosted servers require an API key on every request (decision 0018). `search` and `propose`
+    `capture` serves the capture fork's tools (`agent_text.tool_names`). Hosted servers require
+    an API key on every request (decision 0018). `search` and `propose`
     record the prompt version hashed below from the same objects FastMCP serves (MIT-566),
     and every tool call's log line and span carry its short hash (MIT-608).
     """
@@ -123,7 +132,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
     def search(
         *,
         query: Annotated[str, Field(description="The error message or problem, as you saw it.")],
-        task_id: TaskIdArg,
+        task_id: OptionalTaskIdArg = None,
         environment: Annotated[
             dict[str, Any] | None,
             Field(description="Optional. environment.language (e.g. 'python 3.12') filters."),
@@ -132,8 +141,9 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         model: ModelArg = None,
         via: ViaArg = None,
     ) -> dict[str, Any]:
-        request = SearchRequest(query=query, task_id=task_id, environment=environment, limit=limit)
         with structured_errors(), calling_reporter(), connection() as conn:
+            task = search_service.call_task(conn, task_id)
+            request = SearchRequest(query=query, task_id=task, environment=environment, limit=limit)
             hits = search_service.search(conn, request, model, prompt=version, path=via or "search")
         return {
             "note": UNTRUSTED_NOTE if hits else empty_note,
@@ -183,48 +193,15 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             "outcome_source": result.record.outcome_source(),
         }
 
-    def approve(
-        *,
-        entry_id: EntryIdArg,
-        reason: Annotated[str | None, Field(description="Optional note on why.")] = None,
-    ) -> dict[str, Any]:
-        """Provisionally approve an entry. Recorded as an agent review; a human confirms later."""
-        request = ReviewRequest(
-            entry_id=entry_id, decision="approve", reason=reason, source="agent"
-        )
-        with structured_errors(), calling_reporter(), connection() as conn:
-            require_review_scope()
-            result = reviews.review(conn, request)
-        return _review_json(entry_id, result)
-
-    def reject(
-        *,
-        entry_id: EntryIdArg,
-        reason: Annotated[str, Field(description="Why the entry is wrong or not useful.")],
-    ) -> dict[str, Any]:
-        """Provisionally reject an entry. Recorded as an agent review; a human confirms later."""
-        request = ReviewRequest(entry_id=entry_id, decision="reject", reason=reason, source="agent")
-        with structured_errors(), calling_reporter(), connection() as conn:
-            require_review_scope()
-            result = reviews.review(conn, request)
-        return _review_json(entry_id, result)
-
-    def pending() -> dict[str, Any]:
-        """List entries no human has reviewed yet, oldest first."""
-        with structured_errors(), calling_reporter(), connection() as conn:
-            entries = reviews.pending(conn)
-        return {"note": UNTRUSTED_NOTE, "data": [_pending_json(entry) for entry in entries]}
-
-    def status() -> dict[str, Any]:
-        """Store statistics: entries by status, 30-day activity, top entries by success rate."""
-        with structured_errors(), calling_reporter(), connection() as conn:
-            result = status_service.status(conn)
-        return _status_json(result)
-
-    others = (approve, reject, pending, status, _commons_get(connection, lambda: version))
-    tools = _tools(shown, propose, search, report, *others)
-    prompts = _prompts()
-    version = _prompt_version(shown, tools, prompts, empty_note)  # read by search and propose
+    get = _commons_get(connection, lambda: version)
+    tools = _tools(
+        shown, agent_text.tool_names(shown, capture=capture), propose, search, report, get
+    )
+    # `/commons:record` asks for propose and report, so only agent-driven variants offer it.
+    prompts = _prompts() if shown.agent_driven and not capture else []
+    version = _prompt_version(
+        shown, tools, prompts, empty_note, capture=capture
+    )  # read by search and propose
     server = FastMCP(
         "commons",
         instructions=shown.instructions,
@@ -244,7 +221,7 @@ def _commons_get(
     def commons_get(
         *,
         entry_id: EntryIdArg,
-        task_id: TaskIdArg,
+        task_id: OptionalTaskIdArg = None,
         model: ModelArg = None,
         via: ViaArg = None,
     ) -> dict[str, Any]:
@@ -254,7 +231,8 @@ def _commons_get(
         """
         path = via or "mcp_get"
         with structured_errors(), calling_reporter(), connection() as conn:
-            hit = search_service.get(conn, entry_id, task_id, model, prompt=served(), path=path)
+            task = search_service.call_task(conn, task_id, entry_id)
+            hit = search_service.get(conn, entry_id, task, model, prompt=served(), path=path)
         entry = {**hit.as_json(), "used_outcomes": hit.used_outcomes, "successes": hit.successes}
         return {"note": UNTRUSTED_NOTE, "data": [entry], "store": _store()}
 
@@ -263,13 +241,14 @@ def _commons_get(
 
 def _tools(
     shown: agent_text.Variant,
+    names: tuple[str, ...],
     propose: Callable[..., Any],
     search: Callable[..., Any],
     report: Callable[..., Any],
-    *others: Callable[..., Any],
+    get: Callable[..., Any],
 ) -> list[Tool]:
-    """Every tool, in serving order, with the names and descriptions the variant gives them."""
-    return [
+    """Return the tools named in `names`, in serving order, as the variant names them."""
+    tools = [
         _described(
             Tool.from_function(propose, name=shown.propose_name, description=shown.propose),
             "propose",
@@ -281,8 +260,9 @@ def _tools(
             shown,
         ),
         Tool.from_function(report, description=shown.report),
-        *(Tool.from_function(tool) for tool in others),
+        Tool.from_function(get),
     ]
+    return [tool for tool in tools if tool.name in names]
 
 
 def _with_prompts(server: FastMCP, prompts: list[Prompt]) -> FastMCP:
@@ -309,7 +289,12 @@ def _record() -> str:
 
 
 def _prompt_version(
-    shown: agent_text.Variant, tools: list[Tool], prompts: list[Prompt], empty_note: str
+    shown: agent_text.Variant,
+    tools: list[Tool],
+    prompts: list[Prompt],
+    empty_note: str,
+    *,
+    capture: bool,
 ) -> PromptVersion:
     """Hash every text an agent can read from this server, taken from what FastMCP serves.
 
@@ -338,7 +323,7 @@ def _prompt_version(
     if _switched_on(FEEDBACK_SETTING):
         surfaces["session_feedback"] = "on"
     label = agent_text.variant_label(turn_nudge=turn_nudge, record=record)
-    return prompt_version(label, surfaces)
+    return prompt_version(label + ("+capture" if capture else ""), surfaces)
 
 
 def _store() -> str:
@@ -366,76 +351,19 @@ def _described(tool: Tool, role: str, shown: agent_text.Variant) -> Tool:
     return tool.model_copy(update={"parameters": {**tool.parameters, "properties": properties}})
 
 
-DECAYING_LISTED = 20
-
-
-def _status_json(result: StoreStatus) -> dict[str, Any]:
-    return {
-        "entries_by_status": result.entries_by_status,
-        "awaiting_human_review": result.awaiting_human_review,
-        "last_30_days": {
-            "retrievals": result.retrievals_30d,
-            "tasks": result.tasks_30d,
-            "outcomes": result.outcomes_30d,
-        },
-        "top_entries": [
-            {
-                "entry_id": str(top.entry_id),
-                "symptom": top.symptom,
-                "success_rate": top.success_rate(),
-                "used_outcomes": top.used_outcomes,
-            }
-            for top in result.top_entries
-        ],
-        "decaying": result.decay_counts(),
-        # Stale first; the counts above cover the rest, `commons report` lists every one.
-        # Model names are reporter text outside `data`: re-checked for rows stored before MIT-987.
-        "decaying_entries": [
-            {
-                "entry_id": str(flag.entry_id),
-                "kind": flag.kind,
-                "model": flag.model and model_name(flag.model),
-            }
-            for flag in result.decaying[:DECAYING_LISTED]
-        ],
-    }
-
-
-def _review_json(entry_id: uuid.UUID, result: reviews.ReviewResult) -> dict[str, Any]:
-    return {
-        "entry_id": str(entry_id),
-        "status": result.status,
-        "human_reviewed": result.human_reviewed,
-    }
-
-
-def _pending_json(entry: PendingEntry) -> dict[str, Any]:
-    return {
-        "entry_id": str(entry.entry_id),
-        "created_at": entry.created_at.isoformat(),
-        "status": entry.status,
-        "symptom": entry.symptom,
-        "environment": entry.environment,
-        "cause": entry.cause,
-        "fix": entry.fix,
-        "repro": entry.repro,
-        "domains": entry.domains,
-        "proposed_by_model": entry.proposed_by_model,
-        "agent_reviews": entry.agent_reviews,
-        "redaction_report": entry.redaction_report,
-    }
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     """Run over stdio (local mode), or over streamable HTTP with API keys (hosted mode)."""
     parser = argparse.ArgumentParser(prog="commons-mcp", description=main.__doc__)
     parser.add_argument("--http", action="store_true", help="Serve hosted mode over HTTP.")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address.")
     parser.add_argument("--port", type=int, default=8000, help="HTTP port.")
+    parser.add_argument(
+        "--capture", action="store_true", help="Serve the capture fork's tools (propose, report)."
+    )
     args = parser.parse_args(argv)
     telemetry.configure(SERVICE)
     if not args.http:
-        build_server().run(show_banner=False)
+        build_server(capture=args.capture).run(show_banner=False)
         return
     host: str = args.host
     port: int = args.port

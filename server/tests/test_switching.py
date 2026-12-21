@@ -82,7 +82,7 @@ def test_a_stale_local_server_refuses_once_the_machine_switches(
     monkeypatch.setenv("COMMONS_CONFIG", str(config))
     before = db.execute("SELECT count(*) FROM entries").fetchone()
 
-    result = call(local, "status", {})
+    result = call(local, "commons_search", {"query": "switchedcheck"})
 
     assert result["error"]["code"] == "forbidden"
     assert f"switched to {SERVER}" in result["error"]["message"]
@@ -184,8 +184,10 @@ def test_import_sends_new_local_entries_through_review_and_skips_the_rest(
     assert row == ("pending", str(new), "claude-opus-5-5", "import")
 
 
+@pytest.mark.usefixtures("reporter")
 def test_the_store_field_still_names_local_for_local_sessions(server: FastMCP) -> None:
-    assert call(server, "status", {})  # a local session on an unswitched machine still works
+    # a local session on an unswitched machine still works, and says so
+    assert call(server, "commons_search", {"query": "localcheck"})["store"] == "local"
 
 
 def test_import_counts_against_the_propose_limit(

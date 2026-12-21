@@ -171,7 +171,7 @@ def labeled_searches(
     def search(query: str) -> uuid.UUID:
         task_id = uuid.uuid4()
         arguments = {"query": query, "task_id": str(task_id), "model": "claude-opus-5-5"}
-        call(server, "search", arguments)
+        call(server, "commons_search", arguments)
         return task_id
 
     judged = search(f"{word} {SECRET}")

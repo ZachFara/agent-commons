@@ -147,7 +147,7 @@ def test_failed_approaches_are_not_in_search_hits(server: FastMCP, db: psycopg.C
     word = f"hitless{uuid.uuid4().hex[:8]}"
     result = call(server, "propose", proposal(symptom=f"{word} broke", failed_approaches=["x y"]))
     db.execute("UPDATE entries SET status = 'approved' WHERE id = %s", (result["entry_id"],))
-    hits = call(server, "search", {"query": word, "task_id": str(uuid.uuid4())})["data"]
+    hits = call(server, "commons_search", {"query": word, "task_id": str(uuid.uuid4())})["data"]
     assert [hit["entry_id"] for hit in hits] == [result["entry_id"]]
     assert "failed_approaches" not in hits[0]
 

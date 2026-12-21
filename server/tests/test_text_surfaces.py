@@ -149,7 +149,11 @@ def served_texts(server: FastMCP) -> dict[str, Any]:
 def test_the_shipped_server_serves_the_captured_text(
     db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails on any changed character, on purpose: re-capture `server_texts.json` with it."""
+    """Fails on any changed character, on purpose: re-capture `server_texts.json` with it.
+
+    The snapshot is the capture fork's server, which serves every tool; a working agent's is
+    the same text without `propose` and `report` (MIT-1023).
+    """
     for setting in ("COMMONS_INSTRUCTIONS_VARIANT", "COMMONS_RECORD_PROMPT", "COMMONS_TURN_NUDGE"):
         monkeypatch.delenv(setting, raising=False)
 
@@ -158,7 +162,10 @@ def test_the_shipped_server_serves_the_captured_text(
         yield db
 
     expected = json.loads(SERVER_TEXTS.read_text(encoding="utf-8"))
-    assert served_texts(build_server(test_connection)) == expected
+    assert served_texts(build_server(test_connection, capture=True)) == expected
+    fork_only = {"tool/propose", "tool/report"}
+    agent = {key: text for key, text in expected.items() if key not in fork_only}
+    assert served_texts(build_server(test_connection)) == agent
 
 
 def strings(value: object) -> Iterator[str]:
@@ -202,18 +209,8 @@ def test_planted_text_in_a_search_hit_stays_data(
 ) -> None:
     entry_id, symptom = planted_entry(db, reporter, case["text"], "approved")
     arguments = {"query": symptom, "task_id": str(uuid.uuid4()), "limit": 20}
-    result = call(server, "search", arguments)
+    result = call(server, "commons_search", arguments)
     assert set(result) == {"note", "data", "store"}
-    assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])
-
-
-@pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
-def test_planted_text_in_a_pending_entry_stays_data(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, case: dict[str, str]
-) -> None:
-    entry_id, symptom = planted_entry(db, reporter, case["text"], "pending")
-    result = call(server, "pending", {})
-    assert set(result) == {"note", "data"}
     assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])
 
 

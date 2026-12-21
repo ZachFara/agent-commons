@@ -25,7 +25,9 @@ INSTRUCTIONS_LIMIT = 1500
 # Hook strings (SessionStart additionalContext, Stop reason) are cut at 10,000 characters
 # (code.claude.com/docs/en/hooks.md); ours stay far below.
 HOOK_LIMIT = 1000
-OTHER_WORDS = {"uuidgen"}
+# `approve` and `reject` left the server (MIT-1023); the agent-driven text, kept byte-identical
+# for the eval, still says not to call them.
+OTHER_WORDS = {"uuidgen", "approve", "reject"}
 
 
 def served(variant: str = "baseline") -> tuple[str, list[mt.Tool]]:
@@ -121,7 +123,12 @@ def test_the_last_adopted_wording_is_the_agent_driven_variant() -> None:
         baseline
         == agent_text.VARIANTS[agent_text.SHIPPED]
         == dataclasses.replace(
-            agent_driven, instructions=agent_text.FACTS, start_line=None, agent_driven=False
+            agent_driven,
+            instructions=agent_text.FACTS,
+            start_line=None,
+            agent_driven=False,
+            search_name="commons_search",
+            invite_note=None,
         )
     )
 
@@ -211,3 +218,22 @@ def test_argument_descriptions_are_overridden_only_where_the_variant_says() -> N
 def test_no_session_start_line_asks_for_a_call() -> None:
     for line in agent_text.START_LINES:
         assert line is None or "`" not in line
+
+
+def test_a_working_agent_gets_commons_search_and_commons_get_and_needs_no_task_id() -> None:
+    """The note's section 14 (MIT-1023): two tools, and the agent carries no task id."""
+    _text, tools = served()
+    assert [tool.name for tool in tools] == ["commons_search", "commons_get"]
+    for tool in tools:
+        assert "task_id" not in tool.input_schema.get("required", []), tool.name
+
+
+def test_propose_and_report_are_the_capture_forks_and_agent_driven_variants() -> None:
+    _text, driven = served(agent_text.AGENT_DRIVEN)
+    assert [tool.name for tool in driven] == ["propose", "search", "report", "commons_get"]
+
+    async def capture_tools() -> list[str]:
+        async with Client(build_server(capture=True)) as client:
+            return [tool.name for tool in await client.list_tools()]
+
+    assert asyncio.run(capture_tools()) == ["propose", "commons_search", "report", "commons_get"]

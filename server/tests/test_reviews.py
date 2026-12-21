@@ -1,14 +1,15 @@
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 import pytest
-from fastmcp import FastMCP
 
 import factories
 from commons.cli.main import main
-from mcp_client import call
+from commons.domain.errors import InvalidInputError, NotFoundError
+from commons.domain.reviews import ReviewDecision, ReviewRequest
+from commons.service import reviews as reviews_service
 
 
 def entry_state(db: psycopg.Connection, entry_id: uuid.UUID) -> tuple[Any, ...] | None:
@@ -30,31 +31,39 @@ def pending_entry(db: psycopg.Connection, reporter: uuid.UUID) -> uuid.UUID:
     return factories.entry(db, reporter, status="pending")
 
 
+def agent_review(
+    db: psycopg.Connection, entry_id: uuid.UUID, decision: str, reason: str | None = None
+) -> reviews_service.ReviewResult:
+    """An agent's review, the kind an agent reviewer records (no agent MCP tool since MIT-1023)."""
+    request = ReviewRequest(
+        entry_id=entry_id,
+        decision=cast("ReviewDecision", decision),
+        reason=reason,
+        source="agent",
+    )
+    return reviews_service.review(db, request)
+
+
 def test_agent_approval_is_provisional(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, pending_entry: uuid.UUID
+    db: psycopg.Connection, reporter: uuid.UUID, pending_entry: uuid.UUID
 ) -> None:
-    result = call(server, "approve", {"entry_id": str(pending_entry)})
-    assert result == {"entry_id": str(pending_entry), "status": "approved", "human_reviewed": False}
+    result = agent_review(db, pending_entry, "approve")
+    assert (result.status, result.human_reviewed) == ("approved", False)
     assert entry_state(db, pending_entry) == ("approved", False)
     assert reviews(db, pending_entry) == [("approve", "agent", None, reporter)]
 
 
-def test_agent_reject_needs_a_reason(
-    server: FastMCP, db: psycopg.Connection, pending_entry: uuid.UUID
-) -> None:
-    result = call(server, "reject", {"entry_id": str(pending_entry), "reason": " "})
-    assert result["error"]["code"] == "invalid_input"
+def test_agent_reject_needs_a_reason(db: psycopg.Connection, pending_entry: uuid.UUID) -> None:
+    with pytest.raises(InvalidInputError):
+        agent_review(db, pending_entry, "reject", " ")
     assert entry_state(db, pending_entry) == ("pending", False)
 
-    result = call(server, "reject", {"entry_id": str(pending_entry), "reason": "Wrong cause."})
-    assert result["status"] == "rejected"
+    assert agent_review(db, pending_entry, "reject", "Wrong cause.").status == "rejected"
 
 
-def test_multiple_reviewers_are_all_kept(
-    server: FastMCP, db: psycopg.Connection, pending_entry: uuid.UUID
-) -> None:
-    call(server, "approve", {"entry_id": str(pending_entry)})
-    call(server, "reject", {"entry_id": str(pending_entry), "reason": "Outdated."})
+def test_multiple_reviewers_are_all_kept(db: psycopg.Connection, pending_entry: uuid.UUID) -> None:
+    agent_review(db, pending_entry, "approve")
+    agent_review(db, pending_entry, "reject", "Outdated.")
     assert [row[:2] for row in reviews(db, pending_entry)] == [
         ("approve", "agent"),
         ("reject", "agent"),
@@ -62,20 +71,18 @@ def test_multiple_reviewers_are_all_kept(
     assert entry_state(db, pending_entry) == ("rejected", False)
 
 
-def test_unknown_and_retired_entries(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
-) -> None:
-    missing = call(server, "approve", {"entry_id": str(uuid.uuid4())})
-    assert missing["error"]["code"] == "not_found"
+def test_unknown_and_retired_entries(db: psycopg.Connection, reporter: uuid.UUID) -> None:
+    with pytest.raises(NotFoundError):
+        agent_review(db, uuid.uuid4(), "approve")
 
     retired = factories.entry(db, reporter, status="retired")
-    result = call(server, "approve", {"entry_id": str(retired)})
-    assert result["error"]["code"] == "invalid_input"
+    with pytest.raises(InvalidInputError):
+        agent_review(db, retired, "approve")
     assert reviews(db, retired) == []
 
 
 def test_pending_lists_entries_without_a_human_review(
-    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
+    db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     waiting = factories.entry(
         db, reporter, status="pending", symptom="first", created_at="2026-01-01"
@@ -83,19 +90,17 @@ def test_pending_lists_entries_without_a_human_review(
     agent_approved = factories.entry(db, reporter, symptom="second", created_at="2026-01-02")
     reviewed = factories.entry(db, reporter, human_reviewed=True)
     retired = factories.entry(db, reporter, status="retired")
-    call(server, "approve", {"entry_id": str(agent_approved)})
+    agent_review(db, agent_approved, "approve")
 
-    result = call(server, "pending", {})
-    assert "untrusted" in result["note"]
     # Other test files commit entries to the shared database; look only at ours.
-    ours = {str(e) for e in (waiting, agent_approved, reviewed, retired)}
-    mine = [e for e in result["data"] if e["entry_id"] in ours]
-    assert [(e["entry_id"], e["status"], e["agent_reviews"]) for e in mine] == [
-        (str(waiting), "pending", 0),
-        (str(agent_approved), "approved", 1),
+    ours = {waiting, agent_approved, reviewed, retired}
+    mine = [e for e in reviews_service.pending(db) if e.entry_id in ours]
+    assert [(e.entry_id, e.status, e.agent_reviews) for e in mine] == [
+        (waiting, "pending", 0),
+        (agent_approved, "approved", 1),
     ]
-    assert mine[0]["symptom"] == "first"
-    assert mine[0]["proposed_by_model"] == "claude-opus-5-5"
+    assert mine[0].symptom == "first"
+    assert mine[0].proposed_by_model == "claude-opus-5-5"
 
 
 class TestHumanReviewCli:
@@ -141,7 +146,8 @@ class TestHumanReviewCli:
         self, committed_entry: uuid.UUID, capsys: pytest.CaptureFixture[str]
     ) -> None:
         assert main(["pending"]) == 0
-        assert str(committed_entry) in capsys.readouterr().out
+        assert f"{committed_entry}  pending" in (out := capsys.readouterr().out)
+        assert "0 agent review(s)" in out.split(str(committed_entry))[1].splitlines()[0]
 
     def test_cli_errors_exit_1(
         self, committed_entry: uuid.UUID, capsys: pytest.CaptureFixture[str]

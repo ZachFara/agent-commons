@@ -92,7 +92,7 @@ def reopens(db: psycopg.Connection, entry_id: uuid.UUID) -> list[tuple[str, str]
 
 def searchable(server: FastMCP, word: str) -> bool:
     arguments = {"query": f"{word} broke the build", "task_id": str(uuid.uuid4()), "model": "m"}
-    return bool(call(server, "search", arguments)["data"])
+    return bool(call(server, "commons_search", arguments)["data"])
 
 
 def queued(db: psycopg.Connection) -> set[uuid.UUID]:

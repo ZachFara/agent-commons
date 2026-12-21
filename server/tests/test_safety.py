@@ -56,7 +56,7 @@ def test_proposals_carry_a_risk_report_and_search_labels_risky_entries(
     symptom = db.execute("SELECT symptom FROM entries WHERE id = %s", (entry_id,)).fetchone()
     assert symptom
     found = call(
-        server, "search", {"query": symptom[0], "task_id": str(uuid.uuid4()), "model": "m"}
+        server, "commons_search", {"query": symptom[0], "task_id": str(uuid.uuid4()), "model": "m"}
     )["data"]
     assert "contains: pipe-to-shell; review before running" in found[0]["provenance"]
 
@@ -414,13 +414,13 @@ def test_a_purged_reporters_fixed_entries_leave_search_too(
         "model": "m",
         "environment": {"libraries": {"jinja2": "3.0.3"}},
     }
-    assert [r["entry_id"] for r in call(server, "search", older)["data"]] == [str(fixed)]
+    assert [r["entry_id"] for r in call(server, "commons_search", older)["data"]] == [str(fixed)]
 
     purges.purge(db, "victor", "spam")
-    assert call(server, "search", older)["data"] == []
+    assert call(server, "commons_search", older)["data"] == []
 
     purges.restore(db, "victor")
-    assert [r["entry_id"] for r in call(server, "search", older)["data"]] == [str(fixed)]
+    assert [r["entry_id"] for r in call(server, "commons_search", older)["data"]] == [str(fixed)]
 
 
 def test_restoring_a_purge_rescans_the_entries_it_brings_back(

@@ -4,7 +4,6 @@ import asyncio
 import base64
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
 
 import httpx2
 import psycopg
@@ -29,8 +28,11 @@ def app(db: psycopg.Connection) -> Starlette:
     return hosted.build_hosted_app(test_connection)
 
 
-def mcp_status(app: Starlette, key: str) -> dict[str, Any]:
-    """Call the status tool through the combined app over streamable HTTP, in-process."""
+def mcp_tools(app: Starlette, key: str, path: str = "/mcp", search: str | None = None) -> list[str]:
+    """List the MCP tools at `path` of the combined app over streamable HTTP, in-process.
+
+    With `search`, also call `commons_search` with it as the query.
+    """
 
     def client_factory(
         headers: dict[str, str] | None = None,
@@ -47,15 +49,16 @@ def mcp_status(app: Starlette, key: str) -> dict[str, Any]:
             follow_redirects=follow_redirects,
         )
 
-    async def run() -> dict[str, Any]:
+    async def run() -> list[str]:
         transport = StreamableHttpTransport(
-            "http://testserver/mcp", auth=key, httpx_client_factory=client_factory
+            f"http://testserver{path}", auth=key, httpx_client_factory=client_factory
         )
         with serving_hosted():
             async with app.router.lifespan_context(app), Client(transport) as client:
-                result = await client.call_tool("status", {})
-        assert isinstance(result.structured_content, dict)
-        return result.structured_content
+                names = [tool.name for tool in await client.list_tools()]
+                if search is not None:
+                    await client.call_tool("commons_search", {"query": search})
+                return names
 
     return asyncio.run(run())
 
@@ -64,7 +67,7 @@ def test_mcp_hooks_dashboard_and_health_share_one_app(
     app: Starlette, db: psycopg.Connection
 ) -> None:
     key = create_key(db, "one-process-admin", admin=True)
-    assert "entries_by_status" in mcp_status(app, key)
+    assert mcp_tools(app, key) == ["commons_search", "commons_get"]
 
     client = TestClient(app)
     assert client.get("/health").text == "ok"
@@ -76,10 +79,21 @@ def test_mcp_hooks_dashboard_and_health_share_one_app(
     assert client.get("/queue").status_code == 401
 
 
-def test_mcp_without_a_key_is_rejected(app: Starlette) -> None:
+def test_only_the_capture_endpoint_serves_propose_and_report(
+    app: Starlette, db: psycopg.Connection
+) -> None:
+    """MIT-1023: agents get two tools at /mcp; the capture fork's /capture/mcp adds two."""
+    key = create_key(db, "one-process-agent", admin=False)
+    assert mcp_tools(app, key) == ["commons_search", "commons_get"]
+    captured = mcp_tools(app, key, "/capture/mcp")
+    assert captured == ["propose", "commons_search", "report", "commons_get"]
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/capture/mcp"])
+def test_mcp_without_a_key_is_rejected(app: Starlette, path: str) -> None:
     with TestClient(app) as client:
         response = client.post(
-            "/mcp",
+            path,
             json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
             headers={"accept": "application/json, text/event-stream"},
         )
