@@ -165,6 +165,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
                 )
             ),
         ] = None,
+        model: ModelArg = None,
     ) -> dict[str, Any]:
         request = Report(
             task_id=task_id,
@@ -175,7 +176,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
             applied=None if applied is None else Applied(applied.entry_id, applied.quoted_change),
         )
         with structured_errors(), calling_reporter(), connection() as conn:
-            result = reports.report(conn, request)
+            result = reports.report(conn, request, model)
         return {
             "outcome_id": str(result.outcome_id),
             "outcome": result.record.outcome,
