@@ -314,7 +314,7 @@ class _Run:
     description_words: frozenset[str] = frozenset()
     scopes: tuple[tuple[str, ...], ...] = ()  # keyed hashes of its test targets' ancestors
     setup: str | None = None  # keyed hash of its launchers, assignments and `cd`s, and key
-    program: str | None = None  # keyed hash of a non-test run's program and subcommand
+    target: str | None = None  # keyed hash of a non-test run's key without its options
 
     def attempt(self) -> Attempt:
         """Return the run as the learned matcher reads it."""
@@ -466,7 +466,7 @@ def _run(event: TaskEvent, test: Mapping[str, object]) -> _Run:
         description_words=_ids(event.data.get("description_words")),
         scopes=_scopes(event.data.get("scopes")),
         setup=setup if isinstance(setup := event.data.get("setup"), str) else None,
-        program=program if isinstance(program := event.data.get("program"), str) else None,
+        target=target if isinstance(target := event.data.get("target"), str) else None,
     )
 
 
@@ -613,8 +613,9 @@ def _command_checks(
     A command whose key no failing check has joins, by the first step that finds one: the
     narrower failing runs of its test runner it covers; the failing command the learned
     matcher scores highest, if any clears its threshold; the latest failing non-test command
-    of its program (a variant). Later runs of its key join the same episode without asking
-    again, and the episode is named by the least reliable step that joined a run to it.
+    with its key but for options (a variant). Later runs of its key join the same episode
+    without asking again, and the episode is named by the least reliable step that joined a
+    run to it.
     """
     own: Check = ("command_key", run.key)
     commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
@@ -653,13 +654,11 @@ def _matched(run: _Run, commands: dict[Check, _Episode]) -> list[Check]:
 
 
 def _variant_of(run: _Run, commands: dict[Check, _Episode]) -> list[Check]:
-    """Return the latest failing command of the run's program and subcommand, if it has them."""
+    """Return the latest failing command with the run's target: its key but for options."""
     found = [
         (episode.last.at, check)
         for check, episode in commands.items()
-        if run.program is not None
-        and episode.last is not None
-        and episode.last.program == run.program
+        if run.target is not None and episode.last is not None and episode.last.target == run.target
     ]
     return [max(found)[1]] if found else []
 

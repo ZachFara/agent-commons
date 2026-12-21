@@ -268,7 +268,7 @@ def _beside_command_run(body: Body) -> dict[str, object]:
             msg = f"description_words must be up to {MAX_DESCRIPTION_WORDS} 12-hex-digit hashes."
             raise InvalidInputError(msg)
         fields["description_words"] = words
-    for name in ("setup", "program"):  # MIT-1033
+    for name in ("setup", "target"):  # MIT-1033
         if (value := body.get(f"command_{name}")) is not None:
             if not (isinstance(value, str) and _MATCH_HASH.fullmatch(value)):
                 msg = f"command_{name} must be a 16-hex-digit hash."

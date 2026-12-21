@@ -92,26 +92,26 @@ def command_key(
 def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
     """Return what a retry can change that its key leaves out (MIT-1033).
 
-    That is the main command's launchers and `VAR=value` words, its program as written
-    (`/opt/pg17/bin/pg_restore`), and the `cd`s before it: `BW_SESSION=x bw list items` after
-    `bw list items` is the same check, changed. Callers hash it: assignments can hold secrets.
+    That is the main command's launchers and `VAR=value` words and its program as written
+    (`/opt/pg17/bin/pg_restore`): `BW_SESSION=x bw list items` after `bw list items` is the
+    same check, changed. A `cd` before it is noise (design note section 8). Callers hash it:
+    assignments can hold secrets.
     """
     chosen = _main_command(command, extra_patterns) or []
     launched = list(past_launchers(chosen))
-    prefix = chosen[: len(chosen) - len(launched)] + launched[:1]
-    cds = [" ".join(raw) for _, raw in command_segments(command_tail(command)) if raw[:1] == ["cd"]]
-    return " ".join([*cds, *prefix])
+    return " ".join(chosen[: len(chosen) - len(launched)] + launched[:1])
 
 
-def command_program(key: str) -> str | None:
-    """Return the program and subcommand a key runs, which its changed versions share.
+def command_target(key: str) -> str | None:
+    """Return what a check's changed versions share: its key without options; None if no check.
 
-    None for a script an interpreter runs: its name, not the interpreter, names the work.
+    `curl -sL <url>` changes `curl -s <url>`; `kubectl get svc` is not `kubectl get pods`.
+    shortcut: an option's value stays (`-n prod` and `-n dev` differ), which errs toward two
+    checks.
     """
-    program = next(iter(parse_command(key).programs), None)
-    if program is None or program.name in _INTERPRETERS:
+    if not parse_command(key).programs:
         return None
-    return f"{program.name} {program.subcommand}".strip()
+    return " ".join(word for word in key.split() if not word.startswith("-"))
 
 
 def _main_command(command: str, extra_patterns: Sequence[str]) -> list[str] | None:
@@ -289,8 +289,6 @@ def _package(word: str) -> tuple[str, str] | None:
     return name.lower(), version
 
 
-# A failing `python x.py` and a passing `python y.py` are two scripts, not one command changed.
-_INTERPRETERS = frozenset({"python", "node", "bash", "sh", "zsh", "ruby", "perl", "php", "deno"})
 MAX_SCOPES = 20  # test targets a run sends scopes for
 MAX_SCOPE_DEPTH = 64  # a target's ancestors, both with and without a test selection
 SHORT_HASH = 16  # hex digits of a keyed hash sent for a scope or a command's setup
@@ -299,13 +297,14 @@ SHORT_HASH = 16  # hex digits of a keyed hash sent for a scope or a command's se
 # Test runners whose next word is a subcommand (`npm test`, `cargo test`, `go test`).
 _RUNNER_SUBCOMMANDS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "dotnet", "deno"})
 # Test runner options that take a value; those in _SELECTING choose which tests run.
-# shortcut: excluding options (`--ignore`, `--deselect`) don't narrow a run's scope, since
-# agents exclude what fails for other reasons; send excluded paths if that misleads.
-_TEST_VALUED = frozenset(
-    {"-p", "-c", "-o", "-n", "--rootdir", "--maxfail", "--durations"}
-    | {"--ignore", "--ignore-glob", "--deselect"}
+_TEST_VALUED = frozenset({"-p", "-c", "-o", "-n", "--rootdir", "--maxfail", "--durations"})
+# A run that excludes tests or runs none covers nothing: it may leave out the failing ones.
+# `-k`/`-m` expressions can exclude (`-k "not slow"`), and the key hashes them.
+_COVERS_NOTHING = frozenset(
+    {"--deselect", "--ignore", "--ignore-glob", "--co", "--collect-only", "--setup-plan"}
+    | {"--setup-only", "--fixtures", "--markers", "--listTests", "--list", "-k", "-m"}
 )
-_SELECTING = frozenset({"-k", "-m", "-t"})
+_SELECTING = frozenset({"-t"})
 _SELECTING_FLAGS = frozenset({"--lf", "--last-failed", "--sw", "--stepwise", "--only-changed"})
 _TARGET_PARTS = re.compile(r"/|::")
 
@@ -314,13 +313,17 @@ def target_scopes(key: str) -> list[list[str]]:
     """Return each target of a test command's key with its ancestors, itself last.
 
     Each scope names the runner and the options that select tests, so `pytest tests` covers
-    `pytest tests/test_a.py::test_x` but not `pytest -k slow tests/test_a.py`. A run with no
-    target has one scope, the runner's whole suite; a run that selects tests by option also
-    lists its targets' scopes without the selection, which a run without one covers (MIT-1033).
+    `pytest tests/test_a.py::test_x` but not `jest -t slow tests/a.test.js`. A run that may
+    exclude tests (`--deselect`, `--ignore`, `-k`) or runs none (`--collect-only`) has none.
+    A run with no target has one scope, the runner's whole suite; a run that selects tests by
+    option also lists its targets' scopes without the selection, which a run without one
+    covers (MIT-1033).
     shortcut: targets are path prefixes; `go test ./...` and `cargo test name` filters cover
     only themselves until logs show they matter.
     """
     words = key.split()
+    if any(word.split("=")[0] in _COVERS_NOTHING for word in words):
+        return []
     head = 1 + (words[:1] != [] and words[0] in _RUNNER_SUBCOMMANDS)
     head += head > 1 and words[1:2] == ["run"]  # `npm run test`
     runner, selection, targets = " ".join(words[:head]), [], []

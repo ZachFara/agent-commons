@@ -2,7 +2,7 @@
 
 import pytest
 
-from commons.domain.commands import command_program, command_setup, target_scopes
+from commons.domain.commands import command_setup, command_target, target_scopes
 from commons.domain.shell_changes import UNKNOWN_FILE, env_changes, written_files
 
 HEREDOC_EDIT = "python3 - <<'E'\np='app/money.py'\ns=open(p).read()\nopen(p,'w').write(s)\nE"
@@ -24,7 +24,7 @@ HEREDOC_EDIT = "python3 - <<'E'\np='app/money.py'\ns=open(p).read()\nopen(p,'w')
         ("git apply fix.diff", [UNKNOWN_FILE]),
         ("git checkout -- app/x.py", [UNKNOWN_FILE]),
         ("git restore app/x.py", [UNKNOWN_FILE]),
-        ("git stash", [UNKNOWN_FILE]),
+        ("git checkout main -- app/x.py", [UNKNOWN_FILE]),
         (HEREDOC_EDIT, [UNKNOWN_FILE]),
         ("python -c \"from pathlib import Path; Path('a.py').write_text('x')\"", [UNKNOWN_FILE]),
         ("node -e \"require('fs').writeFileSync('a.js', 'x')\"", [UNKNOWN_FILE]),
@@ -43,7 +43,21 @@ def test_each_bash_edit_form_writes_files(command: str, written: list[str]) -> N
         "cat app/x.py",
         "sed -n 1,20p app/x.py",
         "python3 - <<'E'\nprint(open('app/x.py').read())\nE",
+        "git stash",
         "git stash list",
+        "git checkout main",
+        "git checkout -b fix/x",
+        "git diff --cached",
+        # A check's redirected output is its log, not code.
+        "pytest tests/test_a.py > out.log",
+        "npm run build > build.log 2>&1",
+        "make test 2> err.txt",
+        "echo hi 2> err.txt",
+        "git diff > x.patch",
+        # A write call in a search pattern is a read.
+        "grep -rn '.write_text(' src",
+        "rg 'writeFileSync(' .",
+        "git log -S 'open(path, \"w\")'",
         "git apply --check fix.diff",
         "patch --dry-run -p1 < fix.diff",
         "cp app/x.py /tmp/x.py",
@@ -92,6 +106,8 @@ def test_environment_changes_are_found(command: str) -> None:
         "pip list",
         "npm config get registry",
         "git config --get user.email",
+        "git config user.email",
+        "git config --global core.editor",
         "gcloud auth print-access-token",
         "brew services list",
         "docker ps",
@@ -115,24 +131,41 @@ def test_target_scopes_name_each_target_and_its_ancestors_under_the_runner() -> 
     ]
     assert target_scopes("npm run test") == [["npm run test\0\0"]]
     # A selection narrows the run; its targets' unselected ancestors come first.
-    [selected] = target_scopes("pytest -k slow tests")
+    [selected] = target_scopes("jest -t slow tests")
     assert selected == [
-        "pytest\0\0",
-        "pytest\0\0tests",
-        "pytest\0-k slow\0",
-        "pytest\0-k slow\0tests",
+        "jest\0\0",
+        "jest\0\0tests",
+        "jest\0-t slow\0",
+        "jest\0-t slow\0tests",
     ]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "pytest --deselect tests/test_a.py::test_x tests",
+        "pytest --ignore tests/test_a.py",
+        "pytest --ignore=tests/test_a.py",
+        "pytest -k <str:5f82e06a> tests",
+        "pytest -m <str:5f82e06a>",
+        "pytest --co",
+        "pytest --collect-only tests",
+    ],
+)
+def test_a_run_that_may_exclude_tests_or_runs_none_covers_nothing(key: str) -> None:
+    assert target_scopes(key) == []
 
 
 def test_the_setup_is_what_the_key_leaves_out() -> None:
     assert command_setup("bw list items") == "bw"
     assert command_setup("BW_SESSION=x bw list items 2>&1 | tail") == "BW_SESSION=x bw"
     assert command_setup("/opt/pg17/bin/pg_restore -d app dump") == "/opt/pg17/bin/pg_restore"
-    assert command_setup("cd web && timeout 60 npm run build") == "cd web timeout 60 npm"
+    assert command_setup("cd web && timeout 60 npm run build") == "timeout 60 npm"
+    assert command_setup("cd web && npm run build") == command_setup("npm run build")
 
 
-def test_a_command_program_is_its_program_and_subcommand_never_an_interpreter() -> None:
-    assert command_program("bw list items") == "bw list"
-    assert command_program("pg_restore -d app dump") == "pg_restore"
-    assert command_program("python scripts/a.py") is None
-    assert command_program("grep -n x a.py") is None  # no check
+def test_a_command_target_is_its_key_without_options() -> None:
+    assert command_target("pg_restore --no-owner -d app dump") == "pg_restore app dump"
+    assert command_target("curl -sL https://api.example/a") == "curl https://api.example/a"
+    assert command_target("kubectl get svc") != command_target("kubectl get pods")
+    assert command_target("grep -n x a.py") is None  # no check

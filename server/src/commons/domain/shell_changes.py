@@ -4,18 +4,20 @@ Recoveries count a failure as a new attempt only if something changed since the 
 (design note section 8). Agents often change code from Bash, and often fix things with no
 code change at all, so the hooks read each Bash command for both:
 
-- *Files it writes*: output redirections (`cat > f`, `>> f`), `tee`, `sed -i`, `perl -i`,
-  `cp` and `mv` (their destination), `patch`, `git apply|checkout|restore|stash`, and write
-  calls in inline code (`open(p, "w")`, `.write_text(`, `writeFileSync(`), which a heredoc or
-  `-c` body holds. Writes to `/dev/` and temp directories are not changes to the code.
+- *Files it writes*: a writer's output redirection (`cat > f`, `echo x >> f`; a check's
+  `pytest > out.log` keeps a log, not code), `tee`, `sed -i`, `perl -i`, `cp` and `mv` (their
+  destination), `patch`, `git apply|restore` and `git checkout -- <paths>`, and write calls
+  (`open(p, "w")`, `.write_text(`, `writeFileSync(`) in a heredoc body or an interpreter's
+  `-c`/`-e` code. Writes to `/dev/` and temp directories are not changes to the code.
 - *Environment changes*: package installs and removals, `export`/`unset` and bare
   assignments, config commands, logins, IAM role bindings, service restarts, `chmod`/`chown`.
 """
 
 import re
 from collections.abc import Sequence
+from itertools import pairwise
 
-from commons.domain.retries import past_launchers, program_name, shell_segments
+from commons.domain.retries import heredoc_bodies, past_launchers, program_name, shell_segments
 
 UNKNOWN_FILE = "<bash>"  # a file the command writes whose path is not among its words
 _NOT_CODE = re.compile(r"(?:/private)?/(?:dev|tmp|var/folders)/|\$\{?TMPDIR\b")
@@ -24,8 +26,13 @@ _INLINE_WRITE = re.compile(
     r"""\bopen\([^)\n]*,\s*(?:mode\s*=\s*)?['"][rwxab+t]*[wxa]"""
     r"|\.write_(?:text|bytes)\(|\b(?:writeFileSync|appendFileSync|writeFile|appendFile)\("
 )
-_GIT_WRITES = frozenset({"apply", "checkout", "restore", "stash"})
-_GIT_READ_ONLY = frozenset({"--check", "--stat", "--numstat", "list", "show"})
+_GIT_WRITES = frozenset({"apply", "checkout", "restore"})
+_GIT_READ_ONLY = frozenset({"--check", "--stat", "--numstat", "--cached", "--staged"})
+# Commands whose redirected output is content written on purpose, not a check's log.
+_WRITERS = frozenset({"echo", "printf", "cat", ":", "true", "envsubst", "base64"}) | frozenset(
+    {"sed", "awk", "sort", "uniq", "cut", "tr", "head", "tail", "jq"}
+)
+_INLINE_CODE = frozenset({"-c", "-e", "--eval"})  # the option before an interpreter's code
 
 # Program -> subcommands that install, remove or upgrade packages.
 _PACKAGES = {
@@ -74,6 +81,7 @@ _CHANGES = {
     "brew": {"services": "start stop restart"},
     "launchctl": {"load": "", "unload": "", "kickstart": ""},
 }
+_GIT_CONFIG_WRITES = frozenset({"--unset", "--unset-all", "--add", "--replace-all"})
 _ALWAYS = frozenset({"export", "unset", "chmod", "chown", "chgrp"})
 _READ_ONLY = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
@@ -83,12 +91,18 @@ _ROLE_BINDING = re.compile(r"(?:add|remove)-iam-policy-binding")
 
 def written_files(command: str) -> list[str]:
     """Return the files the command writes, `UNKNOWN_FILE` for each it names no path for."""
-    found = [UNKNOWN_FILE] if _INLINE_WRITE.search(command) else []
+    code = heredoc_bodies(command)
+    found: list[str] = []
     for _, raw, targets in shell_segments(command):
-        found += targets
         words = list(past_launchers(raw))
+        program = program_name(words[0]) if words else ""
+        if not words or program in _WRITERS:
+            found += targets
         if words:
-            found += _writes(program_name(words[0]), words[1:])
+            found += _writes(program, words[1:])
+            code += [after for before, after in pairwise(words) if before in _INLINE_CODE]
+    if any(_INLINE_WRITE.search(text) for text in code):
+        found.append(UNKNOWN_FILE)
     return [path for path in found if path and not _NOT_CODE.match(path)]
 
 
@@ -104,7 +118,8 @@ def _writes(program: str, arguments: list[str]) -> list[str]:
         "patch": "--dry-run" not in arguments,
         "git": arguments[:1] != []
         and arguments[0] in _GIT_WRITES
-        and not _GIT_READ_ONLY & set(arguments),
+        and not _GIT_READ_ONLY & set(arguments)
+        and (arguments[0] != "checkout" or "--" in arguments),  # not a branch switch
     }
     return [UNKNOWN_FILE] if unknown.get(program) else []
 
@@ -127,6 +142,8 @@ def _changes_environment(words: Sequence[str]) -> bool:
     if program in _ALWAYS or (program == "gcloud" and _ROLE_BINDING.search(" ".join(rest))):
         return True
     subcommand = rest[0] if rest else ""
+    if (program, subcommand) == ("git", "config") and not _GIT_CONFIG_WRITES & set(rest):
+        return len([word for word in rest[1:] if not word.startswith("-")]) > 1  # key and value
     then = _CHANGES.get(program, {}).get(subcommand)
     changes = subcommand in _PACKAGES.get(program, ()) or (
         then is not None and (not then or (rest[1:2] != [] and rest[1] in then.split()))

@@ -383,6 +383,41 @@ def run_bash_only(backend: HookBackend, steps: list[tuple[str, int]]) -> uuid.UU
     return task_id
 
 
+# Reruns that look changed but are not, and other checks that only share a program.
+NOT_RECOVERIES: dict[str, list[tuple[str, int]]] = {
+    "curl-other-urls": [("curl -s https://a.example/x", 1), ("curl -s https://a.example/y", 0)],
+    "kubectl-other-resources": [
+        ("kubectl get deploy web", 1),
+        ("kubectl get pods", 1),
+        ("kubectl get svc", 0),
+    ],
+    "gh-other-prs": [("gh pr view 12", 1), ("gh pr view 13", 1), ("gh pr view 14", 0)],
+    "log-redirect": [("npm run build", 1), ("npm run build > build.log 2>&1", 0)],
+    "cd-prefix": [("npm run build", 1), ("cd web && npm run build", 0)],
+    "grep-for-a-write": [
+        ("npm run build", 1),
+        ("grep -rn '.write_text(' src", 0),
+        ("npm run build", 0),
+    ],
+    "git-config-read": [("npm run build", 1), ("git config user.email", 0), ("npm run build", 0)],
+    "git-branch-switch": [("npm run build", 1), ("git checkout main", 0), ("npm run build", 0)],
+}
+
+
+@pytest.mark.parametrize("name", sorted(NOT_RECOVERIES))
+def test_unchanged_reruns_and_other_targets_are_no_recovery(
+    name: str,
+    local: LocalBackend,
+    db: psycopg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COMMONS_CONFIG", str(tmp_path / "config.json"))
+    configure(tmp_path, capture={"min_failures": 1})
+    found = recoveries(db, run_bash_only(local, NOT_RECOVERIES[name]))
+    assert [row[3] for row in found] in ([], [True])  # none, or a flaky check
+
+
 @pytest.mark.parametrize("name", sorted(BASH_ONLY))
 def test_bash_only_recoveries_each_behind_its_switch(
     name: str,
@@ -420,7 +455,7 @@ def test_bash_changes_cross_to_a_hosted_server_as_hashes(
     assert any(body.get("file_change_tool") == "Bash" for body in uses)
     assert any(body.get("env_change") for body in uses)
     assert all("tool" not in (body["file_change"] or {}) for body in uses)
-    assert all({"setup", "program", "scopes"}.isdisjoint(body["command_run"]) for body in uses)
+    assert all({"setup", "target", "scopes"}.isdisjoint(body["command_run"]) for body in uses)
     rows = db.execute(
         "SELECT data FROM task_events WHERE task_id = ANY(%s)", (list(tasks.values()),)
     )

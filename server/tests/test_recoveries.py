@@ -374,6 +374,12 @@ def test_a_quiet_passing_run_passes_the_failing_test_ids_it_covers() -> None:
     assert found_by(task) == [("test_id", 2, False)]
     assert found_by(task, steps_off("covering_runs")) == []
 
+    # `--deselect`, `--ignore`, `-k` and `--collect-only` runs have no scopes: they pass nothing.
+    excluding = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ()), matching=NARROW)
+    excluding.edit().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ()), matching=NARROW)
+    excluding.edit().run("pytest --deselect x tests", 0, matching={"scopes": []})
+    assert found_by(excluding) == []
+
 
 BW = "bw list items"
 
@@ -383,15 +389,15 @@ def test_a_changed_version_of_a_failing_command_is_a_changed_attempt() -> None:
     one = CaptureConfig(min_failures=1)
     task = (
         Task()
-        .run(BW, 1, matching={"setup": "s1", "program": "bw"})
-        .run(BW, 0, matching={"setup": "s2", "program": "bw"})
+        .run(BW, 1, matching={"setup": "s1", "target": "bw"})
+        .run(BW, 0, matching={"setup": "s2", "target": "bw"})
     )
     assert found_by(task, one) == [("command_key", 1, False)]
     off = CaptureConfig(min_failures=1, matching=steps_off("command_variants").matching)
     assert found_by(task, off) == [("command_key", 1, True)]
 
-    other_args = Task().run("curl -s api/a", 1, matching={"setup": "s1", "program": "curl"})
-    other_args.run("curl -sL api/a", 0, matching={"setup": "s2", "program": "curl"})
+    other_args = Task().run("curl -s api/a", 1, matching={"setup": "s1", "target": "curl"})
+    other_args.run("curl -sL api/a", 0, matching={"setup": "s2", "target": "curl"})
     assert found_by(other_args, one) == [("command_variant", 1, False)]
     assert found_by(other_args, off) == []
 

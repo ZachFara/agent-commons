@@ -26,8 +26,8 @@ from commons.domain.commands import (
     MAX_SCOPES,
     SHORT_HASH,
     command_key,
-    command_program,
     command_setup,
+    command_target,
     cut_words,
     target_scopes,
 )
@@ -249,7 +249,7 @@ _BESIDE_COMMAND_RUN = {
     "description_words": "description_words",
     "scopes": "command_scopes",
     "setup": "command_setup",
-    "program": "command_program",
+    "target": "command_target",
 }
 
 
@@ -802,7 +802,7 @@ def _matching_hashes(
 ) -> dict[str, object]:
     """Return what covering runs and changed retries are matched by (MIT-1033).
 
-    The command's setup, a non-test command's program and a test run's scopes, as keyed hashes
+    The command's setup, a non-test command's target and a test run's scopes, as keyed hashes
     in every privacy mode.
     """
 
@@ -810,10 +810,10 @@ def _matching_hashes(
         return keyed_hash(text, secret)[:SHORT_HASH]
 
     fields: dict[str, object] = {"setup": hashed(f"{command_setup(command, runners)}\n{key}")}
-    # A changed version of a failing command joins it by program; a fix (`npm install`) never.
-    program = None if is_test or env_changes(command) else command_program(key)
-    if program is not None:
-        fields["program"] = hashed(program)
+    # A changed version of a failing command joins it by its target; a fix (`npm install`) never.
+    target = None if is_test or env_changes(command) else command_target(key)
+    if target is not None:
+        fields["target"] = hashed(target)
     if is_test:
         fields["scopes"] = [[hashed(s) for s in scope] for scope in target_scopes(key)[:MAX_SCOPES]]
     return fields
