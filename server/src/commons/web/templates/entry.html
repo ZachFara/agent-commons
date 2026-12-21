@@ -26,6 +26,11 @@
     <dt>domains</dt><dd>{{ e.domains | join(", ") }}</dd>
     <dt>redacted</dt><dd>{% for f in e.redaction_report.findings %}<span class="badge warn">{{ f.count }} {{ f.kind | replace("_", " ") }} in {{ f.field }}</span> {% else %}nothing{% endfor %}</dd>
     <dt>risks</dt><dd>{% for f in e.risk_report.findings %}<span class="badge bad">{{ f.kind | replace("_", " ") }} in {{ f.field }}{% if f.count > 1 %} ×{{ f.count }}{% endif %}</span> {% else %}{{ "none found" if e.risk_report.scanned else "not scanned (proposed before risk scanning)" }}{% endfor %}</dd>
+    {% if e.risk_score is not none %}<dt>scores</dt><dd>risk {{ e.risk_score }} · prompt injection {{ e.prompt_injection_score }}{% if e.injection_check %} <span class="muted">({{ e.injection_check.detector }} v{{ e.injection_check.version }})</span>{% endif %}</dd>{% endif %}
+    {% if e.verification %}<dt>verified by</dt><dd class="mono">{{ e.verification }}</dd>{% endif %}
+    {% if e.applies_to_versions %}<dt>applies to</dt><dd class="mono">{{ e.applies_to_versions }}</dd>{% endif %}
+    {% if e.author_agent %}<dt>written by</dt><dd class="mono">{{ e.author_agent | tojson }}</dd>{% endif %}
+    {% if e.content_hash %}<dt>content hash</dt><dd class="mono">{{ e.content_hash[:12] }}</dd>{% endif %}
   </dl>
   {% if not e.human_reviewed and e.status != "retired" %}
   <form class="review" method="post" action="/entries/{{ e.id }}/review">

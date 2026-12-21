@@ -194,7 +194,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             require_review_scope()
-            result = reviews.review(conn, request)
+            result = reviews.review(conn, request, prompt=version)
         return _review_json(entry_id, result)
 
     def reject(
@@ -206,7 +206,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         request = ReviewRequest(entry_id=entry_id, decision="reject", reason=reason, source="agent")
         with structured_errors(), calling_reporter(), connection() as conn:
             require_review_scope()
-            result = reviews.review(conn, request)
+            result = reviews.review(conn, request, prompt=version)
         return _review_json(entry_id, result)
 
     def pending() -> dict[str, Any]:

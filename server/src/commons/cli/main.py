@@ -336,7 +336,8 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     revoke.add_argument("--reason", help="Why (required with --purge).")
     revoke.add_argument("--by", help="Who is acting (your pseudonym; needed for --purge).")
     backfill = actions.add_parser(
-        "backfill-anchors", help="Derive anchors and error signatures for stored entries."
+        "backfill-anchors",
+        help="Derive anchors, error signatures and applies-to versions for stored entries.",
     )
     backfill.add_argument("--apply", action="store_true", help="Store them (default: dry run).")
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
@@ -500,9 +501,15 @@ def _backfill_anchors(args: argparse.Namespace) -> int:
     with connect() as conn:
         changed = anchors.backfill(conn, apply=apply)
     for found in changed:
+        before, after = found.before, found.after
+        versions = (
+            f"  applies to {before.applies_to} -> {after.applies_to}"
+            if before.applies_to != after.applies_to
+            else ""
+        )
         sys.stdout.write(
-            f"{found.entry_id}  signature {found.before.signature} -> {found.after.signature}  "
-            f"anchors {len(found.before.anchors)} -> {len(found.after.anchors)}\n"
+            f"{found.entry_id}  signature {before.signature} -> {after.signature}  "
+            f"anchors {len(before.anchors)} -> {len(after.anchors)}{versions}\n"
         )
     done = "backfilled" if apply else "would change; nothing written (use --apply)"
     sys.stdout.write(f"{len(changed)} entr(ies) {done}\n")

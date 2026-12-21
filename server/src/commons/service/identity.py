@@ -16,6 +16,7 @@ from uuid import UUID
 
 from commons.domain.errors import NotInitializedError, NotPermittedError
 from commons.domain.injection import InjectionConfig, injection_config
+from commons.domain.models import Agent
 from commons.domain.recoveries import CaptureConfig, capture_config
 from commons.domain.replay import ReplayConfig, replay_config
 from commons.domain.reporters import PrivacyDefault, validate_pseudonym
@@ -30,6 +31,8 @@ _HOSTED: ContextVar[bool] = ContextVar("commons_hosted", default=False)
 _REQUEST_REPORTER: ContextVar[UUID | None] = ContextVar("commons_request_reporter", default=None)
 _REQUEST_TEST: ContextVar[bool] = ContextVar("commons_request_test", default=False)
 _REQUEST_KEY: ContextVar[UUID | None] = ContextVar("commons_request_key", default=None)
+# The MCP client calling this request, as it named itself (note §17's harness).
+_REQUEST_AGENT: ContextVar[Agent | None] = ContextVar("commons_request_agent", default=None)
 
 
 @contextmanager
@@ -64,6 +67,21 @@ def acting_as(
         _REQUEST_KEY.reset(key_token)
         _REQUEST_TEST.reset(test_token)
         _REQUEST_REPORTER.reset(token)
+
+
+@contextmanager
+def calling_agent(agent: Agent) -> Iterator[None]:
+    """Attribute what the block writes to this agent (one MCP tool call)."""
+    token = _REQUEST_AGENT.set(agent)
+    try:
+        yield
+    finally:
+        _REQUEST_AGENT.reset(token)
+
+
+def current_agent() -> Agent:
+    """Return the calling agent, or an unknown one outside an MCP tool call."""
+    return _REQUEST_AGENT.get() or Agent()
 
 
 def current_key() -> UUID | None:

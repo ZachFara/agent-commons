@@ -204,6 +204,8 @@ def test_an_injection_logs_one_retrieval_per_entry(
     [(logged, path, injected, tokens, kind)] = rows(db, task_id)
     assert (logged, path, injected, kind) == (entry_id, "failure", True, "injection")
     assert tokens == round(len(shown.text) / 4)
+    agent = db.execute("SELECT using_agent FROM retrievals WHERE task_id = %s", (task_id,))
+    assert agent.fetchall() == [({"harness": "claude-code"},)]  # pushes come from its hooks
 
 
 @pytest.mark.parametrize(("mode", "kept"), [("entry", False), ("full_trace", True)])

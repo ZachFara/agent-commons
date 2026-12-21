@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from psycopg.rows import class_row
+from psycopg.types.json import Jsonb
 
 from commons.domain.entries import EntryStatus
 from commons.domain.reviews import PendingEntry, ReviewDecision, ReviewRequest, ReviewSource
@@ -41,12 +42,29 @@ def locked_entry_status(conn: Connection, entry_id: UUID) -> EntryStatus | None:
     return status
 
 
-def add_review(conn: Connection, request: ReviewRequest, reviewed_by: UUID) -> None:
-    """Record a review. clock_timestamp() keeps reviews in one transaction ordered."""
+def add_review(
+    conn: Connection,
+    request: ReviewRequest,
+    reviewed_by: UUID,
+    served: tuple[dict[str, object] | None, UUID | None] = (None, None),
+) -> None:
+    """Record a review. clock_timestamp() keeps reviews in one transaction ordered.
+
+    `served` is an agent review's agent and the prompt version it was served (note §17).
+    """
+    agent, prompt_version_id = served
     conn.execute(
-        "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, clock_timestamp())",
-        (request.entry_id, reviewed_by, request.decision, request.reason, request.source),
+        "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source, agent, "
+        "prompt_version_id, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
+        (
+            request.entry_id,
+            reviewed_by,
+            request.decision,
+            request.reason,
+            request.source,
+            None if agent is None else Jsonb(agent),
+            prompt_version_id,
+        ),
     )
 
 
