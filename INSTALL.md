@@ -164,18 +164,20 @@ when the agent described both with the same words; set it to false to compare se
 that step.
 `commons status` and the dashboard's Overview show the counts.
 
-With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
-copy of the session is resumed in the background (`claude -p --resume <session>
---fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
-proposes it if so. It can call only Commons' search, propose and report (no other tool, MCP server, or rule
-from your settings files), and it goes through review like any proposal. It costs a session
-turn per fork, about the session's size in input tokens. Turn it on in the same object:
+A recovery is then captured by a fork (on by default, with a local or a hosted store): at
+Stop, a copy of the session is resumed in the background on this machine (`claude -p --resume
+<session> --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons,
+and proposes it if so. It can call only Commons' search, propose and report on your store (no
+other tool, MCP server, or rule from your settings files), and it goes through review like any
+proposal. With a hosted store it proposes through the server's `/mcp` with your key, which it
+reads from a file only you can read. It costs a session turn per fork, about the session's size
+in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same object:
 
 ```json
 "capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
 ```
 
-`max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
+`max_forks_per_day` (1 to 100) caps your forks in any 24 hours, `min_attempts` (1 to 20) is the
 fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
 own). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.

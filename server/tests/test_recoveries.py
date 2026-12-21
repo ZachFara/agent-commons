@@ -246,8 +246,8 @@ def test_capture_config_reads_the_config_section() -> None:
     bad: object
     off = capture_config({"match_description": False})
     assert off == CaptureConfig(match_description=False)
-    assert off.detection()["match_description"] is False  # a hosted server detects the same way
-    assert "match_description" not in CaptureConfig().detection()
+    assert off.shared()["match_description"] is False  # a hosted server detects the same way
+    assert "match_description" not in CaptureConfig().shared()
     for bad in (
         {"min_failures": 0},
         {"window_minutes": True},
