@@ -24,12 +24,11 @@ def outcome(
     used: str | None = "yes",
     source: str | None = "hook",
 ) -> None:
-    factories.outcome(db, entry_id, reporter, result)
+    outcome_id = factories.outcome(db, entry_id, reporter, result)
     evidence = {"outcome_source": source} if source else {}
     db.execute(
-        "UPDATE outcomes SET used = %s, evidence = %s WHERE retrieval_id IN "
-        "(SELECT id FROM retrievals WHERE entry_id = %s) AND evidence = '{}'",
-        (used, Jsonb(evidence), entry_id),
+        "UPDATE outcomes SET used = %s, evidence = %s WHERE id = %s",
+        (used, Jsonb(evidence), outcome_id),
     )
 
 
@@ -55,7 +54,8 @@ def test_rank_snapshots_approved_entries(db: psycopg.Connection, reporter: uuid.
     good_score, good_count, good_used, good_success = snapshot(db, good) or ()
     assert good_score == pytest.approx(3 / 4)
     assert (good_count, good_used, good_success) == (3, pytest.approx(2 / 3), 1.0)
-    assert snapshot(db, bad) == (pytest.approx(1 / 2.5), 1, 1.0, 0.0)
+    # Only the agent said it failed: that credits nothing, so the entry keeps its prior.
+    assert snapshot(db, bad) == (0.5, 1, 1.0, None)
     assert snapshot(db, quiet) == (0.5, 0, None, None)
     assert snapshot(db, pending) is None
 

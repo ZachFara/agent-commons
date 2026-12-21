@@ -95,8 +95,8 @@ build and before an edit to a file an entry names, when nothing has failed yet, 
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `holdout_rate` is the share of pushes withheld at random, so Commons can
-tell whether its entries help (0.10 to 0.20, or 0 to turn it off, which `commons status`
-flags). `commons inject <path> "<error text>"` shows what a path would push, without logging
+tell whether its entries help (0.10 to 0.20; it is never off: outside eval and test sessions,
+which set `COMMONS_EVAL_HOLDOUT_OFF=1`, a 0 runs at the default 0.15 and `commons status` says so). `commons inject <path> "<error text>"` shows what a path would push, without logging
 anything or applying the holdout. On a hosted server these settings can only tighten the defaults above (turn a
 path off, raise a `min_score`, lower the budget, raise `holdout_rate`), never loosen them, and every push counts
 against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the

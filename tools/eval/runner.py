@@ -42,6 +42,7 @@ from commons.privacy.secrets import redact
 from commons.service import agent_text, capture
 from commons.service.hook_client import LocalBackend
 from commons.service.hook_install import commons_executable, commons_hooks
+from commons.service.identity import EVAL_HOLDOUT_OFF
 from commons.store.migrate import apply_migrations
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
@@ -530,6 +531,7 @@ def session_files(
         "PYTHONPATH": str(workdir / SITE_DIR),
         "NODE_PATH": str(workdir / SITE_DIR),
         VARIANT_KEY: variant,  # read by the MCP server and the hooks alike
+        EVAL_HOLDOUT_OFF: "1",  # a variant may turn the holdout off; production never can
     }
     # Eval sessions run on the owner's Claude subscription login, never an API key (billed).
     env.pop("ANTHROPIC_API_KEY", None)

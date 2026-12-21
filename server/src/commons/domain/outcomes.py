@@ -156,10 +156,12 @@ def merge_observation(existing: OutcomeRecord | None, run: ObservedRun | None) -
 
 @dataclass(frozen=True)
 class OutcomeSample:
-    """One credited verdict on a used entry, with what its weight depends on."""
+    """One credited verdict on an entry, with what its weight depends on.
+
+    Credited verdicts never rest on what an agent says (0063), so none is discounted by its
+    reporter's reliability.
+    """
 
     success: bool
-    use: float  # the verdict's diff_match: 1 for used yes, 0.5 for partial
-    observed: bool  # set by a hook rather than the agent
-    reporter_reliability: float | None
+    use: float  # the diff check's diff_match (1 yes, 0.5 partial); 1 if it found none
     age_days: float

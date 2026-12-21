@@ -530,7 +530,8 @@ def _inject(conn: Connection, body: Body) -> Body:
     check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
     # The client's settings may only tighten the server's limits, never loosen them.
-    config = stricter(injection_config(body.get("injection")), _HOSTED_LIMITS)
+    # A client's 0 (an eval session) is parsed, then raised to the server's rate by stricter.
+    config = stricter(injection_config(body.get("injection"), holdout_off=True), _HOSTED_LIMITS)
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
         injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
