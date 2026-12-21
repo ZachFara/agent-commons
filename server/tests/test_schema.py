@@ -182,6 +182,7 @@ TABLES = {
         "tokens_out",
         "wall_clock_seconds",
         "excluded",
+        "reported_by_model",
     },
     "attribution_verdicts": {
         "retrieval_id",

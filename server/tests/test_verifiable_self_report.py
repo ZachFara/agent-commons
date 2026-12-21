@@ -108,7 +108,7 @@ class Hosted:
         applied = Applied(entry_id or self.entry_id, quote)
         request = Report(self.task_id, self.entry_id, "Applied it.", outcome, None, applied)
         with acting_as(self.reporter):
-            reports.report(self.db, request)
+            reports.report(self.db, request, None)
 
     def verdict(self) -> tuple[Any, ...] | None:
         return self.db.execute(
@@ -216,7 +216,7 @@ def test_the_agents_own_outcome_is_not_a_check(hosted: Hosted) -> None:
 def test_a_report_without_a_claim_writes_no_verdict(hosted: Hosted) -> None:
     request = Report(hosted.task_id, hosted.entry_id, "Helped.", "tests_passed", None)
     with acting_as(hosted.reporter):
-        reports.report(hosted.db, request)
+        reports.report(hosted.db, request, None)
     hosted.stop()
     assert hosted.verdict() is None
 

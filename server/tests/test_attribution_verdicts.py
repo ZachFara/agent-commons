@@ -235,7 +235,7 @@ def test_a_report_adds_an_uncredited_self_report_beside_the_diff_check(
     row = db.execute("SELECT task_id FROM retrievals WHERE entry_id = %s", (entry_id,)).fetchone()
     assert row
     with acting_as(reporter):
-        report(db, Report(row[0], entry_id, "made it worse", "tests_failed", None))
+        report(db, Report(row[0], entry_id, "made it worse", "tests_failed", None), None)
 
     assert verdicts(db, outcome_id) == {
         "diff_check": ("harmful", 1.0, False, True),

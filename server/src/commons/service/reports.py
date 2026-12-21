@@ -4,7 +4,7 @@ from uuid import UUID
 from commons.domain.errors import NotFoundError
 from commons.domain.outcomes import OutcomeRecord, Report, merge_report, validate_report
 from commons.privacy.redaction import scrub, scrub_json
-from commons.service.identity import current_reporter
+from commons.service.identity import current_model, current_reporter
 from commons.service.rates import limit
 from commons.store.connection import Connection
 from commons.store.outcomes import locked_outcome, save_outcome, task_retrieval
@@ -18,8 +18,8 @@ class ReportResult:
     record: OutcomeRecord
 
 
-def report(conn: Connection, request: Report) -> ReportResult:
-    """Store the agent's report on an entry it retrieved in this task."""
+def report(conn: Connection, request: Report, model: str | None) -> ReportResult:
+    """Store the agent's report on an entry it retrieved in this task, and the reporting model."""
     validate_report(request)
     request = replace(
         request,
@@ -37,5 +37,5 @@ def report(conn: Connection, request: Report) -> ReportResult:
             msg = "That entry was not retrieved by you in this task; report only on search results."
             raise NotFoundError(msg)
         record = merge_report(locked_outcome(conn, retrieval_id), request)
-        outcome_id = save_outcome(conn, retrieval_id, record)
+        outcome_id = save_outcome(conn, retrieval_id, record, current_model(conn, model))
     return ReportResult(outcome_id=outcome_id, record=record)

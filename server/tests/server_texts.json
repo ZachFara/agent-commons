@@ -33,7 +33,8 @@
       "agent_assessment": "Your honest judgement: did the entry help, and why?",
       "outcome": "What happened, if you know. Observed outcomes from hooks win.",
       "evidence": "Optional supporting facts, e.g. the test command and its result.",
-      "applied": "Optional, if you applied the entry: its id and a line you changed, checked against what you edited and ran."
+      "applied": "Optional, if you applied the entry: its id and a line you changed, checked against what you edited and ran.",
+      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown."
     }
   },
   "tool/approve": {
