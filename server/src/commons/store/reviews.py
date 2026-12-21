@@ -32,6 +32,10 @@ ORDER BY d.difficulty DESC NULLS LAST, e.created_at, e.id LIMIT %s
 # Hardest error signature first (MIT-964), then oldest; entries with no ranked signature last.
 
 
+# An agent review's (agent, model id, prompt version id, rubric score).
+AgentServed = tuple[dict[str, object] | None, UUID | None, UUID | None, float | None]
+
+
 def locked_entry_status(conn: Connection, entry_id: UUID) -> EntryStatus | None:
     """Return the entry's status, locking the row, or None if it doesn't exist."""
     row = conn.execute("SELECT status FROM entries WHERE id = %s FOR UPDATE", (entry_id,))
@@ -46,17 +50,18 @@ def add_review(
     conn: Connection,
     request: ReviewRequest,
     reviewed_by: UUID,
-    served: tuple[dict[str, object] | None, UUID | None, UUID | None] = (None, None, None),
+    served: AgentServed = (None, None, None, None),
 ) -> None:
     """Record a review. clock_timestamp() keeps reviews in one transaction ordered.
 
-    `served` is an agent review's agent, model and the prompt version it was served (note §17).
+    `served` is an agent review's agent, model, the prompt version it was served and its
+    rubric score (note §17).
     """
-    agent, model_id, prompt_version_id = served
+    agent, model_id, prompt_version_id, score = served
     conn.execute(
         "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source, agent, model_id, "
-        "prompt_version_id, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
+        "prompt_version_id, score, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
         (
             request.entry_id,
             reviewed_by,
@@ -66,6 +71,7 @@ def add_review(
             None if agent is None else Jsonb(agent),
             model_id,
             prompt_version_id,
+            score,
         ),
     )
 

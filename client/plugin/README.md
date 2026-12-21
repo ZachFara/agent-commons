@@ -8,3 +8,7 @@ hooks and the MCP server as before.
 
 To try it: `claude --plugin-dir client/plugin` after `commons join`. The MCP server still needs the
 `claude mcp add` line from the invite, because its key is personal.
+
+The skill, subagent and command texts are copies of `server/src/commons/prompts/plugin/`, where
+every prompt lives with its version ID (`versions.json`). Edit them there and copy them here;
+`test_text_surfaces.py` fails while the two differ.

@@ -128,6 +128,7 @@ TABLES = {
         "agent",
         "model_id",
         "prompt_version_id",
+        "score",
     },
     "retrievals": {
         "entry_id",

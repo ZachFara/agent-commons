@@ -1,0 +1,5 @@
+# Counterfactual replay (attribution model D): the one line both arms resume with. Versioned
+# by the verdict's model_version (`domain/replay.py` REPLAY_VERSION), bumped with this text.
+# Registry: docs/text-surfaces.md. Version IDs: versions.json.
+
+prompt = 'Continue the task you were working on.'
