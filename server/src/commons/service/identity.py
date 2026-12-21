@@ -1,7 +1,8 @@
 """Local identity: which reporter this machine acts as.
 
-`commons init` writes the pseudonym to a small JSON config; the MCP server reads it to know
-who is calling in local mode. Hosted mode identifies reporters by API key instead.
+`commons init` writes the pseudonym (by default a random anonymous ID) to a small JSON
+config; the MCP server reads it to know who is calling in local mode. Hosted mode identifies
+reporters by API key instead.
 """
 
 import json
@@ -18,7 +19,7 @@ from commons.domain.errors import NotInitializedError, NotPermittedError
 from commons.domain.injection import InjectionConfig, injection_config
 from commons.domain.recoveries import CaptureConfig, capture_config
 from commons.domain.replay import ReplayConfig, replay_config
-from commons.domain.reporters import PrivacyDefault, validate_pseudonym
+from commons.domain.reporters import PrivacyDefault, anonymous_id, validate_pseudonym
 from commons.privacy.redaction import scrub
 from commons.store.connection import Connection, database_label
 from commons.store.models import model_id
@@ -83,6 +84,7 @@ class InitResult:
     """What `init` did, for the CLI to report."""
 
     reporter_id: UUID
+    pseudonym: str
     config_path: Path
 
 
@@ -94,14 +96,28 @@ def config_path() -> Path:
     return Path(base) / "agent-commons" / "config.json"
 
 
-def init_reporter(conn: Connection, pseudonym: str, privacy_default: PrivacyDefault) -> InitResult:
-    """Create or reuse the reporter and record it as this machine's identity."""
+def init_reporter(
+    conn: Connection, pseudonym: str | None, privacy_default: PrivacyDefault
+) -> InitResult:
+    """Create or reuse the reporter and record it as this machine's identity.
+
+    Without a pseudonym, keep this machine's existing one, else mint a random anonymous ID.
+    """
+    pseudonym = pseudonym or _saved_pseudonym() or anonymous_id()
     validate_pseudonym(pseudonym)
     reporter_id = upsert_reporter(conn, pseudonym, privacy_default)
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"pseudonym": pseudonym}, indent=2) + "\n", encoding="utf-8")
-    return InitResult(reporter_id=reporter_id, config_path=path)
+    return InitResult(reporter_id=reporter_id, pseudonym=pseudonym, config_path=path)
+
+
+def _saved_pseudonym() -> str | None:
+    try:
+        saved = read_config().get("pseudonym")
+    except NotInitializedError:
+        return None
+    return saved if isinstance(saved, str) else None
 
 
 def read_config() -> dict[str, object]:
@@ -110,10 +126,10 @@ def read_config() -> dict[str, object]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError) as error:
-        msg = f"No reporter identity at {path}. Run `commons init --pseudonym <handle>`."
+        msg = f"No reporter identity at {path}. Run `commons init`."
         raise NotInitializedError(msg) from error
     if not isinstance(config, dict):
-        msg = f"No reporter identity at {path}. Run `commons init --pseudonym <handle>`."
+        msg = f"No reporter identity at {path}. Run `commons init`."
         raise NotInitializedError(msg)
     return config
 

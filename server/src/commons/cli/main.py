@@ -33,7 +33,7 @@ from commons.domain.holdout import Comparison
 from commons.domain.injection import HOLDOUT_RATE, PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.outcomes import DECISIVE_RESULTS
-from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
+from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault, anonymous_id
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
@@ -101,7 +101,10 @@ def _migrate(_args: argparse.Namespace) -> int:
 
 
 def _init_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--pseudonym", required=True, help="Handle to report under. No email.")
+    parser.add_argument(
+        "--pseudonym",
+        help="Handle to report under, no email. Default: this machine's, else a random ID.",
+    )
     parser.add_argument(
         "--privacy",
         choices=PRIVACY_DEFAULTS,
@@ -111,13 +114,12 @@ def _init_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _init(args: argparse.Namespace) -> int:
-    pseudonym: str = args.pseudonym
     privacy = cast("PrivacyDefault", args.privacy)
     with connect() as conn:
-        result = init_reporter(conn, pseudonym, privacy)
+        result = init_reporter(conn, args.pseudonym, privacy)
         added = seeds.load_seeds(conn)
     sys.stdout.write(
-        f"reporter {pseudonym} ready (privacy default: {privacy}); "
+        f"reporter {result.pseudonym} ready (privacy default: {privacy}); "
         f"identity written to {result.config_path}\n"
     )
     if added:
@@ -321,7 +323,9 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     create.add_argument("pseudonym", help="Reporter to mint a key for (created if new).")
     create.add_argument("--admin", action="store_true", help="An admin key (dashboard).")
     invite = actions.add_parser("invite", help="Mint an agent key and print an invite.")
-    invite.add_argument("pseudonym", help="Friend to invite (created if new).")
+    invite.add_argument(
+        "pseudonym", nargs="?", help="Friend to invite (created if new). Default: a random ID."
+    )
     invite.add_argument("--server", help="Server URL your friend will connect to.")
     key = actions.add_parser("key", help="Manage keys: create, list, rotate, revoke.")
     _key_arguments(key)
@@ -428,7 +432,7 @@ def _admin(args: argparse.Namespace) -> int:
     }
     if action in delegated:
         return delegated[action](args)
-    pseudonym: str = args.pseudonym
+    pseudonym: str = args.pseudonym or anonymous_id()  # only invite may leave it out
     if action == "invite" and not args.server:
         msg = "invite needs --server, the URL your friend will connect to."
         raise InvalidInputError(msg)

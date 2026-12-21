@@ -152,6 +152,8 @@ def session_context(monkeypatch: pytest.MonkeyPatch, variant: str) -> str:
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     monkeypatch.setattr("sys.stdout", stdout)
     assert main(["hook", "session-start"]) == 0
+    if not stdout.getvalue():  # the baseline shows nothing without a dependency index
+        return ""
     context: str = json.loads(stdout.getvalue())["hookSpecificOutput"]["additionalContext"]
     return context
 
@@ -161,7 +163,7 @@ def session_context(monkeypatch: pytest.MonkeyPatch, variant: str) -> str:
     ("setup", "store"),
     [(local, "local database {db} on localhost"), (hosted, "hosted at commons.example.com:8443")],
 )
-def test_the_store_line_names_the_sessions_store_after_the_shipped_start_line(
+def test_the_store_line_names_the_sessions_store_after_the_agent_driven_start_line(
     machine: str,
     monkeypatch: pytest.MonkeyPatch,
     variant: str,
@@ -171,7 +173,7 @@ def test_the_store_line_names_the_sessions_store_after_the_shipped_start_line(
     setup(machine)
     monkeypatch.setattr("commons.service.hook_client.RemoteBackend.feedback", lambda _self: None)
     context = session_context(monkeypatch, variant)
-    shipped = agent_text.VARIANTS["baseline"].start_line
+    shipped = agent_text.VARIANTS[agent_text.AGENT_DRIVEN].start_line
     assert context.endswith(f" {shipped} Store for this session: {store.format(db=machine)}.")
     no_secrets(context)
 

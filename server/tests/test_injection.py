@@ -76,9 +76,10 @@ def with_path(config: InjectionConfig, path: str, setting: PathConfig) -> Inject
 
 
 def test_the_defaults_follow_the_design() -> None:
+    # Note section 14: failure, install and Stop on, a small start index; edit and compaction off.
     on = {path for path, setting in DEFAULT.paths.items() if setting.enabled}
-    assert {"failure", "test_output", "install", "stop", "compaction"} <= on
-    assert "prompt" not in on
+    assert on == {"failure", "test_output", "install", "session_index", "stop"}
+    assert DEFAULT.session_index_size == 3
     assert DEFAULT.session_token_budget == 1500
     assert DEFAULT.max_entries_per_injection == 2
     assert DEFAULT.once_per_entry_per_session
@@ -388,8 +389,10 @@ def test_context_goes_out_as_additional_context(event: ContextEvent) -> None:
     }
 
 
-def test_stop_shows_it_as_the_reason_to_go_on() -> None:
-    assert context_output("Stop", "Commons C-1") == {"decision": "block", "reason": "Commons C-1"}
+def test_stop_shows_it_as_a_note_never_a_block() -> None:
+    # Injection Points section 5: block only what can't be undone; everything else is a note.
+    note = {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "Commons C-1"}}
+    assert context_output("Stop", "Commons C-1") == note
 
 
 def test_hook_output_is_capped_and_empty_text_shows_nothing() -> None:

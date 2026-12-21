@@ -51,7 +51,7 @@ def test_named_configs_are_repeated_as_given_and_checked_first() -> None:
 
 def test_sampled_plans_start_with_the_shipped_text() -> None:
     plan = plan_configs(None, 4, seed=1)
-    assert agent_text.resolve(plan[0]) == agent_text.VARIANTS["baseline"]
+    assert agent_text.resolve(plan[0]) == agent_text.VARIANTS[agent_text.AGENT_DRIVEN]
     assert plan[1:] == balanced_configs(4, seed=1)
 
 
@@ -74,5 +74,5 @@ def test_shipped_and_original_name_the_texts_they_say() -> None:
     shipped, original = plan_configs(["shipped", "original"], 0, seed=1)
     assert agent_text.resolve(shipped) == agent_text.VARIANTS["baseline"]
     assert agent_text.resolve(original) == agent_text.VARIANTS["original"]
-    assert shipped.startswith("w-")
+    assert shipped == "facts"  # a stable name: `baseline` moves when a new text ships
     assert original.startswith("w-")
