@@ -50,6 +50,12 @@ OptionalTaskIdArg = Annotated[
     Field(description="Optional. The current task id, if you were given one."),
 ]
 EntryIdArg = Annotated[uuid.UUID, Field(description="The entry's id.")]
+QueryArg = Annotated[str, Field(description="The error message or problem, as you saw it.")]
+EnvironmentArg = Annotated[
+    dict[str, Any] | None,
+    Field(description="Optional. environment.language (e.g. 'python 3.12') filters."),
+]
+LimitArg = Annotated[int, Field(description=f"Results to return, 1-{MAX_LIMIT}.")]
 
 
 class AppliedArg(BaseModel):
@@ -131,13 +137,10 @@ def build_server(
 
     def search(
         *,
-        query: Annotated[str, Field(description="The error message or problem, as you saw it.")],
+        query: QueryArg,
         task_id: OptionalTaskIdArg = None,
-        environment: Annotated[
-            dict[str, Any] | None,
-            Field(description="Optional. environment.language (e.g. 'python 3.12') filters."),
-        ] = None,
-        limit: Annotated[int, Field(description=f"Results to return, 1-{MAX_LIMIT}.")] = 5,
+        environment: EnvironmentArg = None,
+        limit: LimitArg = 5,
         model: ModelArg = None,
         via: ViaArg = None,
     ) -> dict[str, Any]:
@@ -150,6 +153,20 @@ def build_server(
             "data": [hit.as_json() for hit in hits],
             "store": _store(),
         }
+
+    def capture_search(
+        *,
+        query: QueryArg,
+        task_id: TaskIdArg,
+        environment: EnvironmentArg = None,
+        limit: LimitArg = 5,
+        model: ModelArg = None,
+        via: ViaArg = None,
+    ) -> dict[str, Any]:
+        # The fork's task never gets a tasks row, so a fallback would log into the live session.
+        return search(
+            query=query, task_id=task_id, environment=environment, limit=limit, model=model, via=via
+        )
 
     def report(
         *,
@@ -194,9 +211,8 @@ def build_server(
         }
 
     get = _commons_get(connection, lambda: version)
-    tools = _tools(
-        shown, agent_text.tool_names(shown, capture=capture), propose, search, report, get
-    )
+    names = agent_text.tool_names(shown, capture=capture)
+    tools = _tools(shown, names, propose, capture_search if capture else search, report, get)
     # `/commons:record` asks for propose and report, so only agent-driven variants offer it.
     prompts = _prompts() if shown.agent_driven and not capture else []
     version = _prompt_version(

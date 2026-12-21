@@ -572,9 +572,13 @@ VARIANTS[AGENT_DRIVEN] = resolve(WIDER_TRIGGER)
 # `commons_search` and `commons_get` only (`tool_names`), and an empty search invites nothing.
 # "facts" is its stable name, so eval results keep meaning this text when "baseline" moves on.
 SHIPPED = "facts"
+_DRIVEN = VARIANTS[AGENT_DRIVEN]
 VARIANTS[SHIPPED] = replace(
-    VARIANTS[AGENT_DRIVEN],
+    _DRIVEN,
     instructions=FACTS,
+    # The capture fork's descriptions name the search tool its server serves.
+    propose=_DRIVEN.propose.replace("`search`", f"`{SEARCH_NAME}`"),
+    report=_DRIVEN.report.replace("`search`", f"`{SEARCH_NAME}`"),
     start_line=None,
     agent_driven=False,
     search_name=SEARCH_NAME,

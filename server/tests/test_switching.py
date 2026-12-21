@@ -187,7 +187,12 @@ def test_import_sends_new_local_entries_through_review_and_skips_the_rest(
 @pytest.mark.usefixtures("reporter")
 def test_the_store_field_still_names_local_for_local_sessions(server: FastMCP) -> None:
     # a local session on an unswitched machine still works, and says so
-    assert call(server, "commons_search", {"query": "localcheck"})["store"] == "local"
+    assert (
+        call(server, "commons_search", {"query": "localcheck", "task_id": str(uuid.uuid4())})[
+            "store"
+        ]
+        == "local"
+    )
 
 
 def test_import_counts_against_the_propose_limit(

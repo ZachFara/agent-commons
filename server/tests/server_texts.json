@@ -18,7 +18,7 @@
     "description": "Search approved entries for an error or surprising behavior. Pass the error text as `query` and `environment.language` to filter by language. Each result has a provenance line; prefer entries with successes over ones marked \"unreviewed\" or \"no outcomes yet\".\n",
     "arguments": {
       "query": "The error message or problem, as you saw it.",
-      "task_id": "Optional. The current task id, if you were given one.",
+      "task_id": "The current task id.",
       "environment": "Optional. environment.language (e.g. 'python 3.12') filters.",
       "limit": "Results to return, 1-20.",
       "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown.",
@@ -26,7 +26,7 @@
     }
   },
   "tool/report": {
-    "description": "Report on an entry `search` returned this session, once the task ends. Call it for every retrieved entry. Say in `agent_assessment` whether it helped and why; include `outcome` if you know it (e.g. `tests_passed`, `error_persisted`). Outcomes observed by hooks take precedence.\n",
+    "description": "Report on an entry `commons_search` returned this session, once the task ends. Call it for every retrieved entry. Say in `agent_assessment` whether it helped and why; include `outcome` if you know it (e.g. `tests_passed`, `error_persisted`). Outcomes observed by hooks take precedence.\n",
     "arguments": {
       "task_id": "The current task id.",
       "entry_id": "The entry's id.",

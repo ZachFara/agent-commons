@@ -125,7 +125,9 @@ def test_a_rotated_key_stops_working(hosted: FastMCP, db: psycopg.Connection) ->
     old = create_key(db, "bob-hosted", admin=False)
     new = create_key(db, "bob-hosted", admin=True)
     assert old != new
-    assert "data" in call_http(hosted, new, "commons_search", {"query": "rotatedcheck"})
+    assert "data" in call_http(
+        hosted, new, "commons_search", {"query": "rotatedcheck", "task_id": str(uuid.uuid4())}
+    )
     assert http_status(hosted, old) == 401
     assert http_status(hosted, new) != 401
 

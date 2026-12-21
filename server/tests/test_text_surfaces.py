@@ -165,6 +165,13 @@ def test_the_shipped_server_serves_the_captured_text(
     assert served_texts(build_server(test_connection, capture=True)) == expected
     fork_only = {"tool/propose", "tool/report"}
     agent = {key: text for key, text in expected.items() if key not in fork_only}
+    # Only the fork must pass its task id; the working agent's falls back to its session.
+    optional = expected["tool/commons_get"]["arguments"]["task_id"]
+    search = agent["tool/commons_search"]
+    agent["tool/commons_search"] = {
+        **search,
+        "arguments": {**search["arguments"], "task_id": optional},
+    }
     assert served_texts(build_server(test_connection)) == agent
 
 
