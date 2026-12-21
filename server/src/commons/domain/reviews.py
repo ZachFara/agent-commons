@@ -10,7 +10,7 @@ from commons.domain.errors import InvalidInputError
 # Mirror the Postgres enums review_decision and review_source.
 # retire and restore are admin lifecycle actions (decision 0026), never agent reviews.
 ReviewDecision = Literal["approve", "reject", "retire", "restore", "reopen"]
-ReviewSource = Literal["agent", "human", "auto"]  # auto: trust-based (decision 0028)
+ReviewSource = Literal["agent", "human", "auto"]  # auto: trust (0028) or harmful rate (MIT-1029)
 REVIEW_DECISIONS: tuple[ReviewDecision, ...] = ("approve", "reject")
 
 _STATUS_FOR: dict[ReviewDecision, EntryStatus] = {
@@ -45,13 +45,16 @@ def review_state(
     """Return (status, human_reviewed) from reviews in the order they were made.
 
     A reopen starts over. After it, status follows the latest human decision (including
-    retire and restore) if there is one, else the latest agent or automatic one. Only a human
+    retire and restore) if there is one, else the latest agent or automatic one; an automatic
+    retire (a harmful rate, MIT-1029) wins over the human decisions before it. Only a human
     approve or reject counts as human-reviewed: retiring and restoring don't judge the content.
     """
     reopened = [i for i, (decision, _source) in enumerate(reviews) if decision == "reopen"]
     since = list(reviews[reopened[-1] :]) if reopened else list(reviews)
     human = [decision for decision, source in since if source == "human"]
     deciding = human or [decision for decision, _source in since]
+    if since and since[-1] == ("retire", "auto"):
+        deciding = ["retire"]
     status: EntryStatus = _STATUS_FOR[deciding[-1]] if deciding else "pending"
     return status, any(decision in REVIEW_DECISIONS for decision in human)
 
