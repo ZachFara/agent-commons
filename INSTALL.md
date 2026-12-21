@@ -87,14 +87,16 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
 ```
 
 The paths are `failure`, `test_output`, `install`, `edit`, `prompt`, `session_index`, `stop`
-and `compaction`; all are on at `min_score` 0.3 except `prompt`, and `install` and `edit` at
-0.4: they fire before an install or build and before an edit to a file an entry names, when
-nothing has failed yet. Once a session has been shown
+and `compaction`. By default `failure`, `test_output`, `install`, `session_index` and `stop`
+are on at `min_score` 0.3, and `install` at 0.4; `edit`, `compaction` and `prompt` are off
+(turn one on with `"edit": {"enabled": true}`). `install` and `edit` fire before an install or
+build and before an edit to a file an entry names, when nothing has failed yet, so their
+`min_score` is 0.4. Once a session has been shown
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `holdout_rate` is the share of pushes withheld at random, so Commons can
-tell whether its entries help (0.10 to 0.20, or 0 to turn it off, which `commons status`
-flags). `commons inject <path> "<error text>"` shows what a path would push, without logging
+tell whether its entries help (0.10 to 0.20; it is never off: outside eval and test sessions,
+which set `COMMONS_EVAL_HOLDOUT_OFF=1`, a 0 runs at the default 0.15 and `commons status` says so). `commons inject <path> "<error text>"` shows what a path would push, without logging
 anything or applying the holdout. On a hosted server these settings can only tighten the defaults above (turn a
 path off, raise a `min_score`, lower the budget, raise `holdout_rate`), never loosen them, and every push counts
 against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
@@ -157,22 +159,58 @@ in the `capture` object of the same config:
 
 `min_failures` is how many failures with an edit between them count (1 to 20), and
 `window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
+`match_description` (default true) lets a rewritten command count as a retry of a failing one
+when the agent described both with the same words; set it to false to compare setups without
+that step.
 `commons status` and the dashboard's Overview show the counts.
 
-With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
-copy of the session is resumed in the background (`claude -p --resume <session>
---fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
-proposes it if so. It can call only Commons' search, propose and report (no other tool, MCP server, or rule
-from your settings files), and it goes through review like any proposal. It costs a session
-turn per fork, about the session's size in input tokens. Turn it on in the same object:
+Each way of telling that two runs are the same check, and each kind of change between them,
+can be switched off in `matching` (all are on by default):
+
+```json
+"capture": {"matching": {"learned_matcher": false, "command_variants": false}}
+```
+
+- `test_id`: the same test id failed and then passed.
+- `command_key`: the same command, normalized. Turning it off also turns off the next three,
+  which add runs to its checks.
+- `learned_matcher`: a reworded command the learned matcher scores as the same.
+- `covering_runs`: a test run covers the narrower failing run of the same runner
+  (`pytest tests` after `pytest tests/test_a.py`), and a passing `pytest -q`, which lists no
+  test ids, passes the failing tests it covers when its summary shows tests ran. A run with
+  an option not known to keep every test (`--deselect`, `-k`, `cargo test -- --skip`,
+  `--testPathIgnorePatterns`, `--collect-only`, `--version`) covers nothing and joins no
+  other command's check.
+- `command_variants`: a failing command run again with the same targets but changed (another
+  flag, a `VAR=value` prefix, another path to the program) is the same check, and the change
+  counts as one. Other targets (`kubectl get svc` after `kubectl get pods`) are other checks.
+- `error_signature`: the same error across different commands.
+- `bash_edits`: files a Bash command writes (`sed -i`, `cat > f`, `tee`, `cp`, `mv`, `patch`,
+  `git apply|restore`, `git checkout -- <paths>`, a write in a heredoc or `-c` code) count as a
+  change. A check's output sent to a file (`pytest > out.log`, `npm run build | tee b.log`)
+  is a log, not an edit.
+- `env_changes`: installs and upgrades, `export`, config commands, logins, IAM role bindings,
+  service restarts and `chmod` count as a change.
+
+A Bash change repeated as it was (`sed -i ... && pytest` run again) is not a new change. Only
+keyed hashes of targets, commands and paths leave the machine, in every privacy mode.
+
+A recovery is then captured by a fork (on by default, with a local or a hosted store): at
+Stop, a copy of the session is resumed in the background on this machine (`claude -p --resume
+<session> --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons,
+and proposes it if so. It can call only Commons' search, propose and report on your store (no
+other tool, MCP server, or rule from your settings files), and it goes through review like any
+proposal. With a hosted store it proposes through the server's `/mcp` with your key, which it
+reads from a file only you can read. It costs a session turn per fork, about the session's size
+in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same object:
 
 ```json
 "capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
 ```
 
-`max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
-fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
-own). `commons capture run <recovery id>` runs one fork by hand
+`max_forks_per_day` (1 to 100) caps your forks in any 24 hours, `min_attempts` (1 to 20) is the
+fewest failed attempts worth a fork (default: `min_failures`), and `model` sets the fork's
+model (default: the session's own). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
 
 Counterfactual replay (attribution model D) checks, on a sample, whether an entry changed what
@@ -199,7 +237,8 @@ without bubblewrap), the arms fail and the replay records `unknown`. The check t
 arm runs outside that sandbox, in the clone, as it ran in your session.
 
 Each session's capture settings are recorded on its task, as named fields and a hash (no paths
-or free text): `min_failures`, `window_minutes`, the trigger, `model`, and the versions of the
+or free text): `min_failures`, `min_attempts`, `window_minutes`, `match_description`,
+every `matching` switch, the trigger, `model`, and the versions of the
 capture prompt, the command matcher and the error signatures. A fork's entries carry the same
 record. To compare settings, let each session run under one of several, picked by its session
 id:
@@ -209,8 +248,9 @@ id:
             "configs": [{"min_failures": 2}, {"min_failures": 3, "window_minutes": 30}]}
 ```
 
-Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `trigger` and `model`
-over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
+Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `match_description`,
+`matching`, `trigger` and `model` over the rest of the object. The dashboard's Overview
+shows recoveries, forks, proposals and
 approvals per config.
 
 ## 5. Agent instructions
@@ -226,11 +266,12 @@ changes, and it is never added without the flag.
 
 ## 6. Identity
 
-Ask the user two questions:
+By default `init` gives this install a random anonymous ID (`anon-` and 12 hex digits),
+never linked to the user, and running it again keeps that ID. Ask the user two questions:
 
-1. A pseudonym: a handle of 3-40 letters, digits, `-` or `_`. Not an email or real name.
-   Explain that contributions are pseudonymous, not anonymous: repo names, paths, and writing
-   style can identify people.
+1. Whether they want a pseudonym of their own instead: a handle of 3-40 letters, digits, `-`
+   or `_`, not an email or real name. Most users keep the anonymous ID. Explain that either
+   way repo names, paths and writing style can identify people.
 2. A default privacy mode:
    - `local`: nothing leaves this machine.
    - `entry` (recommended): structured entries and outcomes can be shared; no session traces.
@@ -239,8 +280,10 @@ Ask the user two questions:
 Then run, from `<path>` (with `COMMONS_DATABASE_URL` set if you used a custom port):
 
 ```
-uv run commons init --pseudonym <pseudonym> --privacy <mode>
+uv run commons init --privacy <mode>
 ```
+
+adding `--pseudonym <pseudonym>` only if they chose one.
 
 ## 7. Verify
 
@@ -310,8 +353,11 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
    They paste it into Claude Code (or a terminal) and are set up.
 
    ```
-   docker compose -f db/compose.hosted.yml --env-file db/.env exec server commons admin invite <pseudonym> --server https://<domain>
+   docker compose -f db/compose.hosted.yml --env-file db/.env exec server commons admin invite [<pseudonym>] --server https://<domain>
    ```
+
+   Leave out the pseudonym to give them a random anonymous ID (`anon-...`), shown in the
+   output; their key is their identity either way.
 
    An invite revokes that person's older keys. For more keys and their lifecycle (decision
    0032), use `commons admin key create <pseudonym> --scope agent|review|admin [--label laptop]

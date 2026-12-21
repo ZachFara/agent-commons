@@ -2,21 +2,26 @@
 
 import json
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
+from starlette.testclient import TestClient
 
 import factories
 from commons.domain.commands import MAX_KEY_LENGTH, PlannedInstall, planned_install
-from commons.domain.injection import Cue, InjectionConfig
+from commons.domain.injection import Cue, InjectionConfig, injection_config
 from commons.domain.search import SearchHit
 from commons.service import hook_client, injection
+from commons.service.keys import create_key
 from commons.store.connection import Connection
 from commons.store.reporters import find_reporter
 from commons.store.search import anchored_hits
+from commons.web.app import build_app
 from hook_env import HookEnv
 
 
@@ -116,10 +121,8 @@ class Session:
         self.url = url
         self.project = project
         self.session_id = str(uuid.uuid4())
-        output = env.run("session-start", {"session_id": self.session_id})
-        assert output is not None
-        context = output["hookSpecificOutput"]["additionalContext"]
-        self.task_id = context.split("task_id for this session: ")[1].split(".", 1)[0]
+        env.run("session-start", {"session_id": self.session_id})
+        self.task_id = env.task_id(self.session_id)
 
     def entry(
         self, anchors: list[dict[str, str | None]], libraries: dict[str, str] | None = None
@@ -165,6 +168,9 @@ class Session:
 def session(database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session:
     env = HookEnv(database_url, tmp_path, monkeypatch)
     env.init()
+    config = json.loads(env.config_path.read_text(encoding="utf-8"))
+    config["injection"]["edit"] = {"enabled": True}  # off by default (note section 14)
+    env.config_path.write_text(json.dumps(config), encoding="utf-8")
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     project = tmp_path / "repo"
     project.mkdir()
@@ -265,7 +271,7 @@ def test_a_very_long_edit_path_sends_a_bounded_number_of_suffixes(
     monkeypatch.setattr(injection, "anchored_hits", spy)
     path = "a/" * 10_000 + f"server/{name}"
 
-    config = InjectionConfig(holdout_rate=0.0)  # the holdout is tested elsewhere
+    config = injection_config({"holdout_rate": 0, "edit": {"enabled": True}}, holdout_off=True)
     shown = injection.decide_injection(db, uuid.uuid4(), Cue("edit", path), config)
 
     assert shown is not None
@@ -313,4 +319,37 @@ def test_install_and_edit_push_less_readily_than_a_failure() -> None:
     assert paths["install"].min_score > paths["failure"].min_score
     assert paths["edit"].min_score > paths["failure"].min_score
     assert paths["install"].enabled
-    assert paths["edit"].enabled
+    assert not paths["edit"].enabled  # on only when the config turns it on
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_hosted_clients_config_turns_the_edit_path_on(
+    db: psycopg.Connection, *, enabled: bool
+) -> None:
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
+    pseudonym = unique("hosted-edit-")
+    key = create_key(db, pseudonym, admin=False)
+    reporter = find_reporter(db, pseudonym)
+    assert reporter is not None
+    name = unique("conf") + ".ini"
+    entry_id = factories.entry(db, reporter, anchors=Jsonb([{"kind": "file", "value": name}]))
+    http = TestClient(
+        build_app(test_connection, hosted=True), headers={"authorization": f"Bearer {key}"}
+    )
+    session_id = str(uuid.uuid4())
+    task_id = http.post("/api/hooks/session-start", json={"session_id": session_id}).json()[
+        "task_id"
+    ]
+    inject: dict[str, Any] = {"session_id": session_id, "path": "edit", "query": name}
+    if enabled:
+        inject["injection"] = {"edit": {"enabled": True}}
+
+    assert http.post("/api/hooks/inject", json=inject).status_code == 200
+
+    pushed = db.execute(
+        "SELECT entry_id FROM retrievals WHERE task_id = %s AND path = 'edit'", (task_id,)
+    ).fetchall()
+    assert pushed == ([(entry_id,)] if enabled else [])

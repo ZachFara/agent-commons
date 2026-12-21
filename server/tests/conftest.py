@@ -21,7 +21,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from commons.mcp.server import build_server
-from commons.service import hook_client
+from commons.service import capture, hook_client
 from commons.store.connection import Connection
 from commons.store.migrate import apply_migrations
 from commons.store.reporters import upsert_reporter
@@ -44,6 +44,8 @@ def no_machine_identity(
         monkeypatch.delenv(key, raising=False)
     # Nor the client's background download of the registries' lists (MIT-1003).
     monkeypatch.setattr(hook_client, "launch_registry_refresh", lambda: None)
+    # Nor a capture fork's background `claude`, on by default since MIT-1021.
+    monkeypatch.setattr(capture, "launch", lambda _recovery_id, _cwd: None)
 
 
 @pytest.fixture(scope="session")

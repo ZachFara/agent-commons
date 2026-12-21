@@ -38,9 +38,12 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
 from commons.domain.injection import PUSH_PATHS
+from commons.domain.recoveries import capture_config
 from commons.privacy.secrets import redact
 from commons.service import agent_text, capture
+from commons.service.hook_client import LocalBackend
 from commons.service.hook_install import commons_executable, commons_hooks
+from commons.service.identity import EVAL_HOLDOUT_OFF
 from commons.store.migrate import apply_migrations
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
@@ -496,10 +499,12 @@ def commons_config(*, capture: bool = False, features: str = "") -> dict[str, An
 
     A capture session counts one failure fixed by an edit as a recovery: current models solve
     the written scenarios at their first fix, so the default of two would leave nothing to fork.
+    The hooks never fork (`capture_forks` does, after the session), so the trigger is off.
     """
     config: dict[str, Any] = {"pseudonym": "eval-agent", **json.loads(features or "{}")}
+    config["capture"] = {"trigger": "off", **config.get("capture", {})}
     if capture:
-        config["capture"] = {"min_failures": 1, **config.get("capture", {})}
+        config["capture"] = {"min_failures": 1, **config["capture"]}
     return config
 
 
@@ -527,6 +532,7 @@ def session_files(
         "PYTHONPATH": str(workdir / SITE_DIR),
         "NODE_PATH": str(workdir / SITE_DIR),
         VARIANT_KEY: variant,  # read by the MCP server and the hooks alike
+        EVAL_HOLDOUT_OFF: "1",  # a variant may turn the holdout off; production never can
     }
     # Eval sessions run on the owner's Claude subscription login, never an API key (billed).
     env.pop("ANTHROPIC_API_KEY", None)
@@ -1392,12 +1398,15 @@ def capture_forks(
     Returns the forks' events and, per recovery, what its fork did.
     """
     session_id = next((e["session_id"] for e in events if e.get("session_id")), None)
+    # The fork threshold the shipped claim_forks applies, from the session's own config.
+    config = commons_config(capture=session.capture, features=session.features)
+    min_attempts = capture_config(config.get("capture")).for_session(session_id or "").min_attempts
     with psycopg.connect(session.url) as conn:
         pending = conn.execute(
             "SELECT r.id FROM recoveries r JOIN tasks t ON t.id = r.task_id "
             "WHERE t.session_id = %s AND r.capture_status = 'pending' AND NOT r.subagent "
-            "ORDER BY r.passed_at",
-            (session_id,),
+            "AND r.attempts >= %s ORDER BY r.passed_at",
+            (session_id, min_attempts),
         ).fetchall()
     forked: list[dict[str, Any]] = []
 
@@ -1444,7 +1453,7 @@ def capture_forks(
     for (recovery_id,) in pending:
         task = uuid.uuid4()
         status = capture.run(
-            lambda: psycopg.connect(session.url),
+            LocalBackend(lambda: psycopg.connect(session.url)),
             recovery_id,
             str(session.project),
             execute=execute,

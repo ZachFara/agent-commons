@@ -26,10 +26,8 @@ def env(database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> H
 def session(env: HookEnv) -> tuple[str, str]:
     """Start a session; return (session_id, task_id)."""
     session_id = str(uuid.uuid4())
-    output = env.run("session-start", {"session_id": session_id, "source": "startup"})
-    assert output is not None
-    context = output["hookSpecificOutput"]["additionalContext"]
-    return session_id, context.split("session: ")[1].split(".")[0]
+    env.run("session-start", {"session_id": session_id, "source": "startup"})
+    return session_id, env.task_id(session_id)
 
 
 def bash(session_id: str, command: str, stdout: str = "ok") -> dict[str, Any]:
@@ -219,9 +217,8 @@ def described(payload: dict[str, Any], description: str = INTENT) -> dict[str, A
 
 def started(env: HookEnv) -> tuple[str, str]:
     session_id = str(uuid.uuid4())
-    output = env.run("session-start", {"session_id": session_id, "source": "startup"})
-    assert output is not None
-    return session_id, output["hookSpecificOutput"]["additionalContext"].split("session: ")[1][:36]
+    env.run("session-start", {"session_id": session_id, "source": "startup"})
+    return session_id, env.task_id(session_id)
 
 
 def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
@@ -239,6 +236,20 @@ def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
     words = [run.pop("description_words", None) for run in runs]  # keyed hashes (MIT-946)
     assert words[0] == words[1]
     assert (len(words[0]), words[2]) == (6, None)
+    # Keyed with this install's key in every mode (MIT-1033): a test run's scopes, a non-test
+    # run's target (its key without options), every run's setup.
+    ours = install_key()
+    assert ours is not None
+    hashes = [{k: run.pop(k) for k in ("setup", "target", "scopes") if k in run} for run in runs]
+    assert hashes[0]["scopes"] == [
+        [keyed_hash(f"pytest\0\0{target}", ours)[:16] for target in ("", "tests", "tests/a.py")]
+    ]
+    assert hashes[1]["target"] == keyed_hash("npm run build", ours)[:16]
+    assert [sorted(found) for found in hashes] == [
+        ["scopes", "setup"],
+        ["setup", "target"],
+        ["setup"],  # `ls` is no check, so it has no changed versions
+    ]
     assert runs == [
         {
             "key": hashed_key(secret, "pytest", "pytest tests/a.py"),
@@ -397,9 +408,8 @@ def test_full_trace_keeps_the_redacted_query(
     env = HookEnv(database_url, tmp_path, monkeypatch)
     env.init(privacy="full_trace")
     session_id = str(uuid.uuid4())
-    output = env.run("session-start", {"session_id": session_id, "source": "startup"})
-    assert output is not None
-    task_id = output["hookSpecificOutput"]["additionalContext"].split("session: ")[1][:36]
+    env.run("session-start", {"session_id": session_id, "source": "startup"})
+    task_id = env.task_id(session_id)
     tool_input = {"libraryId": "/mongodb/docs", "query": f"auth with {TOKEN}"}
 
     env.run("post-tool-use", query_docs(session_id, tool_input))

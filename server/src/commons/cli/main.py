@@ -30,10 +30,10 @@ from commons.domain.errors import (
     StoreUnavailableError,
 )
 from commons.domain.holdout import Comparison
-from commons.domain.injection import PUSH_PATHS, Cue, push_path
+from commons.domain.injection import HOLDOUT_RATE, PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.outcomes import DECISIVE_RESULTS
-from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault
+from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault, anonymous_id
 from commons.domain.reviews import REVIEW_DECISIONS, ReviewDecision, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
 from commons.domain.trust import ROLES
@@ -65,7 +65,7 @@ from commons.service import (
 from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
-from commons.service.hook_client import RemoteBackend, remote_client
+from commons.service.hook_client import LocalBackend, RemoteBackend, remote_client
 from commons.service.hook_install import (
     default_settings_path,
     install_hooks,
@@ -77,6 +77,7 @@ from commons.service.identity import (
     configured_capture,
     configured_injection,
     configured_replay,
+    holdout_zero_ignored,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -100,7 +101,10 @@ def _migrate(_args: argparse.Namespace) -> int:
 
 
 def _init_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--pseudonym", required=True, help="Handle to report under. No email.")
+    parser.add_argument(
+        "--pseudonym",
+        help="Handle to report under, no email. Default: this machine's, else a random ID.",
+    )
     parser.add_argument(
         "--privacy",
         choices=PRIVACY_DEFAULTS,
@@ -110,13 +114,12 @@ def _init_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _init(args: argparse.Namespace) -> int:
-    pseudonym: str = args.pseudonym
     privacy = cast("PrivacyDefault", args.privacy)
     with connect() as conn:
-        result = init_reporter(conn, pseudonym, privacy)
+        result = init_reporter(conn, args.pseudonym, privacy)
         added = seeds.load_seeds(conn)
     sys.stdout.write(
-        f"reporter {pseudonym} ready (privacy default: {privacy}); "
+        f"reporter {result.pseudonym} ready (privacy default: {privacy}); "
         f"identity written to {result.config_path}\n"
     )
     if added:
@@ -191,6 +194,11 @@ def _status(_args: argparse.Namespace) -> int:
         lines.append(
             f"holdout OFF for {unheld} push{'' if unheld == 1 else 'es'} in the last 30 days "
             "(injection.holdout_rate = 0): they can't show whether entries help"
+        )
+    if holdout_zero_ignored():
+        lines.append(
+            "injection.holdout_rate = 0 in your config is ignored: the holdout is never off, "
+            f"so it runs at {HOLDOUT_RATE:.0%}. Remove the setting to silence this."
         )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
@@ -315,7 +323,9 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     create.add_argument("pseudonym", help="Reporter to mint a key for (created if new).")
     create.add_argument("--admin", action="store_true", help="An admin key (dashboard).")
     invite = actions.add_parser("invite", help="Mint an agent key and print an invite.")
-    invite.add_argument("pseudonym", help="Friend to invite (created if new).")
+    invite.add_argument(
+        "pseudonym", nargs="?", help="Friend to invite (created if new). Default: a random ID."
+    )
     invite.add_argument("--server", help="Server URL your friend will connect to.")
     key = actions.add_parser("key", help="Manage keys: create, list, rotate, revoke.")
     _key_arguments(key)
@@ -423,7 +433,7 @@ def _admin(args: argparse.Namespace) -> int:
     }
     if action in delegated:
         return delegated[action](args)
-    pseudonym: str = args.pseudonym
+    pseudonym: str = args.pseudonym or anonymous_id()  # only invite may leave it out
     if action == "invite" and not args.server:
         msg = "invite needs --server, the URL your friend will connect to."
         raise InvalidInputError(msg)
@@ -1038,7 +1048,13 @@ def _capture_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _capture(args: argparse.Namespace) -> int:
     config = configured_capture()
-    status = capture.run(connect, args.recovery_id, str(Path.cwd()), config=config)
+    server = hosted_server_or_none()
+    cwd = str(Path.cwd())
+    if server is None:
+        status = capture.run(LocalBackend(connect), args.recovery_id, cwd, config=config)
+    else:
+        with remote_client(*server) as client:
+            status = capture.run(RemoteBackend(client), args.recovery_id, cwd, config=config)
     sys.stdout.write(f"capture {status}\n")
     return 0
 
@@ -1131,7 +1147,7 @@ COMMANDS: dict[str, Command] = {
         _judge_arguments,
     ),
     "capture": Command(
-        "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
+        "Capture by fork: `capture run <recovery id>` (Stop runs it unless capture.trigger=off).",
         _capture,
         _capture_arguments,
     ),

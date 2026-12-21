@@ -28,35 +28,37 @@ def task_row(database_url: str, task_id: str) -> tuple[object, ...] | None:
         ).fetchone()
 
 
-def task_id_from(output: dict[str, object] | None) -> str:
-    assert output is not None
-    specific = output["hookSpecificOutput"]
-    assert isinstance(specific, dict)
-    assert specific["hookEventName"] == "SessionStart"
-    context = specific["additionalContext"]
-    assert isinstance(context, str)
-    task_id = context.split("task_id for this session: ")[1].split(".")[0]
-    uuid.UUID(task_id)
-    return task_id
-
-
-def test_session_start_creates_a_task_and_tells_the_agent(env: HookEnv, database_url: str) -> None:
+def test_session_start_creates_a_task_and_shows_nothing_without_an_index(
+    env: HookEnv, database_url: str
+) -> None:
     env.init(privacy="full_trace")
     session = str(uuid.uuid4())
-    output = env.run("session-start", {"session_id": session, "source": "startup"})
-    task_id = task_id_from(output)
+    # the note: SessionStart shows the dependency index "or nothing"; no task id line (MIT-1022)
+    assert env.run("session-start", {"session_id": session, "source": "startup"}) is None
+    task_id = env.task_id(session)
     assert task_row(database_url, task_id) == (session, "full_trace", None, env.pseudonym)
+
+
+def test_the_agent_driven_variant_still_shows_the_task_id(
+    env: HookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+    env.init()
+    session = str(uuid.uuid4())
+    output = env.run("session-start", {"session_id": session, "source": "startup"})
+    assert output is not None
+    context = output["hookSpecificOutput"]["additionalContext"]
+    assert context.startswith(agent_text.SESSION_START.format(task_id=env.task_id(session)))
 
 
 def test_resume_keeps_the_task_and_records_a_model(env: HookEnv, database_url: str) -> None:
     env.init()
     session = str(uuid.uuid4())
-    first = task_id_from(env.run("session-start", {"session_id": session, "source": "startup"}))
-    second = task_id_from(
-        env.run("session-start", {"session_id": session, "source": "resume", "model": "claude-x-1"})
-    )
-    third = task_id_from(env.run("session-start", {"session_id": session, "source": "compact"}))
-    assert first == second == third
+    env.run("session-start", {"session_id": session, "source": "startup"})
+    first = env.task_id(session)
+    env.run("session-start", {"session_id": session, "source": "resume", "model": "claude-x-1"})
+    env.run("session-start", {"session_id": session, "source": "compact"})
+    assert env.task_id(session) == first
     row = task_row(database_url, first)
     assert row is not None
     assert row[2] == "claude-x-1"
@@ -76,15 +78,29 @@ def test_session_start_records_the_hook_version_with_its_surfaces(
 ) -> None:
     monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", "baseline")
     env.init()
-    output = env.run("session-start", {"session_id": str(uuid.uuid4()), "source": "startup"})
+    session = str(uuid.uuid4())
+    env.run("session-start", {"session_id": session, "source": "startup"})
     expected = agent_text.hook_version(agent_text.VARIANTS["baseline"])
-    assert expected.surfaces is not None
-    assert hook_version_of(database_url, task_id_from(output)) == (
+    assert expected.surfaces == {}  # the baseline hooks show only pushes (MIT-1022)
+    assert hook_version_of(database_url, env.task_id(session)) == (
         expected.hash,
         expected.label,
         expected.surfaces,
         "hooks",
     )
+
+
+def test_an_agent_driven_session_records_its_start_line(
+    env: HookEnv, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+    env.init()
+    session = str(uuid.uuid4())
+    output = env.run("session-start", {"session_id": session, "source": "startup"})
+    expected = agent_text.hook_version(agent_text.VARIANTS[agent_text.AGENT_DRIVEN])
+    assert expected.surfaces is not None
+    version = hook_version_of(database_url, env.task_id(session))
+    assert version == (expected.hash, expected.label, expected.surfaces, "hooks")
     assert expected.surfaces["start_line"] in json.dumps(output)
 
 
@@ -94,7 +110,8 @@ def test_a_resumed_session_takes_the_newer_hook_version(
     monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", "baseline")
     env.init()
     session = str(uuid.uuid4())
-    first = task_id_from(env.run("session-start", {"session_id": session, "source": "startup"}))
+    env.run("session-start", {"session_id": session, "source": "startup"})
+    first = env.task_id(session)
     monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", "nudge")
     env.run("session-start", {"session_id": session, "source": "resume"})
     version = hook_version_of(database_url, first)
@@ -152,7 +169,7 @@ def test_compact_and_clear_keep_the_store_the_session_started_with(
 
     env.run("session-start", {"session_id": session, "source": source})
 
-    assert bound_store(session) == {"store": store}
+    assert bound_store(session) == {"store": store, "privacy_mode": "entry"}  # mode: MIT-1026
 
 
 def test_resume_binds_to_the_store_the_restarted_mcp_server_uses(

@@ -63,7 +63,7 @@ from commons.store.task_events import (
     task_retrievals,
     test_runs,
 )
-from commons.store.tasks import start_task
+from commons.store.tasks import drop_to_entry, start_task
 
 
 def session_start(
@@ -125,6 +125,25 @@ def record_tool_use(
         if command_run is not None:
             shared = shared_command_run(command_run, mode, hash_key(conn, reporter))
             add_task_event(conn, task_id, "command_run", shared)
+
+
+def record_env_change(conn: Connection, session_id: str, change: dict[str, object]) -> None:
+    """Store that a Bash call changed the environment (MIT-1033), before its command run."""
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is not None:
+            add_task_event(conn, task_id, "env_change", change)
+
+
+def session_drops_to_entry(conn: Connection, session_id: str) -> None:
+    """Record the caller's full_trace session as entry mode: it touched others' code (MIT-1026).
+
+    Only ever lowers the mode, so a client can't raise a task to full_trace this way.
+    """
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is not None:
+            drop_to_entry(conn, task_id)
 
 
 def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
@@ -280,6 +299,7 @@ def capture_settings(config: CaptureConfig) -> dict[str, object]:
         asdict(config)
         | {
             "trigger_type": config.trigger,
+            "matching": config.steps(),
             "capture_prompt_version": prompt,
             "checklist_version": prompt,
             "matcher_version": KEY_VERSION,

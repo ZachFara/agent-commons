@@ -20,7 +20,17 @@ from uuid import UUID
 
 import httpx2
 
-from commons.domain.commands import KEY_VERSION, MAX_KEY_LENGTH, command_key, cut_words
+from commons.domain.commands import (
+    KEY_VERSION,
+    MAX_KEY_LENGTH,
+    MAX_SCOPES,
+    SHORT_HASH,
+    command_key,
+    command_setup,
+    command_target,
+    cut_words,
+    target_scopes,
+)
 from commons.domain.errors import (
     InvalidInputError,
     NotInitializedError,
@@ -40,10 +50,13 @@ from commons.domain.observations import (
     command_tail,
     is_test_command,
     observed_exit_code,
+    ran_tests,
 )
 from commons.domain.prompts import PromptVersion
+from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
 from commons.domain.reporters import PrivacyDefault
 from commons.domain.retries import CommandRun, fixed_failing_command
+from commons.domain.shell_changes import UNKNOWN_FILE, env_changes, written_files
 from commons.domain.survival import SurvivalVerdict, fix_lines
 from commons.domain.test_results import parse_test_results
 from commons.domain.usage import (
@@ -62,11 +75,13 @@ from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, capture, contributors, hooks, survival
 from commons.service.environments import registry_packages
+from commons.service.hook_install import commons_executable
 from commons.service.hooks import StopResult
 from commons.service.identity import (
     configured_capture,
     configured_injection,
     configured_test_runners,
+    current_reporter,
     read_config,
 )
 from commons.service.injection import inject_for_session
@@ -89,13 +104,16 @@ from commons.service.local_state import (
     state_dir,
 )
 from commons.store.connection import Connection
+from commons.store.recoveries import finish_capture
+from commons.store.searches import privacy_mode
 from commons.store.task_events import TaskRetrieval
 
 CLOCK_SKEW = timedelta(seconds=5)
+BLAME_TIMEOUT = 10  # seconds; PostToolUse allows 30
 
 
-class HookBackend(Protocol):
-    """Where derived observations go."""
+class HookBackend(capture.CaptureStore, Protocol):
+    """Where derived observations go, and the store a capture fork works with."""
 
     def session_start(self, session_id: str, model: str | None, prompt: PromptVersion) -> UUID:
         """Create or resume the session's task, recording the hook version it shows."""
@@ -108,6 +126,7 @@ class HookBackend(Protocol):
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
         command_run: dict[str, object] | None = None,
+        env_change: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         ...
@@ -148,6 +167,10 @@ class HookBackend(Protocol):
         """Return what a push path shows for the cue, rendered by the store, or None."""
         ...
 
+    def drop_to_entry(self, session_id: str) -> None:
+        """Record the full_trace session as entry mode: it touched others' code (MIT-1026)."""
+        ...
+
 
 class LocalBackend:
     """Write straight to the database (local mode)."""
@@ -157,9 +180,14 @@ class LocalBackend:
         self._connection = connection
 
     def session_start(self, session_id: str, model: str | None, prompt: PromptVersion) -> UUID:
-        """Create or resume the session's task; store the hook version with its surfaces."""
+        """Create or resume the session's task; store the hook version with its surfaces.
+
+        The task's privacy mode goes with the binding, as a hosted one does, for `others_code`.
+        """
         with self._connection() as conn:
-            return hooks.session_start(conn, session_id, model, prompt=prompt)
+            task_id = hooks.session_start(conn, session_id, model, prompt=prompt)
+            bind_privacy_mode(session_id, privacy_mode(conn, current_reporter(conn), task_id))
+        return task_id
 
     def tool_use(
         self,
@@ -168,9 +196,12 @@ class LocalBackend:
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
         command_run: dict[str, object] | None = None,
+        env_change: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         with self._connection() as conn:
+            if env_change is not None:
+                hooks.record_env_change(conn, session_id, env_change)
             hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup, command_run)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
@@ -196,10 +227,26 @@ class LocalBackend:
             )
             return hooks.finish_turn(conn, session_id, model, used, seen)
 
-    def fork_recoveries(self, task_id: UUID, session_id: str, cwd: str | None) -> None:
-        """Start a capture fork for the task's new recoveries, if the session's config says so."""
-        config = configured_capture().for_session(session_id)
-        capture.fork_at_stop(self._connection, task_id, cwd, config)
+    def claim_forks(self, session_id: str, config: CaptureConfig) -> list[UUID]:
+        """Mark the session's new recoveries `forked`, as the day's budget allows."""
+        with self._connection() as conn:
+            return capture.claim(conn, session_id, config)
+
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
+        """Record that a fork starts on the recovery; return its window and prompt."""
+        with self._connection() as conn:
+            return capture.begin(conn, recovery_id, capture_task)
+
+    def finish_capture(
+        self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
+    ) -> CaptureStatus:
+        """Record the fork's outcome from what it proposed under `capture_task`."""
+        with self._connection() as conn:
+            return finish_capture(conn, recovery_id, capture_task, cost, failed=failed)
+
+    def fork_server(self) -> dict[str, object]:
+        """Return this install's stdio MCP server, on the environment the copy inherits."""
+        return {"command": str(commons_executable().with_name("commons-mcp"))}
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
@@ -227,9 +274,20 @@ class LocalBackend:
             shown = inject_for_session(conn, session_id, cue, configured_injection())
         return None if shown is None else shown.text
 
+    def drop_to_entry(self, session_id: str) -> None:
+        """Record the full_trace session as entry mode: it touched others' code (MIT-1026)."""
+        with self._connection() as conn:
+            hooks.session_drops_to_entry(conn, session_id)
+
 
 # Test-run fields sent beside `test_run`, under these body keys.
 _BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
+_BESIDE_COMMAND_RUN = {
+    "description_words": "description_words",
+    "scopes": "command_scopes",
+    "setup": "command_setup",
+    "target": "command_target",
+}
 
 
 class RemoteBackend:
@@ -283,16 +341,19 @@ class RemoteBackend:
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
         command_run: dict[str, object] | None = None,
+        env_change: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
-        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them.
-        agent = (command_run or file_change or {}).get("agent_id")
+        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them,
+        # and so does the tool that made a file change (MIT-1033).
+        agent = (command_run or file_change or env_change or {}).get("agent_id")
         file_change, command_run = _without_agent(file_change), _without_agent(command_run)
         body: dict[str, Any] = {
             "session_id": session_id,
             "test_run": test_run,
             "file_change": file_change,
         }
+        body |= _beside_changes(file_change, env_change)
         if test_run is not None:
             # Older servers accept exactly {command, exit_code} in test_run, so the run's
             # time and error signature go beside it, where they don't look.
@@ -377,8 +438,8 @@ class RemoteBackend:
         }
         if fixed_failing_command is not None:
             body["fixed_failing_command"] = fixed_failing_command
-        # Servers before MIT-945 ignore it; only a local store forks, so the server gets detection.
-        body["capture"] = configured_capture().for_session(session_id).detection()
+        # Servers before MIT-945 ignore it; the fork's own settings stay here.
+        body["capture"] = configured_capture().for_session(session_id).shared()
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -390,6 +451,68 @@ class RemoteBackend:
             nudge=result.get("nudge") if isinstance(result.get("nudge"), str) else None,
             fixed_test_ids=frozenset(result.get("fixed_test_ids") or ()),  # since MIT-944
         )
+
+    def claim_forks(self, session_id: str, config: CaptureConfig) -> list[UUID]:
+        """Have the server mark the session's new recoveries `forked`; none from older servers."""
+        body = {
+            "session_id": session_id,
+            "capture": {
+                "max_forks_per_day": config.max_forks_per_day,
+                "min_attempts": config.min_attempts,
+            },
+        }
+        try:
+            claimed = self._post("capture-claim", body)["recoveries"]
+        except httpx2.HTTPError:  # a server from before MIT-1021, or unreachable: no fork
+            return []
+        return [UUID(item) for item in claimed]
+
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
+        """Fetch the window and the prompt the server rendered; it records the fork's start."""
+        body = {"recovery_id": str(recovery_id), "capture_task_id": str(capture_task)}
+        result = self._post("capture-begin", body)
+        window = result["window"]
+        if window is None:
+            return None
+        search, propose = result["tools"]
+        if not (str(search).isidentifier() and str(propose).isidentifier()):  # no wildcards
+            msg = f"capture-begin named tools {search!r} and {propose!r}."
+            raise ValueError(msg)
+        return capture.ForkStart(
+            CaptureWindow(
+                window["session_id"],
+                window["check_kind"],
+                int(window["attempts"]),
+                datetime.fromisoformat(window["first_failed_at"]),
+                datetime.fromisoformat(window["passed_at"]),
+                window["command"],
+                tuple(window["errors"]),
+                window["model"],
+            ),
+            str(result["prompt"]),
+            (str(search), str(propose)),
+        )
+
+    def finish_capture(
+        self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
+    ) -> CaptureStatus:
+        """Have the server record the fork's outcome from what it proposed there."""
+        body = {
+            "recovery_id": str(recovery_id),
+            "capture_task_id": str(capture_task),
+            "cost": cost,
+            "failed": failed,
+        }
+        status: CaptureStatus = self._post("capture-finish", body)["status"]
+        return status
+
+    def fork_server(self) -> dict[str, object]:
+        """Return the server's MCP endpoint with this machine's key, as `commons join` adds it."""
+        return {
+            "type": "http",
+            "url": str(self._client.base_url).rstrip("/") + "/mcp",
+            "headers": {"Authorization": self._client.headers["authorization"]},
+        }
 
     def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
         """Send a retrieval's survival verdict (model H): its three values only."""
@@ -444,6 +567,10 @@ class RemoteBackend:
             count_skipped_injection(cue.path)
             return None
         return context if isinstance(context, str) else None
+
+    def drop_to_entry(self, session_id: str) -> None:
+        """Tell the server the full_trace session touched others' code: entry mode from now on."""
+        self._post("drop-to-entry", {"session_id": session_id})
 
     def _shared_cue(self, cue: Cue, mode: PrivacyDefault) -> Cue | None:
         """Return the cue as `mode` lets it leave, or None if nothing of it may.
@@ -552,13 +679,14 @@ def _command_run_fields(
 
     Outside full_trace the key goes as a keyed hash, the description not at all (MIT-983).
     Older servers check command_run's keys exactly, so the description's word hashes go
-    beside it (MIT-946).
+    beside it (MIT-946), and so do its scopes and setup hashes (MIT-1033).
     """
-    run = {k: v for k, v in command_run.items() if k != "description_words"}
+    run = {k: v for k, v in command_run.items() if k not in _BESIDE_COMMAND_RUN}
     mode = bound_privacy_mode(session_id)
     fields: dict[str, object] = {"command_run": shared_command_run(run, mode, secret)}
-    if "description_words" in command_run:
-        fields["description_words"] = command_run["description_words"]
+    for key, beside in _BESIDE_COMMAND_RUN.items():
+        if key in command_run:
+            fields[beside] = command_run[key]
     return fields
 
 
@@ -568,6 +696,19 @@ def _beside_test_run(test_run: dict[str, object], mode: PrivacyDefault) -> dict[
     if isinstance(found := beside.get("test_run_error_signature"), dict):
         beside["test_run_error_signature"] = shared_signature(found, mode)
     return beside
+
+
+def _beside_changes(
+    file_change: dict[str, object] | None, env_change: dict[str, object] | None
+) -> dict[str, object]:
+    """Return a Bash call's change fields as body fields older servers ignore (MIT-1033)."""
+    fields: dict[str, object] = {}
+    if file_change is not None and "tool" in file_change:
+        fields["file_change"] = {k: v for k, v in file_change.items() if k != "tool"}
+        fields["file_change_tool"] = file_change["tool"]
+    if env_change is not None:
+        fields["env_change"] = _without_agent(env_change)
+    return fields
 
 
 def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
@@ -642,8 +783,15 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     and test ids, which leave the machine hashed outside full_trace (MIT-944). A doc lookup is
     not spooled: its library and redacted query go to the backend, which keeps the query only
     in full_trace mode. A hosted backend sends the query only when the session's task is
-    full_trace.
+    full_trace. A full_trace session that reads or edits code git blame gives to someone else
+    is entry mode from that call on (MIT-1026): Read, Edit, Write, MultiEdit, NotebookEdit,
+    and Grep when its path is one file. A read through Bash (`cat`, `sed -n`, `grep`) or a Grep
+    over a folder is not checked: its paths are in free text, so the session stays full_trace.
     """
+    full_trace = bound_privacy_mode(use.session_id) == "full_trace"
+    if use.file_path and full_trace and others_code(Path(use.file_path)):
+        bind_privacy_mode(use.session_id, "entry")  # this machine sends less at once
+        backend.drop_to_entry(use.session_id)
     if use.command is not None:
         append_spool(use.session_id, _command_record(use))
     where = {"path": use.file_path} if use.file_path else {}
@@ -654,23 +802,118 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
     test_run, command_run = _runs(use) if use.command is not None else (None, None)
-    file_change = _file_change(use)
+    file_change, env_change = _file_change(use), _env_change(use)
     lookup = _scrubbed(use.doc_lookup)
-    if any(part is not None for part in (test_run, command_run, file_change, lookup)):
-        backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
+    parts = (test_run, command_run, file_change, lookup, env_change)
+    if any(part is not None for part in parts):
+        backend.tool_use(use.session_id, test_run, file_change, lookup, command_run, env_change)
+
+
+def others_code(file: Path) -> bool:
+    """Say whether git blame gives any line of `file` to someone other than the user.
+
+    The user is the repo's `user.email`; uncommitted lines are theirs. A file outside a repo or
+    untracked is not others' code. A file in a repo git won't read safely (`survival.run_git`:
+    another user's, or a partial clone) is, as is one whose blame runs out of time: a session
+    never stays full_trace because blame could not clear the file.
+    """
+    folder = file.parent
+    if not folder.is_dir():
+        return False
+    ran: list[Path] = []
+
+    def blame_file(env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+        ran.append(file)
+        return _blame(file, env)
+
+    try:
+        blame = survival.run_git(folder, blame_file, raise_timeout=True, timeout=BLAME_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return True
+    if not ran:  # git declined; a filesystem walk, so git never runs in an unsafe repo
+        return any((parent / ".git").exists() for parent in (folder, *folder.parents))
+    user = survival.run_git(
+        folder,
+        lambda env: subprocess.run(
+            ["/usr/bin/env", "git", "config", "user.email"],
+            cwd=folder,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=BLAME_TIMEOUT,
+        ),
+    )
+    # Porcelain puts file lines after a tab, so only headers start with "author-mail ".
+    authors = {
+        line.removeprefix("author-mail ").lower()
+        for line in (blame or "").splitlines()
+        if line.startswith("author-mail ")
+    }
+    return bool(authors - {f"<{(user or '').strip().lower()}>", "<not.committed.yet>"})
+
+
+def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """Run `git blame --porcelain` on the file; its name goes through env, never the argv.
+
+    It blames HEAD with textconv off: the working tree would run the repo's own clean filter
+    and textconv. Uncommitted lines then get no author, which keeps them the user's.
+    """
+    return subprocess.run(
+        ["/bin/sh", "-c", 'exec git blame --porcelain --no-textconv HEAD -- "$COMMONS_BLAME_FILE"'],
+        cwd=file.parent,
+        env={**env, "COMMONS_BLAME_FILE": file.name},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=BLAME_TIMEOUT,
+    )
 
 
 def _file_change(use: ToolUse) -> dict[str, object] | None:
-    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945)."""
-    if use.file_path is None or use.new_text is None:
+    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945).
+
+    A Bash command that writes files is one change (MIT-1033): its paths (or a stand-in when
+    one is unknown) and its text, hashed with this install's key, marked as Bash's.
+    """
+    change: dict[str, object]
+    if use.command is not None:
+        secret = _bash_key(use)
+        written = written_files(use.command) if secret is not None else []
+        if secret is None or not written:
+            return None
+        paths = UNKNOWN_FILE if UNKNOWN_FILE in written else "\n".join(sorted(set(written)))
+        change = {
+            "path_sha256": keyed_hash(paths, secret),
+            "content_sha256": keyed_hash(use.command, secret),
+            "tool": "Bash",
+        }
+    elif use.file_path is None or use.new_text is None:
         return None
-    change: dict[str, object] = {
-        "path_sha256": _sha256(use.file_path),
-        "content_sha256": _sha256(use.new_text),
-    }
+    else:
+        change = {"path_sha256": _sha256(use.file_path), "content_sha256": _sha256(use.new_text)}
     if use.agent_id is not None:
         change["agent_id"] = use.agent_id
     return change
+
+
+def _env_change(use: ToolUse) -> dict[str, object] | None:
+    """Hash the commands of a Bash call that change the environment (MIT-1033)."""
+    secret = _bash_key(use)
+    changes = env_changes(use.command or "") if secret is not None else []
+    if secret is None or not changes:
+        return None
+    change: dict[str, object] = {"change_sha256": keyed_hash("\n".join(changes), secret)}
+    if use.agent_id is not None:
+        change["agent_id"] = use.agent_id
+    return change
+
+
+def _bash_key(use: ToolUse) -> bytes | None:
+    """Return the install key for a Bash call that ran; a refused one (no exit code) did nothing."""
+    if use.command is None or use.exit_code is None:
+        return None
+    return install_key()
 
 
 def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | None]:
@@ -721,7 +964,32 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | N
         command_run["description_words"] = words
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
+    # A test run covers only with a failure or a summary of tests run (not `pytest --version`).
+    scoped = is_test and (code != 0 or ran_tests(use.output or ""))
+    command_run |= _matching_hashes(command, key, runners, secret, is_test=is_test, scoped=scoped)
     return test_run, command_run
+
+
+def _matching_hashes(
+    command: str, key: str, runners: list[str], secret: bytes, *, is_test: bool, scoped: bool
+) -> dict[str, object]:
+    """Return what covering runs and changed retries are matched by (MIT-1033).
+
+    The command's setup, a non-test command's target and a test run's scopes, as keyed hashes
+    in every privacy mode.
+    """
+
+    def hashed(text: str) -> str:
+        return keyed_hash(text, secret)[:SHORT_HASH]
+
+    fields: dict[str, object] = {"setup": hashed(f"{command_setup(command, runners)}\n{key}")}
+    # A changed version of a failing command joins it by its target; a fix (`npm install`) never.
+    target = None if is_test or env_changes(command) else command_target(key)
+    if target is not None:
+        fields["target"] = hashed(target)
+    if scoped:
+        fields["scopes"] = [[hashed(s) for s in scope] for scope in target_scopes(key)[:MAX_SCOPES]]
+    return fields
 
 
 def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
@@ -898,8 +1166,8 @@ def on_stop(
         if used[item.retrieval_id].used in {"yes", "partial"}
     }
     survival.remember(session_id, cwd, fixes)
-    if result is not None and isinstance(backend, LocalBackend):
-        backend.fork_recoveries(result.task_id, session_id, cwd)
+    if result is not None:
+        capture.fork_at_stop(backend, session_id, cwd, configured_capture().for_session(session_id))
     return result
 
 

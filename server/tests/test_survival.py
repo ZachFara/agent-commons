@@ -142,7 +142,7 @@ def test_a_merged_fix_landed_and_survived(session: Session, repo: Path, state: P
     assert session.verdict() == (
         "helpful",
         15,
-        False,
+        True,  # H is in the layered setup: it can turn a credit (MIT-1024)
         {"landed": True, "reverted": False},
         "survival-v1",
     )
@@ -158,7 +158,7 @@ def test_a_reverted_fix_is_harmful(session: Session, repo: Path) -> None:
     assert session.check(datetime.now(UTC) + LATER) == [REVERTED]
     verdict = session.verdict()
     assert verdict is not None
-    assert verdict[:3] == ("harmful", 0, False)
+    assert verdict[:3] == ("harmful", 0, True)
 
 
 def test_a_squash_merge_lands_by_its_lines(session: Session, repo: Path) -> None:

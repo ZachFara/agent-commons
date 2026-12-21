@@ -7,34 +7,42 @@ whether the fix belongs in Commons. The copy has the session's whole context and
 MCP tools, so its `propose` goes through redaction, risk scanning, duplicates and review
 unchanged. Its proposals carry a task id of their own, which is how they are found afterwards.
 
+The fork is on by default and always runs on the user's machine, where the transcript is
+(MIT-1021). The store it talks to is a `CaptureStore`: the local database, or a hosted server
+through its hook API, whose MCP endpoint then takes the copy's `propose`. The store renders the
+prompt and records its version, so a hosted fork is sent the server's text, the version its
+rows name, whatever release the client runs.
+
 The launcher sets COMMONS_FORK=1, and every hook exits at once when it is set
 (`cli/hooks.run_hook`), so a fork records nothing and never forks again. The instruction goes
 in with `-p`, and the copy keeps the session's model and directory.
 
 The copy reads a transcript full of untrusted text, so its tools are an allowlist (MIT-995):
-no built-in tools, no MCP server but this install's own commons server, no rules or hooks from
+no built-in tools, no MCP server but the store's own commons server, no rules or hooks from
 the user's settings files, and `dontAsk` refuses every tool but search, propose and report.
 That changes the tool list, so the copy no longer reads the parent's prompt cache.
-
-Only a local store forks: a hosted server stores recoveries, but the client can't read them.
 """
 
 import json
 import os
 import subprocess
+import tempfile
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from commons.domain.errors import NotFoundError
 from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
 from commons.service import agent_text
 from commons.service.hook_install import commons_executable
+from commons.service.identity import current_reporter
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
-from commons.store.recoveries import capture_window, claim_forks, finish_capture, start_capture
+from commons.store.recoveries import capture_window, claim_forks, start_capture
+from commons.store.task_events import task_for_session
 
 FORK_ENV = "COMMONS_FORK"
 FORK_TIMEOUT = 900  # seconds, as an eval session's
@@ -51,6 +59,60 @@ USAGE_KEYS = (
 FORK_FLAGS = ("--tools=", "--strict-mcp-config", "--setting-sources=", "--permission-mode=dontAsk")
 Connect = Callable[[], AbstractContextManager[Connection]]
 Execute = Callable[[dict[str, str], str], str]  # (environment, cwd) -> stdout
+
+
+class CaptureStore(Protocol):
+    """The store a capture fork works with: the local database or a hosted server."""
+
+    def claim_forks(self, session_id: str, config: CaptureConfig) -> list[UUID]:
+        """Mark the session's new recoveries `forked`, as the day's budget allows."""
+        ...
+
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> "ForkStart | None":
+        """Record that a fork starts on the recovery; return what it starts with (None: no such)."""
+        ...
+
+    def finish_capture(
+        self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
+    ) -> CaptureStatus:
+        """Record the fork's outcome from what it proposed under `capture_task`."""
+        ...
+
+    def fork_server(self) -> dict[str, object]:
+        """Return the MCP server entry the copy proposes through (this store's)."""
+        ...
+
+
+def claim(conn: Connection, session_id: str, config: CaptureConfig) -> list[UUID]:
+    """Claim the forks for the current reporter's session (`CaptureStore.claim_forks`)."""
+    task_id = task_for_session(conn, session_id, current_reporter(conn))
+    if task_id is None:
+        return []
+    with conn.transaction():
+        return claim_forks(conn, task_id, config)
+
+
+@dataclass(frozen=True)
+class ForkStart:
+    """What a fork starts with: its window, prompt, and search and propose tool names.
+
+    The store renders the prompt, and `tools` are the names its MCP server serves; the copy may
+    call only those and report.
+    """
+
+    window: CaptureWindow
+    prompt: str
+    tools: tuple[str, str]
+
+
+def begin(conn: Connection, recovery_id: UUID, capture_task: UUID) -> ForkStart | None:
+    """Mark a fork started under the prompt rendered here, and its version (`begin_capture`)."""
+    window = capture_window(conn, recovery_id)
+    if window is None:
+        return None
+    start_capture(conn, recovery_id, prompt_version_id(conn, agent_text.capture_version()))
+    shown = agent_text.variant()
+    return ForkStart(window, render(window, capture_task), (shown.search_name, shown.propose_name))
 
 
 def in_fork() -> bool:
@@ -86,18 +148,21 @@ def _one_line(text: str) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
 
 
-def fork_environment(session_id: str, prompt: str, model: str | None) -> dict[str, str]:
+def fork_environment(
+    session_id: str,
+    prompt: str,
+    model: str | None,
+    server: dict[str, object],
+    tools: tuple[str, str],
+) -> dict[str, str]:
     """Return what `run_fork`'s script reads: session, prompt, permissions, servers, model.
 
     The values travel in the environment and the script quotes them (as `fallback_sources`
     does), so no text, not even the prompt's tool output, becomes a shell word or a flag.
-    The commons server is this install's, on the environment the copy inherits, so it writes
-    to the store `run` reads the outcome from.
+    `server` is the store's own MCP server (`CaptureStore.fork_server`), so the copy writes
+    to the store `run` reads the outcome from; `tools` are its search and propose names.
     """
-    shown = agent_text.variant()
-    names = (shown.search_name, shown.propose_name, "report")
-    permissions = {"allow": [f"mcp__commons__{name}" for name in names]}
-    server = {"command": str(commons_executable().with_name("commons-mcp"))}
+    permissions = {"allow": [f"mcp__commons__{name}" for name in (*tools, "report")]}
     return {
         FORK_ENV: "1",
         "COMMONS_FORK_SESSION": session_id,
@@ -145,7 +210,7 @@ def parse_output(stdout: str) -> ForkResult:
 
 
 def run(
-    connect: Connect,
+    store: CaptureStore,
     recovery_id: UUID,
     cwd: str,
     *,
@@ -158,30 +223,40 @@ def run(
     The copy runs on the model of the session's `config` (its variant when randomized), else
     the session's own. It proposes under `capture_task` (a new id unless the eval names one
     to grade by).
-    The database is not held while the copy runs (up to FORK_TIMEOUT).
+    Nothing of the store is held while the copy runs (up to FORK_TIMEOUT).
     """
     capture_task = capture_task or uuid4()
-    with connect() as conn:
-        window = capture_window(conn, recovery_id)
-        if window is None:
-            msg = f"No recovery {recovery_id}."
-            raise NotFoundError(msg)
-        start_capture(conn, recovery_id, prompt_version_id(conn, agent_text.capture_version()))
-    prompt = render(window, capture_task)
+    start = store.begin_capture(recovery_id, capture_task)
+    if start is None:
+        msg = f"No recovery {recovery_id}."
+        raise NotFoundError(msg)
+    window = start.window
     model = (config or CaptureConfig()).for_session(window.session_id).model
-    environment = fork_environment(window.session_id, prompt, model or window.model)
+    environment = fork_environment(
+        window.session_id, start.prompt, model or window.model, store.fork_server(), start.tools
+    )
     try:
         result = parse_output((execute or run_fork)(environment, cwd))
     except (OSError, subprocess.SubprocessError) as error:
         result = ForkResult(f"{type(error).__name__}: {error}"[:200], {})
-    with connect() as conn:
-        return finish_capture(
-            conn, recovery_id, capture_task, result.cost, failed=result.error is not None
-        )
+    return store.finish_capture(
+        recovery_id, capture_task, result.cost, failed=result.error is not None
+    )
 
 
 def run_fork(environment: dict[str, str], cwd: str) -> str:
-    """Run the fork's `claude` with `fork_environment`'s values and FORK_FLAGS; return stdout."""
+    """Run the fork's `claude` with `fork_environment`'s values and FORK_FLAGS; return stdout.
+
+    The MCP config goes in a file only this user can read: a hosted server's entry holds the
+    API key, which would show in the process list as an argument.
+    """
+    with tempfile.TemporaryDirectory() as private:  # mkdtemp: mode 0700
+        mcp = Path(private, "mcp.json")
+        mcp.write_text(environment["COMMONS_FORK_MCP"], encoding="utf-8")
+        return _run_claude({**environment, "COMMONS_FORK_MCP": str(mcp)}, cwd)
+
+
+def _run_claude(environment: dict[str, str], cwd: str) -> str:
     completed = subprocess.run(
         [
             "/usr/bin/env",
@@ -207,26 +282,25 @@ def run_fork(environment: dict[str, str], cwd: str) -> str:
 
 
 def fork_at_stop(
-    connect: Connect, task_id: UUID, cwd: str | None, config: CaptureConfig
+    store: CaptureStore, session_id: str, cwd: str | None, config: CaptureConfig
 ) -> list[UUID]:
-    """Start a detached fork for each of the task's new recoveries the day's budget allows."""
+    """Start a detached fork for each of the session's new recoveries the budget allows."""
     if config.trigger != "fork" or cwd is None or not Path(cwd).is_dir():
         return []
-    with connect() as conn, conn.transaction():
-        claimed = claim_forks(conn, task_id, config)
+    claimed = store.claim_forks(session_id, config)
     for recovery_id in claimed:
         launch(recovery_id, cwd)
     return claimed
 
 
-def launch(recovery_id: UUID, cwd: str) -> None:
+def launch(recovery_id: UUID, cwd: str) -> "subprocess.Popen[bytes]":
     """Run `commons capture run <id>` in the background; the hook doesn't wait for it."""
     environment = {
         FORK_ENV: "1",
         "COMMONS_EXECUTABLE": str(commons_executable()),
         "COMMONS_CAPTURE_RECOVERY": str(recovery_id),
     }
-    subprocess.Popen(
+    return subprocess.Popen(
         [
             "/usr/bin/env",
             "sh",

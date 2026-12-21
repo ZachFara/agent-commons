@@ -25,7 +25,8 @@ def rank(conn: Connection) -> int:
     """Recompute reliability, then snapshot entries' scores and signatures' difficulty.
 
     Difficulty per error signature is MIT-964. Returns how many snapshots were written.
-    Reliability comes first because self-reported outcomes are weighted by it.
+    Reliability (reporter weighting) is measured, but no score depends on it: credited
+    verdicts never rest on what an agent says (MIT-1024).
     """
     computed_at = datetime.now(UTC)
     with conn.transaction():

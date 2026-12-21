@@ -88,7 +88,9 @@ def test_the_real_failure_pushes_the_seeded_entry(
     runner.seed_entries(db, scenario)
     row = db.execute("SELECT id FROM entries WHERE symptom = %s", (seed.symptom,)).fetchone()
     assert row is not None
-    shown = injection.decide_injection(db, uuid.uuid4(), cue, injection_config(push_config()))
+    shown = injection.decide_injection(
+        db, uuid.uuid4(), cue, injection_config(push_config(), holdout_off=True)
+    )
     assert shown is not None
     assert row[0] in shown.entry_ids
 

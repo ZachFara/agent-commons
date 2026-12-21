@@ -43,6 +43,7 @@ from commons.store.replays import candidates
 TESTS = Path(__file__).parent
 RESULT = (TESTS / "fixtures" / "capture_fork_result.json").read_text(encoding="utf-8")
 NOW = datetime.now(UTC)
+HOOK = {"outcome_source": "hook"}  # an outcome a hook observed
 CHECK = "import sys; sys.exit(open('settings.ini').read().strip() != 'region = zq-7741')"
 FIXED = "region = zq-7741\n"
 NOTES = ("notes.txt", "tried eu-west\n")  # a file the session wrote before the entry
@@ -151,7 +152,9 @@ def test_candidates_carry_their_reasons(db: psycopg.Connection, reporter: uuid.U
     plain = factories.entry(db, reporter)
     disputed = retrieval(plain)
     factories.insert(
-        db, "outcomes", {"retrieval_id": disputed, "used": "yes", "outcome": "tests_passed"}
+        db,
+        "outcomes",
+        {"retrieval_id": disputed, "used": "yes", "outcome": "tests_passed", "evidence": HOOK},
     )
     db.execute(
         "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
@@ -197,7 +200,9 @@ def test_a_verdict_one_model_could_not_judge_is_no_dispute(
 ) -> None:
     unjudged = add_retrieval(db, reporter, factories.entry(db, reporter))
     factories.insert(
-        db, "outcomes", {"retrieval_id": unjudged, "used": "yes", "outcome": "unknown"}
+        db,
+        "outcomes",
+        {"retrieval_id": unjudged, "used": "yes", "outcome": "unknown", "evidence": HOOK},
     )
     db.execute(
         "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
@@ -227,6 +232,7 @@ def test_a_rising_harmful_share_marks_the_entry_poisoned(
                     "used": "yes",
                     "outcome": outcome,
                     "created_at": at,
+                    "evidence": HOOK,
                 },
             )
         return add_retrieval(db, reporter, entry)
@@ -743,7 +749,7 @@ def test_a_replay_where_only_the_arm_with_the_entry_passes_is_helpful(
     ).fetchone()
     assert row is not None
     result, passed, credited, evidence = row
-    assert (result, passed, credited) == ("helpful", True, False)
+    assert (result, passed, credited) == ("helpful", True, True)  # D settles (MIT-1024)
     assert evidence["status"] == "done"
     assert evidence["reasons"] == ["disputed"]
     assert evidence["base"] == head(repo)

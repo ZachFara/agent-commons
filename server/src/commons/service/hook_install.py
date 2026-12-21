@@ -13,7 +13,9 @@ from commons.service.agent_text import CLAUDE_MD_LINE, CLAUDE_MD_MARKERS
 # Claude Code reads a matcher with any character beyond letters, digits, _, -, spaces, `,`
 # and `|` as an unanchored regex, so this one is anchored: `Edit` must not match NotebookEdit.
 # `mcp__.*__query-docs` is Context7's docs tool under any server or plugin name (MIT-622).
-POST_TOOL_USE_MATCHER = "^(Bash|Edit|Write|MultiEdit|mcp__.*__query-docs)$"
+# `NotebookEdit`, `Read` and `Grep` let a full_trace session see it touch code git blame gives
+# to others (MIT-1026).
+POST_TOOL_USE_MATCHER = "^(Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|mcp__.*__query-docs)$"
 PRE_TOOL_USE_MATCHER = "^(Bash|Edit|Write|MultiEdit)$"  # installs, builds and edits (MIT-952)
 
 # (Claude Code event, tool matcher or None for all, `commons hook` event, timeout in seconds)

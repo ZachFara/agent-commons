@@ -26,17 +26,16 @@ from conftest import ADMIN_URL
 
 VERDICTS_MIGRATION = "0036_attribution_verdicts.sql"
 
-# Ranking's queries as they were before verdicts, read straight from outcomes.
+# Ranking's queries as they were before verdicts, read straight from outcomes, kept to the
+# outcomes a hook observed: since 0063 an outcome only an agent reported credits nothing.
 OLD_SAMPLES = """
 SELECT r.entry_id, o.outcome = ANY(%(success)s::outcome_kind[]), o.used::text,
-       o.evidence->>'outcome_source' = 'hook', rp.reliability,
        extract(epoch FROM now() - o.created_at) / 86400
 FROM counted_outcomes o
 JOIN counted_retrievals r ON r.id = o.retrieval_id
-JOIN reporters rp ON rp.id = r.reporter_id
 JOIN entries e ON e.id = r.entry_id
 WHERE e.status = 'approved' AND o.used IN ('yes', 'partial')
-  AND o.outcome NOT IN ('unknown', 'abandoned')
+  AND o.outcome NOT IN ('unknown', 'abandoned') AND o.evidence->>'outcome_source' = 'hook'
 """
 OLD_USED_RATE = """
 SELECT e.id,
@@ -61,10 +60,10 @@ def ranking(samples: dict[uuid.UUID, list[OutcomeSample]], used: dict[Any, Any])
 
 def old_ranking(conn: psycopg.Connection) -> dict[Any, Any]:
     samples: dict[uuid.UUID, list[OutcomeSample]] = {}
-    for entry_id, success, used, observed, reliability, age in conn.execute(
+    for entry_id, success, used, age in conn.execute(
         OLD_SAMPLES, {"success": list(SUCCESS_OUTCOMES)}
     ):
-        sample = OutcomeSample(bool(success), USE[used], bool(observed), reliability, float(age))
+        sample = OutcomeSample(bool(success), USE[used], float(age))
         samples.setdefault(entry_id, []).append(sample)
     return ranking(samples, dict(conn.execute(OLD_USED_RATE).fetchall()))
 
@@ -163,7 +162,9 @@ def verdicts(conn: psycopg.Connection, outcome_id: uuid.UUID) -> dict[str, tuple
     return {model: tuple(rest) for model, *rest in rows}
 
 
-def test_the_backfill_leaves_every_ranking_figure_as_it_was(tmp_path: Path) -> None:
+def test_the_backfill_keeps_every_observed_ranking_figure_and_credits_no_agent_outcome(
+    tmp_path: Path,
+) -> None:
     with database_before_verdicts(tmp_path) as conn:
         ids = fixture_store(conn)
         before = old_ranking(conn)
@@ -175,9 +176,10 @@ def test_the_backfill_leaves_every_ranking_figure_as_it_was(tmp_path: Path) -> N
         assert verdicts(conn, ids["hook_pass"]) == {"diff_check": ("helpful", 1.0, True, True)}
         assert verdicts(conn, ids["hook_fail"]) == {"diff_check": ("harmful", 0.5, False, True)}
         assert verdicts(conn, ids["agent_pass"]) == {
-            "diff_check": ("helpful", 1.0, True, True),
+            "diff_check": ("unknown", 1.0, None, True),
             "self_report": ("helpful", None, True, False),
         }
+        assert verdicts(conn, ids["agent_unknown_rel"])["diff_check"][:3] == ("unknown", 0.5, None)
         assert verdicts(conn, ids["not_used"])["diff_check"][0] == "ignored"
         assert verdicts(conn, ids["used_unknown"])["diff_check"] == ("unknown", None, True, True)
         assert verdicts(conn, ids["undecided"]) == {
@@ -227,18 +229,23 @@ def test_a_check_passes_exactly_for_the_success_outcomes(
     assert verdicts(db, outcome_id)["diff_check"][2] == expected
 
 
-def test_a_report_adds_an_uncredited_self_report_beside_the_diff_check(
+def test_a_reported_outcome_adds_an_uncredited_self_report_and_credits_nothing(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     entry_id = factories.entry(db, reporter)
     outcome_id = factories.outcome(db, entry_id, reporter, "unknown")
+    db.execute("UPDATE outcomes SET evidence = '{}' WHERE id = %s", (outcome_id,))  # no hook saw it
     row = db.execute("SELECT task_id FROM retrievals WHERE entry_id = %s", (entry_id,)).fetchone()
     assert row
     with acting_as(reporter):
         report(db, Report(row[0], entry_id, "made it worse", "tests_failed", None), None)
 
+    assert db.execute(
+        "SELECT outcome::text, evidence->>'outcome_source' FROM outcomes WHERE id = %s",
+        (outcome_id,),
+    ).fetchone() == ("tests_failed", "agent")
     assert verdicts(db, outcome_id) == {
-        "diff_check": ("harmful", 1.0, False, True),
+        "diff_check": ("unknown", 1.0, None, True),  # the agent's word is no check
         "self_report": ("harmful", None, False, False),
     }
 

@@ -10,7 +10,7 @@ import os
 import posixpath
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TextIO
 from uuid import UUID
 
@@ -50,8 +50,9 @@ def _session_start(payload: Payload) -> HookOutput:
     shown = agent_text.variant()
     version = agent_text.hook_version(shown)  # recorded on the task (MIT-609)
     task_id = hook_client.on_session_start(backend, session_id, model, version)
-    # without the commons tools (the `hooks` eval arm) the agent has no use for the task id
-    context = agent_text.SESSION_START.format(task_id=task_id) if shown.tools else ""
+    # only the agent-driven variants ask the agent to carry the task id (MIT-1022)
+    shows_task_id = shown.tools and shown.agent_driven
+    context = agent_text.SESSION_START.format(task_id=task_id) if shows_task_id else ""
     start_line = shown.start_line
     if start_line:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
@@ -150,15 +151,12 @@ ContextEvent = Literal[
 def context_output(event: ContextEvent, text: str | None) -> HookOutput:
     """Return the hook output that shows `text` to the agent at `event`, or None for no text.
 
-    Stop shows it as the reason to keep going; every other event as additional context,
-    which PreToolUse and PostToolUse place next to the tool's result. Cut to MAX_CONTEXT.
+    Additional context, which PreToolUse and PostToolUse place next to the tool's result, and
+    Stop gives as a note, never a block (MIT-1022). Cut to MAX_CONTEXT.
     """
     if not text:
         return None
-    text = text[:MAX_CONTEXT]
-    if event == "Stop":
-        return {"decision": "block", "reason": text}
-    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text[:MAX_CONTEXT]}}
 
 
 def _post_tool_use(payload: Payload) -> HookOutput:
@@ -229,7 +227,7 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         session_id=str(payload["session_id"]),
         tool_name=name,
         command=str(tool_input.get("command", "")) if is_bash else None,
-        file_path=None if is_bash or failed else tool_input.get("file_path"),
+        file_path=None if is_bash or failed else _touched_file(name, tool_input),
         new_text=None if is_bash or failed else _new_text(tool_input),
         old_text=None if is_bash or failed else _old_text(tool_input),
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
@@ -240,6 +238,14 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
         agent_id=_text(payload.get("agent_id")),
     )
+
+
+def _touched_file(name: str, tool_input: Payload) -> str | None:
+    """Return the file a tool read or changed; a Grep's path only when it is one file."""
+    if name == "Grep":
+        path = _text(tool_input.get("path"))
+        return path if path and Path(path).is_file() else None
+    return _text(tool_input.get("file_path") or tool_input.get("notebook_path"))
 
 
 def _text(value: object) -> str | None:
@@ -296,23 +302,26 @@ def _stop(payload: Payload) -> HookOutput:
         str(transcript) if transcript else None,
         cwd if isinstance(cwd, str) else None,
     )
-    if result is None or payload.get("stop_hook_active"):  # never block twice in a row
+    if result is None or payload.get("stop_hook_active"):  # never stop the agent twice in a row
         return None
-    if not agent_text.variant().tools:  # every Stop text asks for a commons tool it lacks
+    shown = agent_text.variant()
+    if not shown.tools:  # every Stop text asks for a commons tool it lacks
         return None
     pointer = _inject(backend, session_id, Cue("stop", ""))  # the store finds what still fails
-    reason = "\n".join(text for text in (_stop_reason(result), pointer) if text)
-    return context_output("Stop", reason)
+    text = "\n".join(line for line in (_stop_reason(result, shown), pointer) if line)
+    if shown.agent_driven and text:  # the design before MIT-1022 blocked the stop
+        return {"decision": "block", "reason": text[:MAX_CONTEXT]}
+    return context_output("Stop", text)
 
 
-def _stop_reason(result: StopResult) -> str | None:
+def _stop_reason(result: StopResult, shown: agent_text.Variant) -> str | None:
     """Return what to ask before the agent finishes: unreported entries, then a nudge."""
-    if result.unreported:
+    if shown.agent_driven and result.unreported:
         ids = ", ".join(str(entry_id) for entry_id in result.unreported)
         return agent_text.REPORT_REMINDER.format(task_id=result.task_id, ids=ids)
     if result.nudge:  # the store's per-turn nudge (decision 0034), off unless it turns it on
         return result.nudge
-    nudge = agent_text.variant().nudge  # the eval's per-session variant
+    nudge = shown.nudge  # the eval's per-session variant
     if nudge and result.fixed_failing_tests and not result.searched:
         return nudge.format(task_id=result.task_id)
     return None

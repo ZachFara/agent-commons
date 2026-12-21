@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from commons.domain.commands import MAX_KEY_LENGTH, cut_words
+from commons.domain.commands import MAX_KEY_LENGTH, MAX_SCOPE_DEPTH, MAX_SCOPES, cut_words
 from commons.domain.entries import Proposal
 from commons.domain.errors import (
     InvalidInputError,
@@ -48,7 +48,7 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import capture_config
+from commons.domain.recoveries import CaptureConfig, capture_config
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.error_signatures import (
@@ -60,12 +60,22 @@ from commons.privacy.error_signatures import (
 )
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, deletions, events, fallback, hooks, imports
+from commons.service import (
+    agent_text,
+    capture,
+    contributors,
+    deletions,
+    events,
+    fallback,
+    hooks,
+    imports,
+)
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
 from commons.store.environments import public_package_names
+from commons.store.recoveries import finish_capture, recovery_reporter
 from commons.store.searches import privacy_mode
 
 ConnectionFactory = Callable[[], AbstractContextManager[Connection]]
@@ -73,6 +83,7 @@ Body = dict[str, Any]
 Handler = Callable[[Connection, Body], Body]
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MATCH_HASH = re.compile(r"[0-9a-f]{16}")  # a command run's setup, program, scopes
 # A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
 MAX_TEST_IDS = 1000
 MAX_TEST_ID_LENGTH = 1000
@@ -82,6 +93,7 @@ _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
 _COST_FIELDS = {"tokens_in", "tokens_out", "wall_clock_seconds"}
+_FORK_COST = frozenset({*capture.USAGE_KEYS, "duration_ms", "num_turns"})
 
 
 def hook_routes(connection: ConnectionFactory) -> list[Route]:
@@ -98,10 +110,14 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "similar": _similar,
         "inject": _inject,
         "prompt": _prompt,
+        "drop-to-entry": _drop_to_entry,
         "mine": _mine,
         "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
         "import": _import,
+        "capture-claim": _capture_claim,
+        "capture-begin": _capture_begin,
+        "capture-finish": _capture_finish,
     }
     return [
         Route(
@@ -234,20 +250,20 @@ def _session_start(conn: Connection, body: Body) -> Body:
 
 
 def _tool_use(conn: Connection, body: Body) -> Body:
-    file_change = _file_change(body.get("file_change"))
+    file_change = _file_change(body.get("file_change"), body.get("file_change_tool"))
+    env_change = _env_change(body.get("env_change"))  # absent from hooks before MIT-1033
     command_run = _command_run(body.get("command_run"))  # absent from hooks before MIT-942
-    if (words := body.get("description_words")) is not None and command_run is not None:
-        if not _are_word_hashes(words):  # beside command_run, for older servers (MIT-946)
-            msg = f"description_words must be up to {MAX_DESCRIPTION_WORDS} 12-hex-digit hashes."
-            raise InvalidInputError(msg)
-        command_run["description_words"] = words
+    if command_run is not None:
+        command_run |= _beside_command_run(body)
     if (agent := body.get("agent_id")) is not None:  # a subagent's call (MIT-945)
         if not (isinstance(agent, str) and _AGENT_ID.fullmatch(agent)):
             msg = "agent_id must be up to 100 letters, digits, - and _."
             raise InvalidInputError(msg)
-        for record in (file_change, command_run):
+        for record in (file_change, command_run, env_change):
             if record is not None:
                 record["agent_id"] = agent
+    if env_change is not None:
+        hooks.record_env_change(conn, _session_id(body), env_change)
     hooks.record_tool_use(
         conn,
         _session_id(body),
@@ -257,6 +273,57 @@ def _tool_use(conn: Connection, body: Body) -> Body:
         command_run,
     )
     return {}
+
+
+def _beside_command_run(body: Body) -> dict[str, object]:
+    """Return the command run's fields older servers would refuse inside it, checked."""
+    fields: dict[str, object] = {}
+    if (words := body.get("description_words")) is not None:  # MIT-946
+        if not _are_word_hashes(words):
+            msg = f"description_words must be up to {MAX_DESCRIPTION_WORDS} 12-hex-digit hashes."
+            raise InvalidInputError(msg)
+        fields["description_words"] = words
+    for name in ("setup", "target"):  # MIT-1033
+        if (value := body.get(f"command_{name}")) is not None:
+            if not (isinstance(value, str) and _MATCH_HASH.fullmatch(value)):
+                msg = f"command_{name} must be a 16-hex-digit hash."
+                raise InvalidInputError(msg)
+            fields[name] = value
+    if (scopes := body.get("command_scopes")) is not None:  # MIT-1033
+        if not _are_scopes(scopes):
+            msg = (
+                f"command_scopes must be up to {MAX_SCOPES} lists of 1 to {MAX_SCOPE_DEPTH} "
+                "16-hex-digit hashes."
+            )
+            raise InvalidInputError(msg)
+        fields["scopes"] = scopes
+    return fields
+
+
+def _are_scopes(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= MAX_SCOPES
+        and all(
+            isinstance(scope, list)
+            and 1 <= len(scope) <= MAX_SCOPE_DEPTH
+            and all(isinstance(part, str) and _MATCH_HASH.fullmatch(part) for part in scope)
+            for scope in value
+        )
+    )
+
+
+def _env_change(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not (
+        isinstance(value, dict)
+        and set(value) == {"change_sha256"}
+        and _is_sha256(value["change_sha256"])
+    ):
+        msg = "env_change must be {change_sha256: SHA-256 hex digest}."
+        raise InvalidInputError(msg)
+    return dict(value)
 
 
 _AGENT_ID = re.compile(r"[\w-]{1,100}", re.ASCII)
@@ -378,9 +445,13 @@ def _run_shape(value: object) -> dict[str, object] | None:
     return {"command": scrub(command_tail(value["command"])), "exit_code": value["exit_code"]}
 
 
-def _file_change(value: object) -> dict[str, object] | None:
+def _file_change(value: object, tool: object) -> dict[str, object] | None:
+    """Return the file change; `tool` (beside it, for older servers) marks one Bash made."""
     if value is None:
         return None
+    if tool not in {None, "Bash"}:
+        msg = "file_change_tool must be Bash."
+        raise InvalidInputError(msg)
     if not (
         isinstance(value, dict)
         and set(value) == {"path_sha256", "content_sha256"}
@@ -388,7 +459,7 @@ def _file_change(value: object) -> dict[str, object] | None:
     ):
         msg = "file_change must be {path_sha256, content_sha256}, both SHA-256 hex digests."
         raise InvalidInputError(msg)
-    return dict(value)
+    return dict(value) | ({"tool": tool} if tool else {})
 
 
 def _doc_lookup(value: object) -> DocLookup | None:
@@ -483,6 +554,14 @@ def _retrievals(conn: Connection, body: Body) -> Body:
     }
 
 
+# Every push path may be on, at its default score: the client's config decides on or off, and
+# one that sends none gets the note's defaults from injection_config(None) (note section 14).
+_HOSTED_LIMITS = replace(
+    InjectionConfig(),
+    paths={path: replace(c, enabled=True) for path, c in InjectionConfig().paths.items()},
+)
+
+
 def _inject(conn: Connection, body: Body) -> Body:
     """Render a push path's injection on the server, which owns the templates (MIT-950).
 
@@ -507,8 +586,9 @@ def _inject(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
-    # The client's settings may only tighten the server's defaults, never loosen them.
-    config = stricter(injection_config(body.get("injection")), InjectionConfig())
+    # The client's settings may only tighten the server's limits, never loosen them.
+    # A client's 0 (an eval session) is parsed, then raised to the server's rate by stricter.
+    config = stricter(injection_config(body.get("injection"), holdout_off=True), _HOSTED_LIMITS)
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
         injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)
@@ -524,6 +604,12 @@ def _prompt(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     at = _aware_time(body.get("at"), "at").isoformat()
     hooks.record_prompt(conn, _session_id(body), {"prompt_sha256": body["prompt_sha256"], "at": at})
+    return {}
+
+
+def _drop_to_entry(conn: Connection, body: Body) -> Body:
+    """Record a full_trace session as entry mode: the client saw it touch others' code."""
+    hooks.session_drops_to_entry(conn, _session_id(body))
     return {}
 
 
@@ -654,7 +740,7 @@ def _stop(conn: Connection, body: Body) -> Body:
             paired=matched_in is not None,
             cost=_cost(body.get("cost")),  # absent from hooks older than MIT-600
             fixed_failing_command=body.get("fixed_failing_command") is True,  # since MIT-652
-            capture=capture_config(body.get("capture")),  # absent from hooks before MIT-945
+            capture=_client_capture(body.get("capture")),
         ),
     )
     if result is None:
@@ -667,6 +753,75 @@ def _stop(conn: Connection, body: Body) -> Body:
         "searched": result.searched,
         "nudge": result.nudge,
     }
+
+
+def _client_capture(value: object) -> CaptureConfig:
+    """Parse the client's capture settings; one that names no trigger never forks.
+
+    Hooks before MIT-945 send none, and before MIT-1021 only detection settings.
+    """
+    if value is None:
+        value = {}
+    return capture_config({"trigger": "off", **value} if isinstance(value, dict) else value)
+
+
+def _capture_claim(conn: Connection, body: Body) -> Body:
+    """Mark the session's new recoveries `forked` for the client's fork (MIT-1021)."""
+    claimed = capture.claim(conn, _session_id(body), capture_config(body.get("capture")))
+    return {"recoveries": [str(recovery_id) for recovery_id in claimed]}
+
+
+def _own_recovery(conn: Connection, body: Body) -> UUID | None:
+    """Return the body's recovery id if it is the key holder's, else None."""
+    recovery_id = UUID(str(body["recovery_id"]))
+    return recovery_id if recovery_reporter(conn, recovery_id) == current_reporter(conn) else None
+
+
+def _capture_begin(conn: Connection, body: Body) -> Body:
+    """Record a fork's start; send its window and prompt, or null for another's recovery.
+
+    The prompt is rendered here, so the version the recovery names is the text the fork gets.
+    """
+    capture_task = UUID(str(body["capture_task_id"]))
+    recovery_id = _own_recovery(conn, body)
+    start = None if recovery_id is None else capture.begin(conn, recovery_id, capture_task)
+    if start is None:
+        return {"window": None}
+    window = start.window
+    return {
+        "prompt": start.prompt,
+        "tools": list(start.tools),
+        "window": {
+            "session_id": window.session_id,
+            "check_kind": window.check_kind,
+            "attempts": window.attempts,
+            "first_failed_at": window.first_failed_at.isoformat(),
+            "passed_at": window.passed_at.isoformat(),
+            "command": window.command,
+            "errors": list(window.errors),
+            "model": window.model,
+        },
+    }
+
+
+def _capture_finish(conn: Connection, body: Body) -> Body:
+    """Record a fork's outcome from what it proposed under its task id, and its cost."""
+    cost, failed = body["cost"], body["failed"]
+    if not isinstance(failed, bool) or not _is_fork_cost(cost):
+        msg = f"failed must be a boolean and cost map {', '.join(_FORK_COST)} to counts."
+        raise InvalidInputError(msg)
+    recovery_id = _own_recovery(conn, body)
+    if recovery_id is None:
+        msg = f"No recovery {body['recovery_id']}."
+        raise InvalidInputError(msg)
+    capture_task = UUID(str(body["capture_task_id"]))
+    return {"status": finish_capture(conn, recovery_id, capture_task, cost, failed=failed)}
+
+
+def _is_fork_cost(value: object) -> bool:
+    if not isinstance(value, dict) or not set(value) <= _FORK_COST:
+        return False
+    return all(_is_int(v) and 0 <= v <= MAX_TOKENS for v in value.values())
 
 
 def _survival(conn: Connection, body: Body) -> Body:

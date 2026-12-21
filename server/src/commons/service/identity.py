@@ -1,7 +1,8 @@
 """Local identity: which reporter this machine acts as.
 
-`commons init` writes the pseudonym to a small JSON config; the MCP server reads it to know
-who is calling in local mode. Hosted mode identifies reporters by API key instead.
+`commons init` writes the pseudonym (by default a random anonymous ID) to a small JSON
+config; the MCP server reads it to know who is calling in local mode. Hosted mode identifies
+reporters by API key instead.
 """
 
 import json
@@ -19,7 +20,7 @@ from commons.domain.injection import InjectionConfig, injection_config
 from commons.domain.models import Agent
 from commons.domain.recoveries import CaptureConfig, capture_config
 from commons.domain.replay import ReplayConfig, replay_config
-from commons.domain.reporters import PrivacyDefault, validate_pseudonym
+from commons.domain.reporters import PrivacyDefault, anonymous_id, validate_pseudonym
 from commons.privacy.redaction import scrub
 from commons.store.connection import Connection, database_label
 from commons.store.models import model_id
@@ -33,6 +34,8 @@ _REQUEST_TEST: ContextVar[bool] = ContextVar("commons_request_test", default=Fal
 _REQUEST_KEY: ContextVar[UUID | None] = ContextVar("commons_request_key", default=None)
 # The MCP client calling this request, as it named itself (note §17's harness).
 _REQUEST_AGENT: ContextVar[Agent | None] = ContextVar("commons_request_agent", default=None)
+# Set to "1" by the eval runner and the tests only: lets `injection.holdout_rate` be 0.
+EVAL_HOLDOUT_OFF = "COMMONS_EVAL_HOLDOUT_OFF"
 
 
 @contextmanager
@@ -99,6 +102,7 @@ class InitResult:
     """What `init` did, for the CLI to report."""
 
     reporter_id: UUID
+    pseudonym: str
     config_path: Path
 
 
@@ -110,14 +114,28 @@ def config_path() -> Path:
     return Path(base) / "agent-commons" / "config.json"
 
 
-def init_reporter(conn: Connection, pseudonym: str, privacy_default: PrivacyDefault) -> InitResult:
-    """Create or reuse the reporter and record it as this machine's identity."""
+def init_reporter(
+    conn: Connection, pseudonym: str | None, privacy_default: PrivacyDefault
+) -> InitResult:
+    """Create or reuse the reporter and record it as this machine's identity.
+
+    Without a pseudonym, keep this machine's existing one, else mint a random anonymous ID.
+    """
+    pseudonym = pseudonym or _saved_pseudonym() or anonymous_id()
     validate_pseudonym(pseudonym)
     reporter_id = upsert_reporter(conn, pseudonym, privacy_default)
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"pseudonym": pseudonym}, indent=2) + "\n", encoding="utf-8")
-    return InitResult(reporter_id=reporter_id, config_path=path)
+    return InitResult(reporter_id=reporter_id, pseudonym=pseudonym, config_path=path)
+
+
+def _saved_pseudonym() -> str | None:
+    try:
+        saved = read_config().get("pseudonym")
+    except NotInitializedError:
+        return None
+    return saved if isinstance(saved, str) else None
 
 
 def read_config() -> dict[str, object]:
@@ -126,10 +144,10 @@ def read_config() -> dict[str, object]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError) as error:
-        msg = f"No reporter identity at {path}. Run `commons init --pseudonym <handle>`."
+        msg = f"No reporter identity at {path}. Run `commons init`."
         raise NotInitializedError(msg) from error
     if not isinstance(config, dict):
-        msg = f"No reporter identity at {path}. Run `commons init --pseudonym <handle>`."
+        msg = f"No reporter identity at {path}. Run `commons init`."
         raise NotInitializedError(msg)
     return config
 
@@ -164,8 +182,24 @@ def configured_test_runners() -> list[str]:
 
 
 def configured_injection() -> InjectionConfig:
-    """Return the config's `injection` section over the defaults (MIT-950)."""
-    return injection_config(read_config().get("injection"))
+    """Return the config's `injection` section over the defaults (MIT-950).
+
+    `holdout_rate` 0 turns the holdout off only when EVAL_HOLDOUT_OFF is "1" in the environment,
+    which only eval and test sessions set; elsewhere it runs at the default rate (MIT-1024).
+    """
+    holdout_off = os.environ.get(EVAL_HOLDOUT_OFF) == "1"
+    return injection_config(read_config().get("injection"), holdout_off=holdout_off)
+
+
+def holdout_zero_ignored() -> bool:
+    """Say whether a config `holdout_rate` of 0 is ignored, outside eval, for the default."""
+    try:
+        raw = read_config().get("injection")
+    except NotInitializedError:
+        return False
+    rate = raw.get("holdout_rate") if isinstance(raw, dict) else None
+    zero = rate == 0 and not isinstance(rate, bool)
+    return zero and os.environ.get(EVAL_HOLDOUT_OFF) != "1"
 
 
 def configured_capture() -> CaptureConfig:

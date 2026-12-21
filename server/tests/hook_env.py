@@ -6,21 +6,25 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 
 from commons.cli.main import main
+from commons.service.identity import EVAL_HOLDOUT_OFF
 
 
 class HookEnv:
     """A committed reporter identity plus a private state dir, for hook tests."""
 
     def __init__(self, database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.database_url = database_url
         self.state_dir = tmp_path / "state"
         self.config_path = tmp_path / "config.json"
         self.monkeypatch = monkeypatch
         monkeypatch.setenv("COMMONS_DATABASE_URL", database_url)
         monkeypatch.setenv("COMMONS_CONFIG", str(self.config_path))
         monkeypatch.setenv("COMMONS_STATE_DIR", str(self.state_dir))
+        monkeypatch.setenv(EVAL_HOLDOUT_OFF, "1")  # init() turns the holdout off
         self.pseudonym = f"hooker-{uuid.uuid4().hex[:8]}"
 
     def init(self, privacy: str = "entry") -> None:
@@ -39,6 +43,14 @@ class HookEnv:
         assert main(["hook", event]) == 0
         out = stdout.getvalue()
         return json.loads(out) if out else None
+
+    def task_id(self, session_id: str) -> str:
+        """Return the task SessionStart made for the session; the hooks don't show it (MIT-1022)."""
+        with psycopg.connect(self.database_url) as conn:
+            row = conn.execute("SELECT id FROM tasks WHERE session_id = %s", (session_id,))
+            found = row.fetchone()
+        assert found is not None
+        return str(found[0])
 
     def log(self) -> str:
         path = self.state_dir / "hooks.log"

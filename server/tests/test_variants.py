@@ -189,7 +189,7 @@ def test_fingerprint_changes_when_any_surface_changes() -> None:
     assert len(base) == 12
     assert base == agent_text.fingerprint(agent_text.VARIANTS["baseline"])  # stable
     seen = {agent_text.fingerprint(v) for v in agent_text.VARIANTS.values()}
-    assert len(seen) == len(agent_text.VARIANTS)  # every variant distinct
+    assert len(seen) == len(set(agent_text.VARIANTS.values()))  # every distinct text its own id
     tweaked = agent_text.Variant(
         agent_text.INSTRUCTIONS + " ", agent_text.PROPOSE, agent_text.SEARCH, agent_text.REPORT
     )
@@ -221,7 +221,8 @@ def test_combined_variants_take_each_surface_from_their_parts(name: str, parts: 
         assert getattr(combined, field.name) == expected, field.name
 
 
-# Unshipped drafts (MIT-625): each changes one surface of the shipped text; `combined` has all.
+# Unshipped drafts (MIT-625): each changes one surface of the agent-driven text (shipped until
+# MIT-1022); `combined` has all.
 DRAFTS = {
     "search-surprise": "instructions",
     "own-mistake": "instructions",
@@ -231,7 +232,7 @@ DRAFTS = {
 
 
 def differing(name: str) -> set[str]:
-    shipped, draft = agent_text.VARIANTS["baseline"], agent_text.VARIANTS[name]
+    shipped, draft = agent_text.VARIANTS[agent_text.AGENT_DRIVEN], agent_text.VARIANTS[name]
     return {
         field.name
         for field in dataclasses.fields(agent_text.Variant)
@@ -261,12 +262,13 @@ def without_drafts(instructions: str) -> str:
 
 @pytest.mark.parametrize("name", ["search-surprise", "own-mistake", "lesson-also-propose"])
 def test_an_instructions_draft_only_adds_its_line_or_swaps_the_search_rule(name: str) -> None:
-    draft, shipped = agent_text.VARIANTS[name], agent_text.VARIANTS["baseline"]
+    draft, shipped = agent_text.VARIANTS[name], agent_text.VARIANTS[agent_text.AGENT_DRIVEN]
     assert without_drafts(draft.instructions) == shipped.instructions
 
 
 def test_the_combined_draft_has_all_four_changes() -> None:
-    combined, shipped = agent_text.VARIANTS["combined"], agent_text.VARIANTS["baseline"]
+    combined = agent_text.VARIANTS["combined"]
+    shipped = agent_text.VARIANTS[agent_text.AGENT_DRIVEN]
     assert differing("combined") == {"instructions", "propose"}
     for line in (
         agent_text.SEARCH_RULE_SURPRISE,
@@ -286,7 +288,7 @@ def test_the_search_draft_covers_surprises_with_no_error_text() -> None:
 
 
 def test_the_example_draft_extends_the_shipped_example_with_a_versioned_app() -> None:
-    shipped = agent_text.VARIANTS["baseline"].propose
+    shipped = agent_text.VARIANTS[agent_text.AGENT_DRIVEN].propose
     draft = agent_text.VARIANTS["propose-example"].propose
     assert draft == shipped + agent_text.APP_EXAMPLE
     environments = re.findall(r"^  environment: (\{.*\})$", draft, re.MULTILINE)
@@ -307,11 +309,7 @@ def every_cause_word() -> set[str]:
 
 
 def examples() -> dict[str, str]:
-    """The draft's added worked example and the skill's `search`, `propose` and `report` examples.
-
-    The `search` and three `propose` blocks are checked whole. Of the `report` block only its
-    free text, `agent_assessment`, is checked: its field name `outcome` contains the cause word
-    "utc", and neither that name nor the enum value `tests_passed` can hint at a cause.
+    """The draft's added worked example and the skill's `search` example, checked whole.
 
     Exempt: the shipped worked example (the whenever `ignore_dst` case in `PROPOSE_EXAMPLES_TOOL`
     and the texts built on it). The hold-out scenario whose cause it named is retired (Question
@@ -322,15 +320,9 @@ def examples() -> dict[str, str]:
     """
     blocks = re.findall(r"```json\n(.*?)```", SKILL.read_text(encoding="utf-8"), re.DOTALL)
     calls = [block for block in blocks if '"symptom"' in block or '"query"' in block]
-    assert len(calls) == 4
-    reports = [json.loads(block) for block in blocks if '"agent_assessment"' in block]
-    assert len(reports) == 1
+    assert len(calls) == 1  # the teaching skill (MIT-1022) shows no `propose` or `report`
     skill = {f"skill example {n}": block for n, block in enumerate(calls, start=1)}
-    return {
-        "propose-example": agent_text.APP_EXAMPLE,
-        **skill,
-        "skill report example": reports[0]["agent_assessment"],
-    }
+    return {"propose-example": agent_text.APP_EXAMPLE, **skill}
 
 
 @pytest.mark.parametrize(("where", "example"), examples().items())
@@ -387,7 +379,9 @@ def test_the_retired_holdouts_old_results_still_load_and_report(
 
 def test_no_draft_ships() -> None:
     shipped = agent_text.VARIANTS["baseline"]
-    assert shipped == agent_text.resolve(agent_text.SHIPPED)
+    assert agent_text.VARIANTS[agent_text.AGENT_DRIVEN] == agent_text.resolve(
+        agent_text.WIDER_TRIGGER
+    )
     assert agent_text.variant() == shipped
     for text in (
         agent_text.SEARCH_RULE_SURPRISE,
@@ -402,7 +396,7 @@ def test_no_draft_ships() -> None:
 # SessionStart line, and `lesson-store` is the eval condition pairing it with
 # `lesson-also-propose`. The hook fills the store in (test_active_store.py).
 def test_the_store_line_draft_changes_only_the_session_start_line() -> None:
-    shipped = agent_text.VARIANTS["baseline"].start_line
+    shipped = agent_text.VARIANTS[agent_text.AGENT_DRIVEN].start_line
     assert differing("store-line") == {"start_line"}
     assert agent_text.VARIANTS["store-line"].start_line == f"{shipped} {agent_text.STORE_LINE}"
     assert "{store}" in agent_text.STORE_LINE
@@ -420,8 +414,7 @@ def test_the_lesson_store_condition_pairs_the_lesson_line_with_the_store_line() 
 def test_the_store_line_does_not_ship() -> None:
     shipped = agent_text.VARIANTS["baseline"]
     assert agent_text.variant() == shipped
-    assert shipped.start_line is not None
-    assert agent_text.STORE_LINE not in shipped.start_line
+    assert shipped.start_line is None  # since MIT-1022 SessionStart shows only pushes
     assert {texts[0] for texts in agent_text.RELEASED_HOOK_TEXTS} == {agent_text.SESSION_START}
 
 

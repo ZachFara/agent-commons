@@ -14,7 +14,6 @@ import pytest
 from fastmcp import Client
 
 import factories
-from commons.domain.entries import Proposal, validate_proposal
 from commons.mcp.server import build_server
 from commons.service import agent_text
 from commons.service.hook_install import commons_hooks
@@ -124,11 +123,10 @@ def test_the_record_prompt_serves_the_record_text(monkeypatch: pytest.MonkeyPatc
     assert asyncio.run(served()) == [agent_text.RECORD_PROMPT]
 
 
-def test_the_shipped_text_is_the_wider_trigger_and_differs_only_in_the_propose_rule() -> None:
-    previous, shipped = agent_text.VARIANTS["previous"], agent_text.resolve(agent_text.SHIPPED)
-    assert (
-        shipped == agent_text.resolve(agent_text.WIDER_TRIGGER) == agent_text.VARIANTS["baseline"]
-    )
+def test_the_agent_driven_text_is_the_wider_trigger_and_differs_only_in_the_propose_rule() -> None:
+    previous = agent_text.VARIANTS["previous"]
+    shipped = agent_text.resolve(agent_text.WIDER_TRIGGER)
+    assert shipped == agent_text.VARIANTS[agent_text.AGENT_DRIVEN]
     assert "a bare error page" in shipped.instructions
     assert "a bare error page" not in previous.instructions
     assert (shipped.propose, shipped.search, shipped.start_line) == (
@@ -143,33 +141,22 @@ DESCRIPTION_LIMIT = 300  # short, so it doesn't crowd the skills list (decision 
 BODY_LIMIT = 4000
 
 
-def test_the_skill_stays_inside_its_budgets_and_its_examples_are_valid_proposals() -> None:
+def test_the_skill_stays_inside_its_budgets_and_teaches_without_orders() -> None:
+    """Zach's note, section 14: the skill "Teaches how to use Commons" (MIT-1022)."""
     text = SKILL.read_text(encoding="utf-8")
     front, body = text.split("---\n", 2)[1:]
     meta = dict(line.split(": ", 1) for line in front.strip().splitlines())
     assert meta["name"] == "agent-commons"
     assert len(meta["description"]) <= DESCRIPTION_LIMIT
     assert len(body) <= BODY_LIMIT
+    # the argument shapes it shows parse, and are only the lookups: commons_get and search
     blocks = [json.loads(b) for b in re.findall(r"```json\n(.*?)```", body, re.DOTALL)]
-    examples = [b for b in blocks if "symptom" in b]
-    # a library version change, a config value, and a tool, the last two with no error text
-    assert len(examples) == 3
-    assert [example["environment"].get("tool") for example in examples[1:]] == [
-        None,
-        "cronie 1.7.2",
+    assert [sorted(block) for block in blocks] == [
+        ["entry_id", "model"],
+        ["environment", "model", "query"],
     ]
-    for example in examples:
-        validate_proposal(
-            Proposal(
-                symptom=example["symptom"],
-                environment=example["environment"],
-                cause=example["cause"],
-                fix=example["fix"],
-                domains=tuple(example["domains"]),
-                repro=None,
-                task_id=uuid.uuid4(),
-            )
-        )
+    for order in ("`propose`", "`report`", "task_id", "Search before", "must", "before finishing"):
+        assert order not in text, order
 
 
 def test_the_plugin_hooks_match_what_join_installs() -> None:

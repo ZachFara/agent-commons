@@ -53,7 +53,9 @@ def outcome(
     *,
     tokens: tuple[int, int] | None = None,
 ) -> uuid.UUID:
-    """Insert a retrieval of the entry in a new task and a used outcome for it; return its id.
+    """Insert a retrieval of the entry in a new task and a used, hook-observed outcome for it.
+
+    Returns the outcome id.
 
     `tokens` is (tokens_in, tokens_out), as the Stop hook records them.
     """
@@ -63,8 +65,9 @@ def outcome(
         "WITH r AS (INSERT INTO retrievals (entry_id, reporter_id, model_id, task_id, query, "
         "rank_position, score_at_retrieval, created_at) VALUES (%s, %s, %s, %s, 'q', 1, 0.5, %s) "
         "RETURNING id) "
-        "INSERT INTO outcomes (retrieval_id, used, outcome, created_at, tokens_in, tokens_out) "
-        "SELECT id, 'yes', %s, %s, %s, %s FROM r RETURNING id",
+        "INSERT INTO outcomes (retrieval_id, used, outcome, created_at, tokens_in, tokens_out, "
+        "evidence) SELECT id, 'yes', %s, %s, %s, %s, '{\"outcome_source\": \"hook\"}' FROM r "
+        "RETURNING id",
         (
             entry_id,
             reporter,
@@ -118,7 +121,10 @@ def retrieval(
     outcome: dict[str, object] | None = None,
     **fields: object,
 ) -> None:
-    """Insert a retrieval in `task_id`, with any column overridden, and `outcome` if given."""
+    """Insert a retrieval in `task_id`, with any column overridden, and `outcome` if given.
+
+    The outcome is hook-observed unless `outcome` gives its own `evidence`.
+    """
     values: dict[str, object] = {
         "entry_id": entry_id,
         "reporter_id": reporter,
@@ -131,4 +137,5 @@ def retrieval(
     }
     retrieval_id = insert(db, "retrievals", {**values, **fields})
     if outcome is not None:
-        insert(db, "outcomes", {"retrieval_id": retrieval_id, **outcome})
+        observed = {"evidence": {"outcome_source": "hook"}}
+        insert(db, "outcomes", {"retrieval_id": retrieval_id, **observed, **outcome})
