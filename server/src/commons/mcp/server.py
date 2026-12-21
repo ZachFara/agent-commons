@@ -116,7 +116,7 @@ def build_server(
         ] = None,
         docs_say: Annotated[str | None, Field(description=_PROPOSE["docs_say"])] = None,
     ) -> dict[str, Any]:
-        if capture:  # a fork's: what this machine observed wins (MIT-1044)
+        if capture and not hosted:  # a local fork's: what this machine observed wins (MIT-1044)
             environment = capture_service.with_observed(
                 environment, capture_service.fork_observed()
             )

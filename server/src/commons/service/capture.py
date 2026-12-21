@@ -148,14 +148,17 @@ class Observed:
     declared: frozenset[str] = frozenset()
 
     def shown(self, recorded: str) -> list[tuple[str, str]]:
-        """Return the locked libraries the prompt shows: the repo's declared or `recorded` names."""
-        named = named_libraries(dict(self.libraries), recorded)
-        kept = [
+        """Return the locked libraries the prompt shows: those `recorded` names, then declared ones.
+
+        Named ones come first, so the cap never cuts the library the error is about.
+        """
+        named = sorted(named_libraries(dict(self.libraries), recorded).items())
+        declared = [
             (name, version)
             for name, version in sorted(self.libraries.items())
-            if name in named or package_name(name) in self.declared
+            if package_name(name) in self.declared and (name, version) not in named
         ]
-        return kept[: agent_text.MAX_CAPTURE_LIBRARIES]
+        return [*named, *declared][: agent_text.MAX_CAPTURE_LIBRARIES]
 
 
 def in_fork() -> bool:
@@ -232,21 +235,31 @@ def outgoing(
 
 
 def fork_observed() -> dict[str, Any]:
-    """Return what the launcher passed a fork's MCP server as observed (`FORK_OBSERVED`); or {}."""
+    """Return what the launcher passed a fork's MCP server as observed; or {}.
+
+    `FORK_OBSERVED` names a file in `run_fork`'s private directory: a big lockfile's versions
+    would not fit in an environment variable.
+    """
     try:
-        found = json.loads(os.environ.get(FORK_OBSERVED) or "{}")
-    except ValueError:
+        found = json.loads(Path(os.environ[FORK_OBSERVED]).read_text(encoding="utf-8"))
+    except (KeyError, OSError, ValueError):
         return {}
     return found if isinstance(found, dict) else {}
 
 
-def with_observed(environment: dict[str, Any], observed: Mapping[str, Any]) -> dict[str, Any]:
+def with_observed(
+    environment: dict[str, Any],
+    observed: Mapping[str, Any],
+    public: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Return a fork's `propose` environment with what this machine observed put in.
 
     Observed values win over the copy's text: each library it names that the repo locks gets
     the locked version, a `tool` that is a locked library gets its version, and the OS is this
-    machine's. No library is added: which ones matter is the copy's call. The checks that
-    follow (`validate_proposal`, `outgoing`, `for_sharing`) are unchanged.
+    machine's. No library is added: which ones matter is the copy's call. With `public` (a
+    call leaving outside full_trace), only a public tool is filled: `outgoing` filters only
+    libraries, so an internal tool's version would leave. The checks that follow
+    (`validate_proposal`, `outgoing`, `for_sharing`) are unchanged.
     """
     libraries = observed.get("libraries")
     locked = (
@@ -260,7 +273,11 @@ def with_observed(environment: dict[str, Any], observed: Mapping[str, Any]) -> d
         filled["libraries"] = {n: locked.get(package_name(n), v) for n, v in named.items()}
     tool = environment.get("tool")
     name = tool.split()[0] if isinstance(tool, str) and tool.split() else None
-    if name is not None and package_name(name) in locked:
+    if (
+        name is not None
+        and package_name(name) in locked
+        and (public is None or package_name(name) in public)
+    ):
         filled["tool"] = f"{name} {locked[package_name(name)]}"
     if isinstance(observed.get("os"), str):
         filled["os"] = observed["os"]
@@ -402,12 +419,15 @@ def run_fork(environment: dict[str, str], cwd: str) -> str:
     """Run the fork's `claude` with `fork_environment`'s values and FORK_FLAGS; return stdout.
 
     The MCP config goes in a file only this user can read: a hosted server's entry holds the
-    API key, which would show in the process list as an argument.
+    API key, which would show in the process list as an argument. The observation goes in one
+    too: a big lockfile's versions would overflow the environment.
     """
     with tempfile.TemporaryDirectory() as private:  # mkdtemp: mode 0700
-        mcp = Path(private, "mcp.json")
-        mcp.write_text(environment["COMMONS_FORK_MCP"], encoding="utf-8")
-        return _run_claude({**environment, "COMMONS_FORK_MCP": str(mcp)}, cwd)
+        files = {}
+        for key, name in (("COMMONS_FORK_MCP", "mcp.json"), (FORK_OBSERVED, "observed.json")):
+            files[key] = str(Path(private, name))
+            Path(files[key]).write_text(environment[key], encoding="utf-8")
+        return _run_claude({**environment, **files}, cwd)
 
 
 def _run_claude(environment: dict[str, str], cwd: str) -> str:

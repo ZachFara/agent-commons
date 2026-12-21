@@ -6,6 +6,7 @@ retry when `propose` refused a `tool` with no version.
 """
 
 import json
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -64,11 +65,28 @@ def proposal(environment: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+TOKEN = "ghp_" + "t" * 36
+# A public library installed from a git URL with a token in it, and an internal CLI.
+LEAKY = capture.Observed(
+    "linux",
+    {
+        "lodash": f"git+https://{TOKEN}@github.com/lodash/lodash.git",
+        "acme-cli": "1.2.0+acme.internal",
+    },
+)
+
+
+def observe(monkeypatch: pytest.MonkeyPatch, path: Path, found: capture.Observed) -> None:
+    """Start the fork's MCP server as `run_fork` does: the observation in a private file."""
+    environment = capture.fork_environment("s", "p", None, {}, ("search", "propose"), found)
+    path.write_text(environment[capture.FORK_OBSERVED], encoding="utf-8")
+    monkeypatch.setenv(capture.FORK_OBSERVED, str(path))
+
+
 @pytest.fixture
-def observed(monkeypatch: pytest.MonkeyPatch) -> None:
+def observed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The fork's MCP server, as the launcher starts it: with what this machine observed."""
-    environment = capture.fork_environment("s", "p", None, {}, ("search", "propose"), OBSERVED)
-    monkeypatch.setenv(capture.FORK_OBSERVED, environment[capture.FORK_OBSERVED])
+    observe(monkeypatch, tmp_path / "observed.json", OBSERVED)
 
 
 def test_the_prompt_shows_the_observed_os_and_the_locked_versions_that_matter() -> None:
@@ -119,6 +137,18 @@ def test_the_prompt_shows_at_most_the_cap_of_libraries() -> None:
     assert prompt.count("> locked library: ") == agent_text.MAX_CAPTURE_LIBRARIES
 
 
+def test_the_library_the_error_names_survives_the_cap() -> None:
+    """Named libraries come first, so a long list of declared ones never pushes them out."""
+    declared = {f"lib{i:03}": "1.0" for i in range(50)}
+    found = capture.Observed(None, {**declared, "zzz-named": "2.0"}, frozenset(declared))
+    prompt = capture.render(start(window(errors=("zzz_named.Error: boom",))), uuid.uuid4(), found)
+    assert prompt is not None
+
+    shown = [line for line in prompt.splitlines() if line.startswith("> locked library: ")]
+    assert len(shown) == agent_text.MAX_CAPTURE_LIBRARIES
+    assert shown[0] == "> locked library: zzz-named 2.0"
+
+
 def test_observed_values_win_and_fill_what_the_fork_could_not_version() -> None:
     observed = {"os": "macos", "libraries": dict(OBSERVED.libraries)}
     assert capture.with_observed(ENVIRONMENT, observed) == FILLED
@@ -167,10 +197,36 @@ def test_the_hosted_proxy_fills_before_the_privacy_rules(
     bind_privacy_mode(session, "entry")
     sent = {k: proposal(ENVIRONMENT)[k] for k in ("symptom", "fix", "environment")}
 
-    assert call(build_fork_proxy(server, session, lambda: frozenset({"pydantic"})), "propose", sent)
+    public = frozenset({"pydantic", "pytest"})
+    assert call(build_fork_proxy(server, session, lambda: public), "propose", sent)
 
     [got] = received
     assert got["environment"] == {**FILLED, "libraries": {"pydantic": "2.12.5"}}
+
+
+@pytest.mark.parametrize("mode", ["entry", "full_trace"])
+def test_an_observed_value_leaves_only_as_the_privacy_rules_allow(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fill runs before `outgoing`: a filled secret is scrubbed, a direct reference dropped
+    outside full_trace, and an internal tool's version is never filled there."""
+    monkeypatch.setenv("COMMONS_STATE_DIR", str(tmp_path / "state"))
+    observe(monkeypatch, tmp_path / "observed.json", LEAKY)
+    session = str(uuid.uuid4())
+    server, received = upstream()
+    bind_privacy_mode(session, mode)
+    environment = {"language": "node 22", "libraries": {"lodash": "4"}, "tool": "acme-cli"}
+    sent = {k: proposal(environment)[k] for k in ("symptom", "fix", "environment")}
+
+    assert call(build_fork_proxy(server, session, lambda: frozenset({"lodash"})), "propose", sent)
+
+    [got] = received
+    assert TOKEN not in str(got)
+    if mode == "entry":
+        assert got["environment"] == {"language": "node 22", "tool": "acme-cli", "os": "linux"}
+    else:
+        assert "[REDACTED:github_token]" in got["environment"]["libraries"]["lodash"]
+        assert got["environment"]["tool"] == "acme-cli 1.2.0+acme.internal"
 
 
 def test_the_machine_observes_the_os_and_the_repos_locked_and_declared_libraries(
@@ -189,9 +245,21 @@ def test_the_machine_observes_the_os_and_the_repos_locked_and_declared_libraries
     assert found.declared == frozenset({"sqlmodel"})
 
 
-def test_the_launcher_hands_the_observation_to_the_forks_server() -> None:
+def test_the_launcher_hands_the_observation_to_the_forks_server_in_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file in the private directory, as the MCP config: big lockfiles overflow a variable."""
+    fake = tmp_path / "claude"  # prints the variable, then the file it names
+    fake.write_text(
+        '#!/bin/sh\nprintf "%s\\0" "$COMMONS_FORK_OBSERVED"\ncat "$COMMONS_FORK_OBSERVED"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     environment = capture.fork_environment("s", "p", None, {}, ("search", "propose"), OBSERVED)
-    assert json.loads(environment[capture.FORK_OBSERVED]) == {
-        "os": "macos",
-        "libraries": dict(OBSERVED.libraries),
-    }
+
+    path, text = capture.run_fork(environment, str(tmp_path)).split("\0")
+
+    assert json.loads(text) == {"os": "macos", "libraries": dict(OBSERVED.libraries)}
+    assert path.endswith("observed.json")
+    assert not Path(path).exists()  # gone with the private directory
