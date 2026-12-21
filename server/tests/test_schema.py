@@ -206,6 +206,7 @@ TABLES = {
         "suspended_at",
         "role",
         "trust_level",
+        "vouched",
     },
     "api_keys": {
         "reporter_id",
