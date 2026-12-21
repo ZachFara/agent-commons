@@ -1089,6 +1089,25 @@ def _judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agent_review_arguments(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="agent_review_action", required=True)
+    prompt = actions.add_parser("prompt", help="Print the reviewer's prompt for an entry.")
+    prompt.add_argument("entry_id", type=UUID)
+    record = actions.add_parser("record", help="Store the reviewer's answers, read from stdin.")
+    record.add_argument("entry_id", type=UUID)
+    record.add_argument("--model", required=True, help="The reviewer's exact model id.")
+
+
+def _agent_review(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        if args.agent_review_action == "prompt":
+            sys.stdout.write(reviews.reviewer_prompt(conn, args.entry_id))
+            return 0
+        result = reviews.record_agent_review(conn, args.entry_id, args.model, sys.stdin.read())
+    sys.stdout.write(f"entry {args.entry_id}: {result.status} (agent review)\n")
+    return 0
+
+
 def _capture_arguments(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="capture_action", required=True)
     run = actions.add_parser(
@@ -1196,6 +1215,11 @@ COMMANDS: dict[str, Command] = {
         "LLM judge (attribution model G, never credited): print a prompt, record answers.",
         _judge,
         _judge_arguments,
+    ),
+    "agent-review": Command(
+        "Agent reviewer: print the prompt and rubric for an entry, record the answers.",
+        _agent_review,
+        _agent_review_arguments,
     ),
     "capture": Command(
         "Capture by fork: `capture run <recovery id>` (Stop runs it unless capture.trigger=off).",
