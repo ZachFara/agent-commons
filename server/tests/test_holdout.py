@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -20,7 +21,12 @@ from commons.domain.search import SearchRequest
 from commons.domain.usage import UseObservation
 from commons.service import holdout, injection, search
 from commons.service.hooks import finish_turn
-from commons.service.identity import acting_as
+from commons.service.identity import (
+    EVAL_HOLDOUT_OFF,
+    acting_as,
+    configured_injection,
+    holdout_zero_ignored,
+)
 from commons.store import contributors, decay, insights, trust
 from commons.store.connection import Connection
 from commons.store.models import model_id
@@ -48,14 +54,33 @@ def logged(db: psycopg.Connection, task_id: uuid.UUID) -> list[tuple[object, ...
 # ---------------------------------------------------------------- config and the draw
 
 
-def test_the_holdout_is_on_by_default_and_only_turns_off_or_stays_in_range() -> None:
+def test_the_holdout_is_on_by_default_and_never_off_outside_eval() -> None:
     assert InjectionConfig().holdout_rate == 0.15
     assert injection_config(None).holdout_rate == 0.15
-    for allowed in (0, 0.1, 0.15, 0.2):
+    for allowed in (0.1, 0.15, 0.2):
         assert injection_config({"holdout_rate": allowed}).holdout_rate == allowed
-    for refused in (0.05, 0.25, 1, -0.1, True, "0.15", None):
+    for refused in (0.05, 0.25, 1, -0.1, True, False, "0.15", None):
         with pytest.raises(InvalidInputError, match="holdout_rate"):
             injection_config({"holdout_rate": refused})
+    for legacy_off in (0, 0.0):  # INSTALL.md once offered 0: it runs at the default instead
+        assert injection_config({"holdout_rate": legacy_off}).holdout_rate == 0.15
+    assert injection_config({"holdout_rate": 0}, holdout_off=True).holdout_rate == 0
+    with pytest.raises(InvalidInputError, match="holdout_rate"):
+        injection_config({"holdout_rate": 0.05}, holdout_off=True)
+
+
+def test_only_an_eval_or_test_session_may_turn_the_holdout_off_in_its_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"injection": {"holdout_rate": 0}}), encoding="utf-8")
+    monkeypatch.setenv("COMMONS_CONFIG", str(config))
+    monkeypatch.delenv(EVAL_HOLDOUT_OFF, raising=False)
+    assert configured_injection().holdout_rate == 0.15
+    assert holdout_zero_ignored()
+    monkeypatch.setenv(EVAL_HOLDOUT_OFF, "1")
+    assert configured_injection().holdout_rate == 0
+    assert not holdout_zero_ignored()
 
 
 def test_the_draw_is_deterministic_and_withholds_about_the_rate() -> None:
@@ -443,7 +468,7 @@ def test_status_flags_pushes_made_with_the_holdout_off(
     assert "holdout OFF" not in capsys.readouterr().out
     query = word()
     factories.entry(db, reporter, symptom=f"{query} broke the build")
-    off = injection_config({"holdout_rate": 0})
+    off = injection_config({"holdout_rate": 0}, holdout_off=True)
 
     injection.decide_injection(db, uuid.uuid4(), Cue("failure", query), off)
 

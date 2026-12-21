@@ -31,6 +31,8 @@ _HOSTED: ContextVar[bool] = ContextVar("commons_hosted", default=False)
 _REQUEST_REPORTER: ContextVar[UUID | None] = ContextVar("commons_request_reporter", default=None)
 _REQUEST_TEST: ContextVar[bool] = ContextVar("commons_request_test", default=False)
 _REQUEST_KEY: ContextVar[UUID | None] = ContextVar("commons_request_key", default=None)
+# Set to "1" by the eval runner and the tests only: lets `injection.holdout_rate` be 0.
+EVAL_HOLDOUT_OFF = "COMMONS_EVAL_HOLDOUT_OFF"
 
 
 @contextmanager
@@ -162,8 +164,24 @@ def configured_test_runners() -> list[str]:
 
 
 def configured_injection() -> InjectionConfig:
-    """Return the config's `injection` section over the defaults (MIT-950)."""
-    return injection_config(read_config().get("injection"))
+    """Return the config's `injection` section over the defaults (MIT-950).
+
+    `holdout_rate` 0 turns the holdout off only when EVAL_HOLDOUT_OFF is "1" in the environment,
+    which only eval and test sessions set; elsewhere it runs at the default rate (MIT-1024).
+    """
+    holdout_off = os.environ.get(EVAL_HOLDOUT_OFF) == "1"
+    return injection_config(read_config().get("injection"), holdout_off=holdout_off)
+
+
+def holdout_zero_ignored() -> bool:
+    """Say whether a config `holdout_rate` of 0 is ignored, outside eval, for the default."""
+    try:
+        raw = read_config().get("injection")
+    except NotInitializedError:
+        return False
+    rate = raw.get("holdout_rate") if isinstance(raw, dict) else None
+    zero = rate == 0 and not isinstance(rate, bool)
+    return zero and os.environ.get(EVAL_HOLDOUT_OFF) != "1"
 
 
 def configured_capture() -> CaptureConfig:

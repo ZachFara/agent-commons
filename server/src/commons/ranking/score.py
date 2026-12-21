@@ -6,23 +6,16 @@ from commons.domain.outcomes import OutcomeSample
 
 PRIOR_MEAN = 0.5
 PRIOR_WEIGHT = 2.0  # the prior counts as two outcomes
-UNKNOWN_RELIABILITY = 0.5
 FULL_WEIGHT_DAYS = 90.0
 HALF_LIFE_DAYS = 90.0
 
 
 def weight(sample: OutcomeSample) -> float:
-    """Return source * use * age weight. Only self-reports are discounted by reliability."""
-    if sample.observed:
-        source = 1.0
-    elif sample.reporter_reliability is None:
-        source = UNKNOWN_RELIABILITY
-    else:
-        source = sample.reporter_reliability
+    """Return use * age weight."""
     age = 1.0
     if sample.age_days > FULL_WEIGHT_DAYS:
         age = 0.5 ** ((sample.age_days - FULL_WEIGHT_DAYS) / HALF_LIFE_DAYS)
-    return source * sample.use * age
+    return sample.use * age
 
 
 def score(samples: Iterable[OutcomeSample]) -> float:
