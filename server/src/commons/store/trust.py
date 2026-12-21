@@ -21,7 +21,7 @@ SELECT rp.id,
    + (SELECT count(*) FROM purges p WHERE p.reporter_id = rp.id AND p.restored_at IS NULL),
   (SELECT count(*) FROM entries e WHERE e.created_by = rp.id AND e.status = 'rejected'
      AND e.superseded_by IS NOT NULL),
-  rp.reliability
+  rp.reliability, rp.vouched
 FROM reporters rp
 """
 
@@ -35,10 +35,7 @@ FROM entries e WHERE {in_queue}
 
 def contributor_histories(conn: Connection) -> dict[UUID, ContributorHistory]:
     """Every reporter's record, for trust levels."""
-    return {
-        row[0]: ContributorHistory(row[1], row[2], row[3], row[4], row[5])
-        for row in conn.execute(_HISTORIES)
-    }
+    return {row[0]: ContributorHistory(*row[1:]) for row in conn.execute(_HISTORIES)}
 
 
 def set_trust_levels(conn: Connection, levels: Mapping[UUID, int]) -> None:
@@ -172,6 +169,11 @@ def confirm(conn: Connection, entry_id: UUID) -> None:
 def set_role(conn: Connection, reporter_id: UUID, role: Role) -> None:
     """Set what the reporter may be issued keys for."""
     conn.execute("UPDATE reporters SET role = %s WHERE id = %s", (role, reporter_id))
+
+
+def set_vouched(conn: Connection, reporter_id: UUID, *, vouched: bool) -> None:
+    """Mark whether an admin vouches for the reporter (MIT-1016)."""
+    conn.execute("UPDATE reporters SET vouched = %s WHERE id = %s", (vouched, reporter_id))
 
 
 def role_of(conn: Connection, reporter_id: UUID) -> Role:

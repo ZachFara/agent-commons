@@ -5,6 +5,7 @@ from psycopg.types.json import Jsonb
 
 from commons.domain.event_rule import EVENT_RULE_VERSION, EventVerdict
 from commons.domain.holdout import HOLDOUT_VERSION, HoldoutCheck
+from commons.domain.models import UNKNOWN_MODEL
 from commons.domain.observations import TaskCost
 from commons.domain.outcomes import OutcomeRecord, Usage
 from commons.domain.survival import SURVIVAL_VERSION, SurvivalVerdict
@@ -40,18 +41,34 @@ def locked_outcome(conn: Connection, retrieval_id: UUID) -> OutcomeRecord | None
         return cursor.fetchone()
 
 
-def save_outcome(conn: Connection, retrieval_id: UUID, record: OutcomeRecord) -> UUID:
-    """Insert or replace the outcome fields for a retrieval and return the outcome id."""
+def save_outcome(
+    conn: Connection, retrieval_id: UUID, record: OutcomeRecord, reported_by: UUID | None = None
+) -> UUID:
+    """Insert or replace the outcome fields for a retrieval and return the outcome id.
+
+    `reported_by` is the reporting model's row. A known model replaces the stored one; hooks
+    (none) and reports without a model (`unknown`) keep it, so unknown only fills a gap.
+    """
     cursor = conn.execute(
-        "INSERT INTO outcomes (retrieval_id, outcome, evidence, agent_assessment) "
-        "VALUES (%s, %s, %s, %s) ON CONFLICT (retrieval_id) DO UPDATE SET "
+        "INSERT INTO outcomes (retrieval_id, outcome, evidence, agent_assessment, "
+        "reported_by_model) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (retrieval_id) DO UPDATE SET "
         # A standing correction of the outcome (decision 0030) wins over later reports.
         "outcome = CASE WHEN EXISTS (SELECT 1 FROM corrections c "
         "  WHERE c.target_table = 'outcomes' AND c.target_id = outcomes.id "
         "  AND c.field = 'outcome' AND c.undone_at IS NULL) "
         "THEN outcomes.outcome ELSE EXCLUDED.outcome END, evidence = EXCLUDED.evidence, "
-        "agent_assessment = EXCLUDED.agent_assessment RETURNING id",
-        (retrieval_id, record.outcome, Jsonb(record.evidence), record.agent_assessment),
+        "agent_assessment = EXCLUDED.agent_assessment, "
+        "reported_by_model = COALESCE(NULLIF(EXCLUDED.reported_by_model, (SELECT id FROM models "
+        "  WHERE provider = '' AND name = %s AND version = '')), "
+        "outcomes.reported_by_model, EXCLUDED.reported_by_model) RETURNING id",
+        (
+            retrieval_id,
+            record.outcome,
+            Jsonb(record.evidence),
+            record.agent_assessment,
+            reported_by,
+            UNKNOWN_MODEL,
+        ),
     )
     return returned_id(cursor.fetchone())
 

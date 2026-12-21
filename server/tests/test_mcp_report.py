@@ -7,6 +7,7 @@ from fastmcp import FastMCP
 from psycopg.types.json import Jsonb
 
 import factories
+from commons.store.outcomes import locked_outcome, save_outcome
 from commons.store.reporters import upsert_reporter
 from mcp_client import call
 
@@ -64,6 +65,64 @@ def test_report_creates_an_outcome(
             task_id,
         )
     ]
+
+
+def reported_model(db: psycopg.Connection, task_id: str) -> str | None:
+    """The model name stored on this task's outcome, read through the view rankings use."""
+    row = db.execute(
+        "SELECT m.name FROM counted_outcomes o JOIN retrievals r ON r.id = o.retrieval_id "
+        "LEFT JOIN models m ON m.id = o.reported_by_model WHERE r.task_id = %s",
+        (task_id,),
+    ).fetchone()
+    assert row is not None
+    name: str | None = row[0]
+    return name
+
+
+def test_report_records_the_reporting_model(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    result = report(server, *retrieved, model="claude-sonnet-5-5")
+    assert "error" not in result
+    assert reported_model(db, retrieved[0]) == "claude-sonnet-5-5"
+
+
+def test_report_without_model_records_unknown(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    report(server, *retrieved)
+    assert reported_model(db, retrieved[0]) == "unknown"
+
+
+def test_a_later_report_without_model_keeps_the_known_one(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    report(server, *retrieved, model="claude-sonnet-5-5")
+    report(server, *retrieved, agent_assessment="Still fine.")
+    assert reported_model(db, retrieved[0]) == "claude-sonnet-5-5"
+
+
+def test_a_later_known_model_replaces_unknown(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    report(server, *retrieved)
+    report(server, *retrieved, model="claude-sonnet-5-5")
+    assert reported_model(db, retrieved[0]) == "claude-sonnet-5-5"
+
+
+def test_hook_writes_keep_the_reported_model(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    task_id, entry_id = retrieved
+    report(server, task_id, entry_id, model="claude-sonnet-5-5")
+    row = db.execute(
+        "SELECT id FROM retrievals WHERE task_id = %s AND entry_id = %s", (task_id, entry_id)
+    ).fetchone()
+    assert row is not None
+    record = locked_outcome(db, row[0])
+    assert record is not None
+    save_outcome(db, row[0], record)  # as the Stop hook does, with no model
+    assert reported_model(db, task_id) == "claude-sonnet-5-5"
 
 
 def test_report_without_outcome_records_unknown(

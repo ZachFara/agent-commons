@@ -10,10 +10,10 @@ from fastmcp import FastMCP
 
 import factories
 from commons.cli.main import main
-from commons.domain.errors import InvalidInputError
+from commons.domain.errors import InvalidInputError, NotFoundError
 from commons.domain.reviews import ReviewRequest
 from commons.domain.trust import ContributorHistory, TrustSettings, trust_level
-from commons.service import duplicates, reviews
+from commons.service import duplicates, reviews, trust
 from commons.service.ranking import rank
 from commons.store.models import model_id
 from commons.store.trust import contributor_histories
@@ -32,6 +32,9 @@ SETTINGS = TrustSettings()
         (ContributorHistory(20, 22, 0, 0, 0.8), 2),
         (ContributorHistory(20, 22, 0, 0, 0.7), 1),
         (ContributorHistory(20, 22, 0, 0, None), 1),
+        (ContributorHistory(0, 0, 0, 0, None, vouched=True), 2),
+        (ContributorHistory(0, 10, 0, 5, 0.1, vouched=True), 2),
+        (ContributorHistory(20, 22, 1, 0, 0.9, vouched=True), 0),
     ],
 )
 def test_trust_levels(history: ContributorHistory, level: int) -> None:
@@ -282,3 +285,43 @@ def test_queue_age_counts_from_when_an_entry_was_reopened(
     finally:
         with psycopg.connect(database_url) as conn:
             conn.execute("UPDATE entries SET status = 'retired' WHERE id = %s", (old,))
+
+
+def test_a_vouched_reporters_next_entry_goes_live_unreviewed(  # MIT-1016
+    server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("commons.service.trust.secrets.randbelow", lambda _n: 1)
+    pseudonym = db.execute("SELECT pseudonym FROM reporters WHERE id = %s", (reporter,)).fetchone()
+    assert pseudonym
+
+    assert trust.vouch(db, pseudonym[0]) == 2
+    result = propose(server)
+
+    assert result["status"] == "approved"
+    assert row(db, result["entry_id"]) == ("approved", True, False, False)
+    assert trust.vouch(db, pseudonym[0], vouched=False) == 0
+    assert row(db, propose(server)["entry_id"]) == ("pending", False, False, False)
+
+
+def test_vouching_for_an_unknown_reporter_fails(db: psycopg.Connection) -> None:
+    with pytest.raises(NotFoundError):
+        trust.vouch(db, f"nobody-{uuid.uuid4().hex[:6]}")
+
+
+def test_vouch_command(
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COMMONS_DATABASE_URL", database_url)
+    monkeypatch.setenv("COMMONS_CONFIG", str(tmp_path / "unused.json"))
+    who = f"vouch-{uuid.uuid4().hex[:6]}"
+    assert main(["admin", "key", "create", who]) == 0
+    capsys.readouterr()
+
+    assert main(["admin", "vouch", who]) == 0
+    assert capsys.readouterr().out == f"{who} is vouched, trust level 2\n"
+    assert main(["admin", "vouch", who, "--off"]) == 0
+    assert capsys.readouterr().out == f"{who} is no longer vouched, trust level 0\n"
+    assert main(["admin", "vouch", f"nobody-{uuid.uuid4().hex[:6]}"]) == 1

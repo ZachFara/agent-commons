@@ -182,6 +182,7 @@ TABLES = {
         "tokens_out",
         "wall_clock_seconds",
         "excluded",
+        "reported_by_model",
     },
     "attribution_verdicts": {
         "retrieval_id",
@@ -206,6 +207,7 @@ TABLES = {
         "suspended_at",
         "role",
         "trust_level",
+        "vouched",
     },
     "api_keys": {
         "reporter_id",

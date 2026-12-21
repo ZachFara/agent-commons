@@ -324,6 +324,11 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     role = actions.add_parser("role", help="Set a reporter's role: contributor|reviewer|admin.")
     role.add_argument("pseudonym")
     role.add_argument("role", choices=ROLES)
+    vouch = actions.add_parser(
+        "vouch", help="Vouch for a reporter: their entries go live at once, still unreviewed."
+    )
+    vouch.add_argument("pseudonym")
+    vouch.add_argument("--off", action="store_true", help="Stop vouching for them.")
     revoke = actions.add_parser("revoke", help="Revoke a reporter's keys; --purge their data.")
     revoke.add_argument("pseudonym")
     revoke.add_argument("--purge", action="store_true", help="Also retire, exclude, suspend.")
@@ -407,6 +412,7 @@ def _admin(args: argparse.Namespace) -> int:
         "correct": _correct,
         "revoke": _revoke,
         "role": _role,
+        "vouch": _vouch,
         "rescan": _rescan,
         "backfill-anchors": _backfill_anchors,
         "relevance-candidates": _relevance_candidates,
@@ -478,6 +484,14 @@ def _role(args: argparse.Namespace) -> int:
     with connect() as conn:
         role = trust.set_role(conn, args.pseudonym, args.role)
     sys.stdout.write(f"{args.pseudonym} is now a {role}\n")
+    return 0
+
+
+def _vouch(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        level = trust.vouch(conn, args.pseudonym, vouched=not args.off)
+    state = "no longer vouched" if args.off else "vouched"
+    sys.stdout.write(f"{args.pseudonym} is {state}, trust level {level}\n")
     return 0
 
 
