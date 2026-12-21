@@ -60,11 +60,9 @@ def render_judge_prompt(entry: JudgedEntry, excerpt: list[str], hide: tuple[str,
     )
 
 
-def parse_answers(
-    text: str, rubric: tuple[tuple[str, str], ...] = RUBRIC
-) -> dict[str, bool | None]:
+def parse_answers(text: str) -> dict[str, bool | None]:
     """Read `key: yes|no|unclear` lines for the rubric's keys (unclear -> None); first wins."""
-    keys = {key for key, _ in rubric}
+    keys = {key for key, _ in RUBRIC}
     answers: dict[str, bool | None] = {}
     for key, answer in _ANSWER.findall(text):
         if key in keys:

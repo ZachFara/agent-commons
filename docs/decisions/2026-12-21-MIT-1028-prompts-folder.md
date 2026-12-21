@@ -28,6 +28,11 @@ Decision:
    missing is no), else reject naming each no. The review records the `review` prompt version
    (new `prompt_kind` value, migration 0068) and `reviews.score`, the share of yes answers. It
    is a provisional agent review like `approve`/`reject`; a human confirms later.
+   The entry sits between `<entry TOKEN>` fences with a fresh random token per render that no
+   field contains, and answer-block tags inside a field are defused. Only the `<answers>` block
+   that ends the reply counts; it must hold exactly one bare `key: yes|no` line per item, else
+   every item is no, and a repeated or conflicting key is no. The judge's lenient parser is not
+   reused: an entry could plant `key: yes` lines a quoting reply repeats.
 
 Consequences: editing a prompt means editing a TOML file and re-capturing `versions.json` (and
 the server or hook snapshots when that text is served). The served text is byte-identical to
