@@ -21,9 +21,10 @@ from commons.cli import hooks as cli_hooks
 from commons.cli.main import main
 from commons.domain.entries import TRIGGER_OF_SOURCE, EntrySource, Proposal
 from commons.domain.errors import InvalidInputError
+from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse
 from commons.domain.recoveries import CaptureConfig, CaptureWindow, CheckKind, capture_config
-from commons.service import agent_text, capture, hook_client, injection
+from commons.service import agent_text, capture, hook_client, injection, trust
 from commons.service.hook_client import HookBackend, LocalBackend
 from commons.service.hook_install import commons_executable
 from commons.store.connection import Connection
@@ -31,6 +32,7 @@ from commons.store.entries import insert_entry
 from commons.store.migrate import MIGRATIONS_DIR
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
+from commons.store.trust import set_trust_levels
 
 TESTS = Path(__file__).parent
 RESULT = json.loads((TESTS / "fixtures" / "capture_fork_result.json").read_text(encoding="utf-8"))
@@ -687,13 +689,24 @@ def test_an_untemplated_signature_is_stored_unverified(
     )
 
 
-def test_a_later_capture_never_rekeys_an_approved_entry(
-    local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
+@pytest.mark.parametrize(
+    "state",  # human_reviewed, provisional, hours before this fork began
+    [(True, False, 0), (True, True, 0), (False, True, 1)],
+    ids=["human-approved", "provisional-then-reviewed", "provisional-before-the-fork"],
+)
+def test_a_later_capture_never_rekeys_an_entry_it_did_not_write(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    state: tuple[bool, bool, int],
 ) -> None:
-    """A client can't point a fork of its own at an entry a human approved (MIT-1043)."""
+    """A client can't point a fork of its own at an earlier entry of its own (MIT-1043)."""
     _, target = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
     db.execute(
-        "UPDATE entries SET status = 'approved', human_reviewed = true WHERE id = %s", (target,)
+        "UPDATE entries SET status = 'approved', human_reviewed = %s, provisional = %s, "
+        "created_at = created_at - make_interval(hours => %s) WHERE id = %s",
+        (*state, target),
     )
     before = stored_signature(db, target)
     row = db.execute("SELECT task_id FROM entries WHERE id = %s", (target,)).fetchone()
@@ -716,6 +729,57 @@ def test_a_later_capture_never_rekeys_an_approved_entry(
         local.finish_capture(recovery_id, row[0], {}, failed=False)
 
 
+def test_a_trusted_reporters_fork_entry_takes_the_observed_signature(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TL2: approved provisionally at propose, keyed all the same; unverified, it waits for a
+    human before it pushes (MIT-1043).
+    """
+    monkeypatch.setattr("commons.service.injection.held_out", lambda *_: False)
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    recover(local, session)
+    hook_client.on_stop(local, session, None, str(tmp_path))
+    recovery_id = recovery_of(db, task_id)[0]
+    report_signature(db, task_id, recovery_id, UNTEMPLATED)  # hosted entry mode: unverified
+
+    def execute(environment: dict[str, str], _cwd: str) -> str:
+        found = re.search(r"Use task_id (\S+) ", environment["COMMONS_FORK_PROMPT"])
+        assert found
+        entry = factories.entry(
+            db, reporter, task_id=found[1], status="pending", symptom=FORK_SYMPTOM
+        )
+        set_trust_levels(db, {reporter: 2})  # vouched: approved provisionally (decision 0028)
+        assert trust.after_propose(db, entry, reporter, risky=False, duplicate=False)
+        return json.dumps(RESULT)
+
+    claimed = capture.Claimed(recovery_id, session)
+    assert capture.run(local, claimed, str(tmp_path), execute=execute) == "captured"
+    entry_id = recovery_of(db, task_id)[2]
+    observed = hook_client.failure_cue(bash(session, 1, FAILURE), failed=True)
+    assert observed is not None
+    state = db.execute("SELECT status::text, provisional FROM entries WHERE id = %s", (entry_id,))
+    assert state.fetchone() == ("approved", True)
+    assert stored_signature(db, entry_id) == (
+        observed.signature,
+        {"error_type": "ValueError", "message_template": ""},
+    )
+
+    def pushed() -> bool:
+        later = str(uuid.uuid4())
+        hook_client.on_session_start(local, later, None, HOOK_VERSION)
+        cue = Cue("failure", "ValueError", signature=observed.signature, error_type="ValueError")
+        return f'commons_get("{entry_id}")' in (local.inject(later, cue) or "")
+
+    assert not pushed()
+    db.execute("UPDATE entries SET human_reviewed = true WHERE id = %s", (entry_id,))
+    assert pushed()
+
+
 def test_the_migration_gives_existing_fork_entries_their_observed_signature(
     local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
 ) -> None:
@@ -726,13 +790,18 @@ def test_the_migration_gives_existing_fork_entries_their_observed_signature(
     part = {**UNTEMPLATED, "error_type": "Error"}
     _, partial = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, part)
     _, reviewed = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
-    expected = {entry: stored_signature(db, entry) for entry in (fits, other, forged, partial)}
+    _, provisional = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    keyed = (fits, other, forged, partial, provisional)
+    expected = {entry: stored_signature(db, entry) for entry in keyed}
     own = injection.error_cue("failure", FORK_SYMPTOM)
     assert own is not None
     db.execute(
         "UPDATE entries SET error_signature_hash = %s, observed_signature = NULL "
         "WHERE id = ANY(%s)",
-        (own.signature, [fits, reviewed]),
+        (own.signature, [fits, reviewed, provisional]),
+    )
+    db.execute(
+        "UPDATE entries SET status = 'approved', provisional = true WHERE id = %s", (provisional,)
     )
     db.execute("UPDATE entries SET human_reviewed = true WHERE id = %s", (reviewed,))
     expected[reviewed] = (own.signature, None)  # no reviewer saw the observed key

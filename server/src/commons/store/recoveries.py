@@ -191,13 +191,15 @@ def start_capture(
 
     Only a recovery waiting for a fork (`pending`, or `forked` by a claim) starts one; one
     that was captured, declined or failed never restarts. The first task named is kept: only
-    entries proposed under it can take the recovery's signature (MIT-1043).
+    entries proposed under it, from then on, can take the recovery's signature (MIT-1043).
     """
     started = conn.execute(
-        "UPDATE recoveries SET capture_status = 'forked', capture_prompt_version_id = %s, "
-        "capture_task_id = coalesce(capture_task_id, %s) "
-        "WHERE id = %s AND capture_status IN ('pending', 'forked') RETURNING id",
-        (prompt_version_id, capture_task, recovery_id),
+        "UPDATE recoveries SET capture_status = 'forked', capture_prompt_version_id = %(v)s, "
+        "capture_started_at = CASE WHEN capture_task_id IS NULL AND %(t)s::uuid IS NOT NULL "
+        " THEN now() ELSE capture_started_at END, "
+        "capture_task_id = coalesce(capture_task_id, %(t)s) "
+        "WHERE id = %(r)s AND capture_status IN ('pending', 'forked') RETURNING id",
+        {"v": prompt_version_id, "t": capture_task, "r": recovery_id},
     ).fetchone()
     return started is not None
 
@@ -211,9 +213,10 @@ def start_capture(
 # of the symptom and the hash is the one those fields give (privacy/error_signatures.py).
 # With no template (hosted outside full_trace) the hash can't be checked; it is still stored,
 # the only key that mode has, and pushes only once a human reviewed the entry (store/search.py).
-# The key is written only while the fork is live and nobody has reviewed the entry: the
-# recovery is `forked`, the entry was proposed under the task its fork started with, and it
-# is pending and not human-reviewed. An approved entry never changes key unseen.
+# The key is written only while the fork is live and no human has reviewed the entry: the
+# recovery is `forked`, the entry was proposed under the task its fork started with, after
+# that start, and it is pending or provisionally approved (a trusted contributor's, still
+# in the review queue's sample) and not human-reviewed. A reviewed entry never changes key.
 _CONSISTENT = """(
     coalesce(o.sig->>'error_type', '') <> ''
     AND o.sig->>'error_type'
@@ -231,7 +234,9 @@ _CONSISTENT = """(
 )"""
 
 _REKEY = (
-    "({consistent} AND e.status = 'pending' AND NOT e.human_reviewed AND r.capture_task_id = %(t)s)"
+    "({consistent} AND NOT e.human_reviewed "
+    "AND (e.status = 'pending' OR (e.status = 'approved' AND e.provisional)) "
+    "AND r.capture_task_id = %(t)s AND e.created_at >= r.capture_started_at)"
 ).replace("{consistent}", _CONSISTENT)
 
 
