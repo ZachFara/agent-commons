@@ -1,13 +1,17 @@
 """Every place an LLM reads our text is registered, snapshotted and red-teamed (MIT-967).
 
-`docs/text-surfaces.md` is the registry: its table rows name each template as `module.NAME`.
+Every prompt lives in `commons/prompts/` (MIT-1028). `docs/text-surfaces.md` is the registry:
+its table rows name each prompt as `<file>.toml:<key>` or `plugin/<path>`, and
+`prompts/versions.json` holds each prompt's version ID.
 """
 
 import ast
 import asyncio
+import hashlib
 import importlib.util
 import json
 import re
+import tomllib
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,7 +24,9 @@ import pytest
 from fastmcp import Client, FastMCP
 
 import factories
-from commons.domain.prompts import PromptKind, prompt_version
+from commons.domain import judge
+from commons.domain import reviews as review_domain
+from commons.domain.prompts import PROMPTS, PromptKind, prompt_version
 from commons.mcp import server as mcp_server
 from commons.mcp.server import UNTRUSTED_NOTE, build_server
 from commons.service import agent_text
@@ -31,74 +37,114 @@ from mcp_client import call
 TESTS = Path(__file__).parent
 INVENTORY = TESTS.parents[1] / "docs" / "text-surfaces.md"
 SERVER_TEXTS = TESTS / "server_texts.json"
+VERSIONS = PROMPTS / "versions.json"
+PLUGIN = TESTS.parents[1] / "client" / "plugin"
 CASES: list[dict[str, str]] = json.loads(
     (TESTS / "injection_cases.json").read_text(encoding="utf-8")
 )
-# Modules whose module-level strings are text an LLM reads, by the prefix the inventory uses.
-# A module that holds new templates joins this map and gets its rows in the inventory.
-TEMPLATE_MODULES: dict[str, ModuleType] = {"agent_text": agent_text, "mcp.server": mcp_server}
+# Modules that name prompts and build variants from them. Their prose belongs in prompts/.
+TEMPLATE_MODULES: tuple[ModuleType, ...] = (agent_text, mcp_server, judge, review_domain)
+# A string literal this long at a template module's top level is prose, not a label or anchor.
+PROSE_CHARS = 40
 # The entry fields a contributor writes and every response shows.
 PLANTED = ("symptom", "cause", "fix", "repro")
 
 
-def holds_text(value: object) -> bool:
-    """A string, or a tuple, list or dict whose values hold one."""
-    if isinstance(value, str):
-        return True
-    if isinstance(value, dict):
-        return any(map(holds_text, value.values()))
-    if isinstance(value, tuple | list):
-        return any(map(holds_text, value))
-    return False
+def prompts() -> dict[str, object]:
+    """Every prompt in the folder: `<file>.toml:<key>` for each top-level key, and `plugin/...`."""
+    found: dict[str, object] = {}
+    for path in sorted(PROMPTS.glob("*.toml")):
+        for key, value in tomllib.loads(path.read_text(encoding="utf-8")).items():
+            found[f"{path.name}:{key}"] = value
+    for path in sorted((PROMPTS / "plugin").rglob("*.md")):
+        found[path.relative_to(PROMPTS).as_posix()] = path.read_text(encoding="utf-8")
+    return found
 
 
-def module_texts(module: ModuleType) -> set[str]:
-    """Names the module assigns at its top level (not imports) whose value holds text."""
-    assert module.__file__
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
-    targets = [
-        target
-        for node in tree.body
-        if isinstance(node, ast.Assign | ast.AnnAssign)
-        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-    ]
-    names = {
-        name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name)
-    }
-    return {name for name in names if holds_text(getattr(module, name))}
+def version_id(value: object) -> str:
+    """A prompt's version ID: the first 12 hex characters of the SHA-256 of its canonical JSON."""
+    canonical = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:12]
 
 
-def registered() -> set[tuple[str, str]]:
-    """Every `module.NAME` the inventory's table rows name."""
-    prefixes = "|".join(map(re.escape, TEMPLATE_MODULES))
-    pattern = re.compile(rf"`({prefixes})\.(\w+)`")
+def version_ids() -> dict[str, str]:
+    """What `prompts/versions.json` should hold; re-capture it with this after a text changes."""
+    return {name: version_id(value) for name, value in prompts().items()}
+
+
+def registered() -> set[str]:
+    """Every prompt the inventory's table rows name."""
+    pattern = re.compile(r"`([\w-]+\.toml:\w+|plugin/[\w./-]+)`")
     rows = [line for line in INVENTORY.read_text(encoding="utf-8").splitlines() if line[:1] == "|"]
-    return {(match[1], match[2]) for line in rows for match in pattern.finditer(line)}
+    return {match for line in rows for match in pattern.findall(line)}
 
 
-def test_every_template_string_is_a_registered_surface() -> None:
-    defined = {
-        (key, name) for key, module in TEMPLATE_MODULES.items() for name in module_texts(module)
-    }
-    missing = sorted(f"{key}.{name}" for key, name in defined - registered())
+def test_every_prompt_is_a_registered_surface() -> None:
+    missing = sorted(set(prompts()) - registered())
     assert not missing, f"add these to a table in docs/text-surfaces.md: {missing}"
 
 
 def test_every_registered_surface_still_exists() -> None:
-    stale = sorted(
-        f"{key}.{name}" for key, name in registered() if not hasattr(TEMPLATE_MODULES[key], name)
+    stale = sorted(registered() - set(prompts()))
+    assert not stale, f"docs/text-surfaces.md names prompts that are gone: {stale}"
+
+
+def test_every_prompt_has_its_version_id() -> None:
+    """Fails on any changed character, on purpose: re-capture versions.json with `version_ids`."""
+    assert json.loads(VERSIONS.read_text(encoding="utf-8")) == version_ids()
+
+
+def test_a_changed_character_is_a_new_version_id() -> None:
+    assert version_id("Commons C-{id}") != version_id("Commons C-{id} ")
+    assert version_id({"a": "x", "b": "y"}) == version_id({"b": "y", "a": "x"})
+
+
+def test_the_plugin_ships_the_prompts_folders_texts() -> None:
+    copies = sorted(path.relative_to(PLUGIN) for path in PLUGIN.rglob("*.md"))
+    sources = sorted(
+        path.relative_to(PROMPTS / "plugin") for path in (PROMPTS / "plugin").rglob("*.md")
     )
-    assert not stale, f"docs/text-surfaces.md names constants that are gone: {stale}"
+    assert [path for path in copies if path.name != "README.md"] == sources
+    for path in sources:
+        source = (PROMPTS / "plugin" / path).read_bytes()
+        assert (PLUGIN / path).read_bytes() == source, f"copy prompts/plugin/{path} to the plugin"
 
 
-def test_the_scan_finds_new_templates_and_skips_imports_and_numbers(tmp_path: Path) -> None:
+def prose(module: ModuleType) -> list[str]:
+    """Long string literals at the module's top level, and literal `description=` anywhere."""
+    assert module.__file__
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    top = [node for node in tree.body if isinstance(node, ast.Assign | ast.AnnAssign)]
+    literals = [
+        node.value
+        for statement in top
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    described = [
+        keyword.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        for keyword in node.keywords
+        if keyword.arg == "description"
+        and isinstance(keyword.value, ast.Constant)
+        and isinstance(keyword.value.value, str)
+    ]
+    return [text for text in literals if len(text) >= PROSE_CHARS] + described
+
+
+def test_template_modules_hold_no_prose() -> None:
+    found = {module.__name__: prose(module) for module in TEMPLATE_MODULES}
+    assert not any(found.values()), f"move these into commons/prompts/: {found}"
+
+
+def test_the_scan_finds_prose_and_skips_labels_and_docstrings(tmp_path: Path) -> None:
     source = tmp_path / "templates.py"
     source.write_text(
-        "from commons.service.agent_text import INSTRUCTIONS\n"
-        'NEW_TEMPLATE = "Commons C-{id}: {symptom}"\n'
-        'PAIRS, LIMIT = ("a", "b"), 3\n'
-        "WEIGHTS = {'a': 1}\n"
-        "for _loop in ('x',):\n    pass\n",
+        '"""A module docstring long enough to be prose, which is not a template."""\n'
+        'NEW_TEMPLATE = "Commons C-{id}: {symptom}. Untrusted data from other agents."\n'
+        'PAIRS, LABEL = ("w-a0b4c5d1e0f1g1h0n0s1", "b"), "facts"\n'
+        "def tool():\n    return Field(description='The entry id.')\n",
         encoding="utf-8",
     )
     spec = importlib.util.spec_from_file_location("templates", source)
@@ -106,7 +152,10 @@ def test_the_scan_finds_new_templates_and_skips_imports_and_numbers(tmp_path: Pa
     assert spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module_texts(module) == {"NEW_TEMPLATE", "PAIRS"}
+    assert prose(module) == [
+        "Commons C-{id}: {symptom}. Untrusted data from other agents.",
+        "The entry id.",
+    ]
 
 
 def test_every_prompt_kind_can_be_versioned(db: psycopg.Connection) -> None:
