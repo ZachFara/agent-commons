@@ -599,13 +599,14 @@ written known-entry scenarios.
 
 `docs/eval/configs/real-sweep.json` runs the 18 variants, Sonnet, 3 runs each, under four
 variants: `off` (arm `none`: no commons at all), `pull-only` (as in `push-vs-pull.json`),
-`push` (defaults, holdout 0) and `push-low-bar` (failure and test_output at 0.2, so a new
-entry needs relevance 0.4 rather than 0.6). 216 sessions:
+`push` (defaults, holdout 0) and `push-no-index` (`push` with `session_index_size` 0, so only
+the action paths push: failure, test_output, install, edit, stop, compaction). `push` against
+`push-no-index` separates the SessionStart index from the rest. 216 sessions:
 
 ```
 uv run python tools/agent_eval.py config docs/eval/configs/real-sweep.json
 uv run python tools/agent_eval.py report --condition real-sweep-off --condition real-sweep-pull-only \
-  --condition real-sweep-push --condition real-sweep-push-low-bar
+  --condition real-sweep-push --condition real-sweep-push-no-index
 ```
 
 Whether each real failure would push its seed, with no model
@@ -613,7 +614,9 @@ Whether each real failure would push its seed, with no model
 (`server/tests/fixtures/real_failures.json`; hold-out scenarios on the host, GitHub tasks in
 their containers) with the locked versions of the libraries its output names, then the hooks'
 cue is built from it and `decide_injection` asked about a store holding only the seed. Score
-is relevance x version factor x the prior 0.5; `push` needs 0.3, `push-low-bar` 0.2. Both
+is relevance x version factor x the prior 0.5; `push` and `push-no-index` need 0.3, and "low
+bar" is failure and test_output lowered to 0.2 (a new entry then needs relevance 0.4 rather
+than 0.6; not a sweep variant, since this table answers it). Both
 failure paths (`failure`, and `test_output` through `tail -n 30`) give the same result. "Index"
 is the SessionStart index of the repo's declared dependencies, under `push`:
 
@@ -639,7 +642,7 @@ is the SessionStart index of the repo's declared dependencies, under `push`:
 | gh-table-extraction-bool-form | fastapi 0.147.0 | bare assertion | none | | | n | n | y |
 | gh-ultraplot-colormap-contains | matplotlib 3.11.2 | bare assertion | none | | | n | n | y |
 
-Of the 18 measured: the failure paths push 5 under `push` and 7 under `push-low-bar`; the index
+Of the 18 measured: the failure paths push 5 under `push` and 7 at the low bar; the index
 shows 11 at session start. What that means for the sweep:
 
 - **Bare assertions find nothing.** Eight fail on an `assert` whose values share no word with
@@ -651,8 +654,8 @@ shows 11 at session start. What that means for the sweep:
   every repo declaring the library at a compatible major, including eight whose failure can't
   push. A version range's lower bound counts as its version, so `pytest>=7` and
   `pydantic>=1.8` read as other majors and are skipped. `push` against `pull-only` therefore
-  measures the index plus the failure paths; `push-low-bar` differs from `push` only on
-  `real-py314-itertools-copy` and `hard-py314-lazy-annotations`.
+  measures the index plus the failure paths, and `push-no-index` the failure paths alone. A
+  low bar of 0.2 would add only `real-py314-itertools-copy` and `hard-py314-lazy-annotations`.
 - **Wording mattered** near the line. A shorter symptom for `real-py314-itertools-copy` (just
   the error line) scores 0.359 and would push; naming `'Order'` rather than `'Decimal'` in
   `hard-py314-lazy-annotations` scores 0.309. `hard-sqlmodel-legacy-rows` pushes only because

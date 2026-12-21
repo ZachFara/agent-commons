@@ -34,9 +34,10 @@ CONFIG = json.loads((ROOT / "docs/eval/configs/real-sweep.json").read_text(encod
 FAILURES = json.loads(
     (Path(__file__).parent / "fixtures/real_failures.json").read_text(encoding="utf-8")
 )
-# Whether each real failure pushes its seed under the `push` and `push-low-bar` variants (both
-# failure paths agree), and whether SessionStart's index of the repo's declared dependencies
-# shows it under `push`. Computed 2026-12-20; a change here changes what the sweep can show.
+# Whether each real failure pushes its seed under the `push` and `push-no-index` variants, and
+# under the default with failure and test_output lowered to 0.2 (both failure paths agree), and
+# whether SessionStart's index of the repo's declared dependencies shows it under `push`.
+# Computed 2026-12-20; a change here changes what the sweep can show.
 PUSHED: dict[str, tuple[bool, bool, bool]] = {
     "real-sqlmodel-utc": (True, True, True),
     "real-whenever-ignore-dst": (True, True, True),
@@ -113,8 +114,13 @@ def seeded_entry(conn: psycopg.Connection, name: str) -> uuid.UUID:
     return entry
 
 
+# Not a sweep variant: this table answers it. Only two more scenarios push (README).
+LOW_BAR = {"holdout_rate": 0, "failure": {"min_score": 0.2}, "test_output": {"min_score": 0.2}}
+
+
 def pushed(conn: psycopg.Connection, cue: Cue, variant: str) -> tuple[uuid.UUID, ...]:
-    config = injection_config(CONFIG["variants"][variant]["injection"])
+    raw = LOW_BAR if variant == "low-bar" else CONFIG["variants"][variant]["injection"]
+    config = injection_config(raw)
     shown = injection.decide_injection(conn, uuid.uuid4(), cue, config)
     return () if shown is None else shown.entry_ids
 
@@ -135,9 +141,9 @@ def test_the_real_failure_pushes_its_seed_as_recorded(
     cue = cue_for(root, failure["output"], failure["exit_code"], piped=piped, test_command=command)
     entry = seeded_entry(store, name)
 
-    found = [entry in pushed(store, cue, variant) for variant in ("push", "push-low-bar")]
+    found = [entry in pushed(store, cue, v) for v in ("push", "push-no-index", "low-bar")]
 
-    assert tuple(found) == PUSHED[name][:2]
+    assert tuple(found) == (PUSHED[name][0], *PUSHED[name][:2])
 
 
 @pytest.mark.parametrize("name", PUSHED)
@@ -147,6 +153,7 @@ def test_the_session_index_shows_the_seed_as_recorded(store: psycopg.Connection,
     cue = Cue("session_index", " ".join(libraries), {"libraries": libraries})
 
     assert (bool(libraries) and entry in pushed(store, cue, "push")) == PUSHED[name][2]
+    assert entry not in pushed(store, cue, "push-no-index")
 
 
 def test_every_real_scenario_has_a_seed_and_the_sweep_runs_each() -> None:

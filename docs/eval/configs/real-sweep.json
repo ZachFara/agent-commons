@@ -40,12 +40,8 @@
     "push": {
       "injection": {"holdout_rate": 0}
     },
-    "push-low-bar": {
-      "injection": {
-        "holdout_rate": 0,
-        "failure": {"min_score": 0.2},
-        "test_output": {"min_score": 0.2}
-      }
+    "push-no-index": {
+      "injection": {"holdout_rate": 0, "session_index_size": 0}
     }
   }
 }
