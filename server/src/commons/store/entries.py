@@ -130,7 +130,8 @@ def scan_row(conn: Connection, entry_id: UUID) -> dict[str, Any]:
 
 _SCAN_COLUMNS = (
     "SELECT id, status::text AS status, symptom, environment, cause, fix, repro, domains, "
-    "task_id, failed_approaches, risk_report, provisional AND NOT human_reviewed AS unreviewed "
+    "task_id, failed_approaches, risk_report, injection_check, "
+    "provisional AND NOT human_reviewed AS unreviewed "
     "FROM entries e "
 )
 _SCANNABLE = (

@@ -14,7 +14,7 @@ from commons.domain.models import Agent
 from commons.domain.reviews import ReviewRequest
 from commons.domain.risks import RISK_DETECTOR, RISK_DETECTOR_VERSION
 from commons.privacy.risks import INVISIBLE, RISKS
-from commons.service import reviews
+from commons.service import rescan, reviews
 from commons.service.anchors import applies_to
 from mcp_client import call
 from test_mcp_propose import proposal
@@ -123,22 +123,44 @@ def test_a_retrieval_records_the_agent_it_was_shown_to(
     assert rows == [(agent,), (agent,)]
 
 
-def test_an_agent_review_records_its_agent_and_prompt_version(
+def test_an_agent_review_records_its_agent_model_and_prompt_version(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
     agent_reviewed = factories.entry(db, reporter, status="pending")
     human_reviewed = factories.entry(db, reporter, status="pending")
 
-    call(server, "approve", {"entry_id": str(agent_reviewed)})
+    call(server, "approve", {"entry_id": str(agent_reviewed), "model": "claude-opus-5-5"})
     reviews.review(db, ReviewRequest(human_reviewed, "approve", None, "human"))
 
     rows = db.execute(
-        "SELECT r.agent, p.kind::text FROM reviews r "
+        "SELECT r.agent, m.name, p.kind::text FROM reviews r "
+        "LEFT JOIN models m ON m.id = r.model_id "
         "LEFT JOIN prompt_versions p ON p.id = r.prompt_version_id "
         "WHERE r.entry_id = ANY(%s) ORDER BY r.entry_id = %s DESC",
         ([agent_reviewed, human_reviewed], agent_reviewed),
     ).fetchall()
-    assert rows == [(TEST_CLIENT, "server"), (None, None)]
+    assert rows == [(TEST_CLIENT, "claude-opus-5-5", "server"), (None, None, None)]
+
+
+@pytest.mark.parametrize(
+    "check", [None, {"detector": RISK_DETECTOR, "version": RISK_DETECTOR_VERSION - 1}]
+)
+def test_a_rescan_restamps_an_old_detector_version_without_reopening(
+    db: psycopg.Connection, reporter: uuid.UUID, check: dict[str, object] | None
+) -> None:
+    clean = {"scanned": True, "findings": []}
+    entry_id = factories.entry(
+        db, reporter, provisional=True, risk_report=clean, injection_check=check
+    )
+
+    (found,) = [c for c in rescan.rescan(db, apply=True) if c.entry_id == entry_id]
+
+    assert (found.before, found.after, found.reopened) == ({}, {}, False)
+    stamp, status, report = fields(db, entry_id, "injection_check", "status", "risk_report")
+    assert isinstance(stamp, dict)
+    assert stamp["version"] == RISK_DETECTOR_VERSION
+    assert (status, report) == ("approved", clean)
+    assert entry_id not in {c.entry_id for c in rescan.rescan(db, apply=True)}
 
 
 @pytest.mark.parametrize(

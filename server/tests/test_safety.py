@@ -18,7 +18,7 @@ import factories
 from commons.cli.main import main
 from commons.domain.errors import NotFoundError, RateLimitedError
 from commons.domain.lifecycle import FixedIn
-from commons.domain.risks import RISK_LABELS
+from commons.domain.risks import RISK_DETECTOR, RISK_DETECTOR_VERSION, RISK_LABELS
 from commons.domain.search import SearchRequest
 from commons.privacy import risks
 from commons.service import corrections, keys, lifecycle, purges, rescan, search
@@ -125,7 +125,12 @@ def rescan_entries(db: psycopg.Connection, reporter: uuid.UUID, word: str) -> li
         ),
         factories.entry(db, reporter, fix=fix, provisional=True, risk_report=clean),
         factories.entry(db, reporter, fix=fix, status="pending", risk_report=clean),
-        factories.entry(db, reporter, risk_report=Jsonb(stripped)),
+        factories.entry(
+            db,
+            reporter,
+            risk_report=Jsonb(stripped),
+            injection_check={"detector": RISK_DETECTOR, "version": RISK_DETECTOR_VERSION},
+        ),
         factories.entry(db, reporter, fix="Upgrade\u200b Jinja2.", risk_report=clean),
         factories.entry(
             db,

@@ -8,6 +8,10 @@ human has reviewed that gains a finding goes back to the queue (0028: any findin
 provisional approval). A retired entry is never reopened. Restoring an entry rescans it the
 same way, since a rescan skips entries out of search.
 
+An entry the current detector version has not stamped (`injection_check`, note §17) counts as
+changed even when its findings are the same: applied, it is re-stamped, never reopened, so the
+stored version always names the detector that produced the scores.
+
 The text is never changed: invisible characters still in it are reported, not stripped
 (changing text is a revision, which the admin editor makes).
 """
@@ -17,6 +21,7 @@ from typing import Any
 from uuid import UUID
 
 from commons.domain.entries import Proposal
+from commons.domain.risks import RISK_DETECTOR_VERSION
 from commons.privacy.risks import scan_proposal
 from commons.service import events
 from commons.service.identity import current_key
@@ -41,7 +46,7 @@ class Rescanned:
 
 
 def rescan(conn: Connection, *, apply: bool) -> list[Rescanned]:
-    """Return every entry whose findings change; with `apply`, store them and reopen."""
+    """Return every entry whose findings or detector stamp change; with `apply`, store them."""
     changed = []
     with conn.transaction():
         for row in scannable_entries(conn, lock=apply):
@@ -85,7 +90,9 @@ def _rescanned(row: dict[str, Any]) -> Rescanned | None:
     stored: dict[str, Any] = row["risk_report"]
     before = _counts(stored)
     after = _scan(row, before)
-    if after == before and stored.get("scanned"):
+    check = row["injection_check"] or {}
+    current = check.get("version") == RISK_DETECTOR_VERSION
+    if after == before and stored.get("scanned") and current:
         return None
     gained = set(after) - set(before)
     reopen = bool(gained) and row["status"] == "approved" and bool(row["unreviewed"])

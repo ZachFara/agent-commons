@@ -126,6 +126,7 @@ TABLES = {
         "reason",
         "source",
         "agent",
+        "model_id",
         "prompt_version_id",
     },
     "retrievals": {

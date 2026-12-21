@@ -5,7 +5,7 @@ from commons.domain.errors import InvalidInputError, NotFoundError
 from commons.domain.prompts import PromptVersion
 from commons.domain.reviews import PendingEntry, ReviewRequest, review_state, validate_review
 from commons.privacy.redaction import scrub
-from commons.service.identity import current_agent, current_reporter
+from commons.service.identity import current_agent, current_model, current_reporter
 from commons.service.trust import demote
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
@@ -30,12 +30,16 @@ class ReviewResult:
 
 
 def review(
-    conn: Connection, request: ReviewRequest, *, prompt: PromptVersion | None = None
+    conn: Connection,
+    request: ReviewRequest,
+    *,
+    prompt: PromptVersion | None = None,
+    model: str | None = None,
 ) -> ReviewResult:
     """Record a review by this machine's reporter and update the entry (decision 0005).
 
     `prompt` is the text the MCP server served the reviewing agent; an agent review records
-    it with the calling agent (note §17).
+    it with the calling agent and its `model` (note §17).
     """
     validate_review(request)
     if request.reason is not None:
@@ -50,7 +54,11 @@ def review(
             msg = "Entry is retired; it can no longer be reviewed."
             raise InvalidInputError(msg)
         if request.source == "agent":
-            served = (current_agent().as_json(), prompt_version_id(conn, prompt))
+            served = (
+                current_agent().as_json(),
+                current_model(conn, model),
+                prompt_version_id(conn, prompt),
+            )
             add_review(conn, request, reviewer, served)
         else:
             add_review(conn, request, reviewer)

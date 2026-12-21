@@ -46,16 +46,17 @@ def add_review(
     conn: Connection,
     request: ReviewRequest,
     reviewed_by: UUID,
-    served: tuple[dict[str, object] | None, UUID | None] = (None, None),
+    served: tuple[dict[str, object] | None, UUID | None, UUID | None] = (None, None, None),
 ) -> None:
     """Record a review. clock_timestamp() keeps reviews in one transaction ordered.
 
-    `served` is an agent review's agent and the prompt version it was served (note §17).
+    `served` is an agent review's agent, model and the prompt version it was served (note §17).
     """
-    agent, prompt_version_id = served
+    agent, model_id, prompt_version_id = served
     conn.execute(
-        "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source, agent, "
-        "prompt_version_id, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
+        "INSERT INTO reviews (entry_id, reviewed_by, decision, reason, source, agent, model_id, "
+        "prompt_version_id, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
         (
             request.entry_id,
             reviewed_by,
@@ -63,6 +64,7 @@ def add_review(
             request.reason,
             request.source,
             None if agent is None else Jsonb(agent),
+            model_id,
             prompt_version_id,
         ),
     )

@@ -187,6 +187,7 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         *,
         entry_id: EntryIdArg,
         reason: Annotated[str | None, Field(description="Optional note on why.")] = None,
+        model: ModelArg = None,
     ) -> dict[str, Any]:
         """Provisionally approve an entry. Recorded as an agent review; a human confirms later."""
         request = ReviewRequest(
@@ -194,19 +195,20 @@ def build_server(connection: ConnectionFactory = connect, *, hosted: bool = Fals
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             require_review_scope()
-            result = reviews.review(conn, request, prompt=version)
+            result = reviews.review(conn, request, prompt=version, model=model)
         return _review_json(entry_id, result)
 
     def reject(
         *,
         entry_id: EntryIdArg,
         reason: Annotated[str, Field(description="Why the entry is wrong or not useful.")],
+        model: ModelArg = None,
     ) -> dict[str, Any]:
         """Provisionally reject an entry. Recorded as an agent review; a human confirms later."""
         request = ReviewRequest(entry_id=entry_id, decision="reject", reason=reason, source="agent")
         with structured_errors(), calling_reporter(), connection() as conn:
             require_review_scope()
-            result = reviews.review(conn, request, prompt=version)
+            result = reviews.review(conn, request, prompt=version, model=model)
         return _review_json(entry_id, result)
 
     def pending() -> dict[str, Any]:

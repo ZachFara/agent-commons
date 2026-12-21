@@ -40,7 +40,8 @@ ALTER TABLE entries
       '$.findings[*] ? (@.kind == "agent_directed" || @.kind == "invisible_unicode")')::int
     END) STORED,
   -- Which detector produced the scores, its version and when it ran, so scores of different
-  -- detector versions aren't mixed. NULL for entries scanned before versions were recorded.
+  -- detector versions aren't mixed. NULL until a scan records it: `commons admin rescan --apply`
+  -- re-stamps every entry whose version is missing or out of date.
   ADD COLUMN injection_check jsonb;
 
 -- The agent a retrieval was shown to: harness and its version, and whether a subagent. The
@@ -49,9 +50,11 @@ ALTER TABLE retrievals ADD COLUMN using_agent jsonb;
 -- SELECT * views freeze their columns (0010): recreate it to show the new one.
 CREATE OR REPLACE VIEW counted_retrievals AS SELECT * FROM retrievals WHERE NOT excluded;
 
--- An agent review's harness (and whether a subagent) and the prompt version it was served.
+-- An agent review's harness (and whether a subagent), its model and the prompt version it
+-- was served.
 ALTER TABLE reviews
   ADD COLUMN agent jsonb,
+  ADD COLUMN model_id uuid REFERENCES models (id),
   ADD COLUMN prompt_version_id uuid REFERENCES prompt_versions (id);
 
 -- Backfill what is known (kind as text: a fresh database adds the enum value in this same
