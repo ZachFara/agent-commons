@@ -2,26 +2,21 @@
 
 import json
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
-from starlette.testclient import TestClient
 
 import factories
 from commons.domain.commands import MAX_KEY_LENGTH, PlannedInstall, planned_install
 from commons.domain.injection import Cue, InjectionConfig, injection_config
 from commons.domain.search import SearchHit
 from commons.service import hook_client, injection
-from commons.service.keys import create_key
 from commons.store.connection import Connection
 from commons.store.reporters import find_reporter
 from commons.store.search import anchored_hits
-from commons.web.app import build_app
 from hook_env import HookEnv
 
 
@@ -320,36 +315,3 @@ def test_install_and_edit_push_less_readily_than_a_failure() -> None:
     assert paths["edit"].min_score > paths["failure"].min_score
     assert paths["install"].enabled
     assert not paths["edit"].enabled  # on only when the config turns it on
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_a_hosted_clients_config_turns_the_edit_path_on(
-    db: psycopg.Connection, *, enabled: bool
-) -> None:
-    @contextmanager
-    def test_connection() -> Iterator[Connection]:
-        yield db
-
-    pseudonym = unique("hosted-edit-")
-    key = create_key(db, pseudonym, admin=False)
-    reporter = find_reporter(db, pseudonym)
-    assert reporter is not None
-    name = unique("conf") + ".ini"
-    entry_id = factories.entry(db, reporter, anchors=Jsonb([{"kind": "file", "value": name}]))
-    http = TestClient(
-        build_app(test_connection, hosted=True), headers={"authorization": f"Bearer {key}"}
-    )
-    session_id = str(uuid.uuid4())
-    task_id = http.post("/api/hooks/session-start", json={"session_id": session_id}).json()[
-        "task_id"
-    ]
-    inject: dict[str, Any] = {"session_id": session_id, "path": "edit", "query": name}
-    if enabled:
-        inject["injection"] = {"edit": {"enabled": True}}
-
-    assert http.post("/api/hooks/inject", json=inject).status_code == 200
-
-    pushed = db.execute(
-        "SELECT entry_id FROM retrievals WHERE task_id = %s AND path = 'edit'", (task_id,)
-    ).fetchall()
-    assert pushed == ([(entry_id,)] if enabled else [])

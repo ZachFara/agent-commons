@@ -106,18 +106,21 @@ def used_outcomes(conn: Connection) -> dict[UUID, list[UsedOutcome]]:
     found: dict[UUID, list[UsedOutcome]] = defaultdict(list)
     rows = conn.execute(_USED_OUTCOMES, {"success": list(SUCCESS_OUTCOMES)}).fetchall()
     for entry_id, model, seen, at, success, entry_libraries, asked in rows:
-        names = (
-            {name.lower() for name in entry_libraries}
-            if isinstance(entry_libraries, dict)
-            else set()
-        )
-        versions = {
-            name: version
-            for name, version in (asked.items() if isinstance(asked, dict) else ())
-            if name.lower() in names and isinstance(version, str)
-        }
+        versions = asked_versions(entry_libraries, asked)
         found[entry_id].append(UsedOutcome(model, seen, at, bool(success), versions))
     return dict(found)
+
+
+def asked_versions(entry_libraries: object, asked: object) -> dict[str, str]:
+    """Return the asker's versions of the entry's own libraries (both jsonb `libraries`)."""
+    names = (
+        {name.lower() for name in entry_libraries} if isinstance(entry_libraries, dict) else set()
+    )
+    return {
+        name: version
+        for name, version in (asked.items() if isinstance(asked, dict) else ())
+        if name.lower() in names and isinstance(version, str)
+    }
 
 
 def snapshot_series(

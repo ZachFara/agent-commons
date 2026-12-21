@@ -88,6 +88,7 @@ from commons.service.identity import (
 from commons.service.injection import inject_for_session
 from commons.service.local_state import (
     append_spool,
+    bind_lower_privacy_mode,
     bind_privacy_mode,
     bound_privacy_mode,
     cached_frequencies,
@@ -95,7 +96,9 @@ from commons.service.local_state import (
     cached_public_packages,
     claim_refresh,
     count_skipped_injection,
+    drop_to_entry_owed,
     install_key,
+    owe_drop_to_entry,
     prune_spools,
     read_spool,
     save_frequencies,
@@ -187,7 +190,8 @@ class LocalBackend:
         """
         with self._connection() as conn:
             task_id = hooks.session_start(conn, session_id, model, prompt=prompt)
-            bind_privacy_mode(session_id, privacy_mode(conn, current_reporter(conn), task_id))
+            mode = privacy_mode(conn, current_reporter(conn), task_id)
+        bind_lower_privacy_mode(session_id, mode)
         return task_id
 
     def tool_use(
@@ -332,7 +336,7 @@ class RemoteBackend:
         body = {"session_id": session_id, "model": model, "prompt_hash": prompt.hash[:12]}
         started = self._post("session-start", body)
         mode = started.get("privacy_mode")
-        bind_privacy_mode(session_id, mode if isinstance(mode, str) else None)
+        bind_lower_privacy_mode(session_id, mode if isinstance(mode, str) else None)
         return UUID(started["task_id"])
 
     def tool_use(
@@ -768,9 +772,14 @@ def refresh_registries() -> None:
 def on_session_start(
     backend: HookBackend, session_id: str, model: str | None, prompt: PromptVersion
 ) -> UUID:
-    """Prune old spools, then create or resume the task with the hook version it shows."""
+    """Prune old spools, then create or resume the task with the hook version it shows.
+
+    A drop to entry the store has not acknowledged is sent again (MIT-1038).
+    """
     prune_spools()
-    return backend.session_start(session_id, model, prompt)
+    task_id = backend.session_start(session_id, model, prompt)
+    _send_owed_drop(backend, session_id)
+    return task_id
 
 
 def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
@@ -788,11 +797,12 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     is entry mode from that call on (MIT-1026): Read, Edit, Write, MultiEdit, NotebookEdit,
     and Grep when its path is one file. A read through Bash (`cat`, `sed -n`, `grep`) or a Grep
     over a folder is not checked: its paths are in free text, so the session stays full_trace.
+    The drop is owed until the store acknowledges it, and sent again on each later call.
     """
     full_trace = bound_privacy_mode(use.session_id) == "full_trace"
     if use.file_path and full_trace and others_code(Path(use.file_path)):
         bind_privacy_mode(use.session_id, "entry")  # this machine sends less at once
-        backend.drop_to_entry(use.session_id)
+        owe_drop_to_entry(use.session_id, owed=True)
     if use.command is not None:
         append_spool(use.session_id, _command_record(use))
     where = {"path": use.file_path} if use.file_path else {}
@@ -806,38 +816,54 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     file_change, env_change = _file_change(use), _env_change(use)
     lookup = _scrubbed(use.doc_lookup)
     parts = (test_run, command_run, file_change, lookup, env_change)
+    _send_owed_drop(backend, use.session_id)  # after the local spool, before anything else
     if any(part is not None for part in parts):
         backend.tool_use(use.session_id, test_run, file_change, lookup, command_run, env_change)
+
+
+def _send_owed_drop(backend: HookBackend, session_id: str) -> None:
+    """Send the session's owed drop to entry; it stays owed until the store acknowledges it."""
+    if drop_to_entry_owed(session_id):
+        backend.drop_to_entry(session_id)  # a failure propagates: the hook logs it, owed stays
+        owe_drop_to_entry(session_id, owed=False)
 
 
 def others_code(file: Path) -> bool:
     """Say whether git blame gives any line of `file` to someone other than the user.
 
-    The user is the repo's `user.email`; uncommitted lines are theirs. A file outside a repo or
-    untracked is not others' code. A file in a repo git won't read safely (`survival.run_git`:
-    another user's, or a partial clone) is, as is one whose blame runs out of time: a session
-    never stays full_trace because blame could not clear the file.
+    The user is the repo's `user.email`; uncommitted lines are theirs. Symlinks are followed
+    first, so a link is judged by its target in the target's repo. A file outside a repo, or
+    one git lists as untracked, is not others' code. Every other doubt fails closed
+    (MIT-1038): a repo whose top level another user owns or git won't read safely
+    (`survival.run_git`: a partial clone), a blame that fails or runs out of time, or a
+    symlink loop. A session never stays full_trace because blame could not clear the file.
     """
-    folder = file.parent
-    if not folder.is_dir():
-        return False
-    ran: list[Path] = []
-
-    def blame_file(env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
-        ran.append(file)
-        return _blame(file, env)
-
     try:
-        blame = survival.run_git(folder, blame_file, raise_timeout=True, timeout=BLAME_TIMEOUT)
+        file = file.resolve()
+    except (OSError, RuntimeError):  # 3.11 and 3.12 raise RuntimeError on a symlink loop
+        return True
+    folder = file.parent
+    # A filesystem walk, so git never runs in an unsafe repo; run_git checks who owns `top`.
+    parents = (folder, *folder.parents) if folder.is_dir() else ()
+    top = next((path for path in parents if (path / ".git").exists()), None)
+    return top is not None and _blamed_on_others(file, top)
+
+
+def _blamed_on_others(file: Path, top: Path) -> bool:
+    """Blame `file` in the repo at `top`; True unless every line is the user's or it's untracked."""
+    try:
+        blame = survival.run_git(
+            top, lambda env: _blame(file, env), raise_timeout=True, timeout=BLAME_TIMEOUT
+        )
     except subprocess.TimeoutExpired:
         return True
-    if not ran:  # git declined; a filesystem walk, so git never runs in an unsafe repo
-        return any((parent / ".git").exists() for parent in (folder, *folder.parents))
+    if blame is None:  # not in HEAD, git failed, or git declined: only "untracked" clears it
+        return survival.run_git(top, lambda env: _list_file(file, env)) != ""
     user = survival.run_git(
-        folder,
+        top,
         lambda env: subprocess.run(
             ["/usr/bin/env", "git", "config", "user.email"],
-            cwd=folder,
+            cwd=file.parent,
             env=env,
             capture_output=True,
             text=True,
@@ -848,7 +874,7 @@ def others_code(file: Path) -> bool:
     # Porcelain puts file lines after a tab, so only headers start with "author-mail ".
     authors = {
         line.removeprefix("author-mail ").lower()
-        for line in (blame or "").splitlines()
+        for line in blame.splitlines()
         if line.startswith("author-mail ")
     }
     return bool(authors - {f"<{(user or '').strip().lower()}>", "<not.committed.yet>"})
@@ -862,6 +888,23 @@ def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]
     """
     return subprocess.run(
         ["/bin/sh", "-c", 'exec git blame --porcelain --no-textconv HEAD -- "$COMMONS_BLAME_FILE"'],
+        cwd=file.parent,
+        env={**env, "COMMONS_BLAME_FILE": file.name},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=BLAME_TIMEOUT,
+    )
+
+
+def _list_file(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """Run `git ls-files` on the file alone: empty output means untracked (MIT-1038)."""
+    return subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            'exec git --literal-pathspecs ls-files -- "$COMMONS_BLAME_FILE"',
+        ],
         cwd=file.parent,
         env={**env, "COMMONS_BLAME_FILE": file.name},
         capture_output=True,

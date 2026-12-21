@@ -55,20 +55,24 @@ Built:
 - entry fields of the Dec 2026 design (migration 0029, MIT-949): `error_signature_hash` (indexed) of the symptom; `anchors`, the files (repo-relative), packages with version ranges, commands (command keys) and flags the fix points to, derived by `domain/anchors.py` on every write and by `commons admin backfill-anchors`; `failed_approaches`, an optional `propose` argument, redacted and risk-scanned, kept out of search hits; `attempts`, `time_to_fix_seconds` and `command_length`, NULL until capture writes them; `source` (captured, docs, github_issue, changelog, seed, import).
 - entry provenance (migration 0054, MIT-947): `trigger_type` (agent, fork, stop_hook, extractor, fallback, manual, seed, import), set from `source` on insert and `fork` once a capture fork's run finishes; `capture_cost`, the fork's cost, on a forked entry.
 - capture configs (migration 0055, MIT-948): `capture_config` and `capture_config_hash` on tasks and entries. Stop records the session's capture settings on its task through an allow-list (`domain/recoveries.CAPTURE_RECORD_FIELDS`: `min_failures`, `window_minutes`, `match_description`, `trigger_type`, `capture_prompt_version`, `checklist_version` (the capture prompt's, which holds the checklist), `matcher_version` (`commands.KEY_VERSION`), `error_signature_version` (`NORMALIZER_VERSION`), `model` when `capture.model` sets one), hashed as SHA-256 of canonical JSON; a fork's entries copy their recovery's task's. With `capture.randomize`, each session runs under one of `capture.configs`, picked by a hash of its session id. The Overview's Capture configs table counts recoveries, forks, proposals and approved entries per hash; its helpful-rate column waits for attribution (M3).
+- the note's section 17 fields (migration 0064, MIT-1027): on entries `content_hash` (generated: SHA-256 of symptom, cause and fix, each lowercased with whitespace collapsed; NULL once deleted; propose flags a live entry with the same hash as a duplicate candidate scored 1.0), `schema_version` (1), `pool` (`public`), `verification` (a fork's passing check, `<check kind>: <command key>`), `applies_to_versions` (`name==version` of the fix's library, derived with the anchors and by `commons admin backfill-anchors`; deletion clears it, `verification` and `author_agent`), `author_agent` (harness and version from the MCP client's clientInfo, else, on a hosted stateless call that carries none, the first `name/version` of its User-Agent; and `subagent`, false for forks), `risk_score` and `prompt_injection_score` (generated from `risk_report`: 1 when the scanner matched a risky or an agent-directed or hidden-character pattern, 0 when not, NULL unscanned) and `injection_check` (detector, version, when it ran); `retrievals.using_agent` (harness and version, `subagent`; `claude-code` for pushes); `reviews.agent`, `reviews.model_id` and `reviews.prompt_version_id` on agent reviews. Credits wait for the pricing decision (MIT-975).
 - prompt_versions: the server and hook texts served, hashed, with `prompt_version_id` on searches, retrievals and entries and `tasks.hook_prompt_version_id` (decision `2026-11-07-MIT-566-prompt-versions`).
 
 **Planned** (Dec 2026, not in the schema yet; each lands with its ticket's migration):
 
-- entries: `pool` (public or a company's private pool), `deleted_at`.
+- private pools behind `entries.pool` (M5).
 - retrievals: `path` (which querying path), `injected` (false when held out), `template_version`, `tokens_injected`.
 
-How the note's fields map onto what exists:
+How the note's fields map onto what exists (names kept, MIT-1027):
 
-- Risk score: `risk_report` already covers it.
-- Applies-to versions: `fixed_in` covers the upper bound; `environment` carries the versions seen.
+- Contributions are `entries`; `contribution_id` is `entry_id`, `contributed_at` is `created_at`, `contributor_id` is `created_by`.
+- `text`: the structured `symptom`, `cause` and `fix` (plus `repro`); `labels`: `domains`.
 - Privacy tier: `privacy_mode`, with `local` as a destination rather than a value (decision 0014).
-- Secrets scan: `redaction_report`. Human and agent reviews: `reviews` and `human_reviewed`.
-- Author agent: `created_by_model`; template versions: the `prompt_versions` machinery.
+- Risk score: `risk_score` beside the labels in `risk_report`. Secrets scan: `redaction_report`.
+- Applies-to versions: `applies_to_versions` is the version verified; `fixed_in` is the upper bound a retirement sets.
+- Author agent: `author_agent` for the harness and `created_by_model` for the model; `using_agent` and `retrievals.model_id` likewise. Template versions: the `prompt_versions` machinery.
+- `human_review` and `agent_reviews`: one `reviews` row per review (source human, agent or auto), with `human_reviewed` on the entry; an agent review keeps its `agent`, its `model_id` (from `approve`'s and `reject`'s `model`) and reviewer `prompt_version_id`. No score: agents approve or reject.
+- `status`: quarantined is `pending`. `attribution_model` verdicts are `attribution_verdicts`.
 - Counterfactual replay (attribution model D): `counterfactual_runs` exists.
 - Diff check (model B) and plain self-report (model F): `attribution_verdicts` rows `diff_check` and `self_report`, copied from each outcome's `used` and `agent_assessment` by a trigger (migration 0036).
 - Verifiable self-report (model E) and LLM judge (model G), never credited: `verifiable_self_report` from `report`'s `applied` claim and the Stop hook's check of the quote (migration 0041), and `llm_judge` from `commons judge prompt` and `commons judge record`, run by hand (decision 2026-12-20-MIT-962-self-report-and-judge).
@@ -120,7 +124,7 @@ Rules in every mode:
 
 ## 7. Ranking and attribution
 
-v0 (built; decision 0017): score = Bayesian success rate over each retrieval's layered credited verdict (`credited_verdicts`, migration 0063, decision `2026-12-20-MIT-1024-layered-credit`) where it is helpful or harmful, weighted by the diff check's diff_match, prior 0.5, decaying outcomes older than 90 days. An outcome only an agent reported credits nothing, so no score is weighted by reporter reliability, and retirement (decay) reads only hook-observed outcomes. Search orders by relevance times this score (decisions 0012, 0025). `commons rank` writes ranking_snapshots nightly.
+v0 (built; decision 0017): score = Bayesian success rate over each retrieval's layered credited verdict (`credited_verdicts`, migration 0063, decision `2026-12-20-MIT-1024-layered-credit`) where it is helpful or harmful, weighted by the diff check's diff_match, prior 0.5, decaying outcomes older than 90 days. An outcome only an agent reported credits nothing, so no score is weighted by reporter reliability, and retirement (decay) reads only hook-observed outcomes. Search orders by relevance times this score (decisions 0012, 0025). `commons rank` writes ranking_snapshots nightly, and first retires every entry whose credited verdicts of the last 90 days are more than `COMMONS_RETIRE_HARMFUL_RATE` (0.5) harmful, with at least 5 such verdicts and harm from 2 reporters, counting only replay or TL1+ reporters other than the author (a store of one reporter counts its own and needs one), and every entry no credited verdict found helpful in 180 days. An entry a human approved, or harmful only from the library or model version where its helpful rate fell, goes back to the queue flagged instead. The Queue page lists both until a human acts (decision `2026-12-20-MIT-1029-auto-retire`).
 
 Attribution (**planned**, M3; decision `2026-12-19-MIT-941-layered-attribution`). Eight models, each writing its own verdict on a retrieval:
 

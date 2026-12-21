@@ -31,10 +31,15 @@ def flag_duplicates(
     """Store the existing entries a new proposal most resembles; return them."""
     current = settings()
     retries = store.same_task_entries(conn, proposal.task_id, reporter_id)
-    found = similar_entries(conn, proposal.symptom, exclude=[entry_id], limit=MAX_CANDIDATES)
+    # The same content (note §17 content_hash) is a sure duplicate, however generic its words.
+    exact = store.same_content(conn, entry_id, MAX_CANDIDATES)
+    similar = similar_entries(
+        conn, proposal.symptom, exclude=[entry_id, *exact], limit=MAX_CANDIDATES
+    )
+    found = [(other, 1.0) for other in exact] + similar
     candidates = [
         Candidate(other, score, same_task=other in retries)
-        for other, score in found
+        for other, score in found[:MAX_CANDIDATES]
         if score >= current.threshold
     ]
     link = candidates[0].entry_id if candidates and current.action == "link" else None

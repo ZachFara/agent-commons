@@ -339,6 +339,11 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     )
     vouch.add_argument("pseudonym")
     vouch.add_argument("--off", action="store_true", help="Stop vouching for them.")
+    _injection_arguments(
+        actions.add_parser(
+            "injection", help="Show or set what this store pushes; clients can only narrow it."
+        )
+    )
     revoke = actions.add_parser("revoke", help="Revoke a reporter's keys; --purge their data.")
     revoke.add_argument("pseudonym")
     revoke.add_argument("--purge", action="store_true", help="Also retire, exclude, suspend.")
@@ -346,7 +351,8 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
     revoke.add_argument("--reason", help="Why (required with --purge).")
     revoke.add_argument("--by", help="Who is acting (your pseudonym; needed for --purge).")
     backfill = actions.add_parser(
-        "backfill-anchors", help="Derive anchors and error signatures for stored entries."
+        "backfill-anchors",
+        help="Derive anchors, error signatures and applies-to versions for stored entries.",
     )
     backfill.add_argument("--apply", action="store_true", help="Store them (default: dry run).")
     rescans = actions.add_parser("rescan", help="Rerun the risk scanner over stored entries.")
@@ -374,6 +380,15 @@ def _admin_arguments(parser: argparse.ArgumentParser) -> None:
         "refresh-packages", help="Refresh the public package list (daily; MIT-970)."
     )
     packages.add_argument("--force", action="store_true", help="Refresh even if fresh.")
+
+
+def _injection_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--reporter", help="One reporter's settings, over the deployment's.")
+    change = parser.add_mutually_exclusive_group()
+    change.add_argument(
+        "--set", dest="settings", help='An injection object, e.g. \'{"edit": {"enabled": true}}\'.'
+    )
+    change.add_argument("--clear", action="store_true", help="Remove them: back to the defaults.")
 
 
 def _correct_arguments(parser: argparse.ArgumentParser) -> None:
@@ -423,6 +438,7 @@ def _admin(args: argparse.Namespace) -> int:
         "revoke": _revoke,
         "role": _role,
         "vouch": _vouch,
+        "injection": _injection,
         "rescan": _rescan,
         "backfill-anchors": _backfill_anchors,
         "relevance-candidates": _relevance_candidates,
@@ -505,14 +521,46 @@ def _vouch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _injection(args: argparse.Namespace) -> int:
+    reporter: str | None = args.reporter
+    settings: str | None = args.settings
+    with connect() as conn:
+        if settings is None and not args.clear:
+            stored = injection_service.stored_store_injection(conn, reporter)
+        else:
+            stored = injection_service.configure_store_injection(
+                conn, reporter, None if args.clear else _json_object(settings)
+            )
+    sys.stdout.write(json.dumps(stored or {}, sort_keys=True) + "\n")
+    return 0
+
+
+def _json_object(text: str | None) -> dict[str, object]:
+    try:
+        value = json.loads(text or "")
+    except json.JSONDecodeError as error:
+        msg = f"--set must be a JSON object: {error.msg}."
+        raise InvalidInputError(msg) from error
+    if not isinstance(value, dict):
+        msg = "--set must be a JSON object."
+        raise InvalidInputError(msg)
+    return value
+
+
 def _backfill_anchors(args: argparse.Namespace) -> int:
     apply: bool = args.apply
     with connect() as conn:
         changed = anchors.backfill(conn, apply=apply)
     for found in changed:
+        before, after = found.before, found.after
+        versions = (
+            f"  applies to {before.applies_to} -> {after.applies_to}"
+            if before.applies_to != after.applies_to
+            else ""
+        )
         sys.stdout.write(
-            f"{found.entry_id}  signature {found.before.signature} -> {found.after.signature}  "
-            f"anchors {len(found.before.anchors)} -> {len(found.after.anchors)}\n"
+            f"{found.entry_id}  signature {before.signature} -> {after.signature}  "
+            f"anchors {len(before.anchors)} -> {len(after.anchors)}{versions}\n"
         )
     done = "backfilled" if apply else "would change; nothing written (use --apply)"
     sys.stdout.write(f"{len(changed)} entr(ies) {done}\n")
@@ -932,11 +980,20 @@ def _rate(rate: float | None, n: int) -> str:
 
 def _rank(_args: argparse.Namespace) -> int:
     with connect() as conn:
-        count = ranking.rank(conn)
+        count, retired, flagged = ranking.rank(conn)
         signatures, tested, signal = ranking.difficulty_check(conn)
     sys.stdout.write(
         f"ranked {count} approved entries\n"
-        f"difficulty for {signatures} error signatures\n"
+        + "".join(
+            f"retired {entry_id} automatically; the Queue page says why, restore it from the "
+            "dashboard if that's wrong\n"
+            for entry_id in retired
+        )
+        + "".join(
+            f"sent {entry_id} back to the review queue: the retire rules flagged it\n"
+            for entry_id in flagged
+        )
+        + f"difficulty for {signatures} error signatures\n"
         + (
             f"command length: too few recoveries to test ({tested}); not used\n"
             if signal is None

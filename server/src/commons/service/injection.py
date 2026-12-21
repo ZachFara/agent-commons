@@ -12,16 +12,25 @@ from typing import Literal
 from uuid import UUID
 
 from commons.domain.commands import planned_install
-from commons.domain.injection import Cue, InjectionConfig, PushPath, clip
+from commons.domain.errors import NotFoundError
+from commons.domain.injection import Cue, InjectionConfig, PushPath, clip, injection_config
+from commons.domain.models import HOOK_HARNESS, Agent
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
-from commons.service import agent_text
+from commons.service import agent_text, events
 from commons.service.environments import find_shared, shared_hits
-from commons.service.identity import current_model, current_reporter, test_traffic
+from commons.service.identity import current_key, current_model, current_reporter, test_traffic
 from commons.service.rates import limit
 from commons.store.connection import Connection
+from commons.store.injection_settings import (
+    clear_injection,
+    injection_settings,
+    set_injection,
+    stored_injection,
+)
 from commons.store.prompt_versions import prompt_version_id
+from commons.store.reporters import find_reporter
 from commons.store.retrievals import (
     Push,
     Pushed,
@@ -52,6 +61,55 @@ class Injection:
 
     text: str
     entry_ids: tuple[UUID, ...]
+
+
+def store_injection(conn: Connection) -> InjectionConfig:
+    """Return a hosted store's injection config for the calling reporter (MIT-1039).
+
+    The operator's settings (`commons admin injection`) over the design's defaults; a client's
+    own config may only narrow it.
+    """
+    return injection_config(injection_settings(conn, current_reporter(conn)))
+
+
+def configure_store_injection(
+    conn: Connection, pseudonym: str | None, injection: dict[str, object] | None
+) -> dict[str, object] | None:
+    """Set (or with None clear) the deployment's or one reporter's injection config.
+
+    Return what is stored now. Refuses what a push would refuse, so a stored config always
+    parses; the holdout stays on (a 0 runs at the default rate).
+    """
+    reporter_id = _settings_owner(conn, pseudonym)
+    if injection is None:
+        clear_injection(conn, reporter_id)
+    else:
+        injection_config(injection)
+        set_injection(conn, reporter_id, injection)
+    actor = current_key()
+    events.event(
+        "admin_action",
+        severity="NOTICE",
+        action="injection",
+        ok=True,
+        result=f"{'cleared' if injection is None else 'set'} for {pseudonym or 'the deployment'}",
+        key_id=None if actor is None else str(actor),
+    )
+    return stored_injection(conn, reporter_id)
+
+
+def stored_store_injection(conn: Connection, pseudonym: str | None) -> dict[str, object] | None:
+    """Return the deployment's (None) or one reporter's stored injection config, if set."""
+    return stored_injection(conn, _settings_owner(conn, pseudonym))
+
+
+def _settings_owner(conn: Connection, pseudonym: str | None) -> UUID | None:
+    if pseudonym is None:
+        return None
+    if (reporter_id := find_reporter(conn, pseudonym)) is None:
+        msg = f"No reporter {pseudonym!r}."
+        raise NotFoundError(msg)
+    return reporter_id
 
 
 def held_out(task_id: UUID, entry_id: UUID, rate: float) -> bool:
@@ -287,6 +345,7 @@ def log_pushes(conn: Connection, cue: PushCue, pushes: list[Push]) -> None:
         model_id=current_model(conn, None),  # Stop sets the task's observed model on its rows
         prompt_version_id=None,
         excluded=test_traffic(),  # a test key's retrievals never count (decision 0030)
+        agent=Agent(HOOK_HARNESS),
     )
     version_id = prompt_version_id(conn, agent_text.injection_version())
     if version_id is None:
