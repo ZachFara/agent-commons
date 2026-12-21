@@ -1,11 +1,14 @@
 """The recovery-detection ablation (MIT-1034): replay, configurations, scores, the summary."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from tools import detection_eval
+
+from commons.domain.recoveries import TaskEvent
 
 TEST = "uv run pytest tests/test_a.py"
 FAILED = "FAILED tests/test_a.py::test_x - assert 1 == 2\n1 failed in 0.10s\n"
@@ -169,3 +172,13 @@ def test_a_pair_is_read_again_from_its_transcript(
     assert kinds == ["test_run", "command_run", "file_change", "test_run", "command_run"]
     on = detection_eval.capture(detection_eval.EVERY, 1)
     assert detection_eval.predict(replayed, "entry", on) == (True, True)
+
+
+def test_a_pair_replay_keeps_an_unknown_later_run_unknown() -> None:
+    """MIT-1040: `npx eslint . || true` can't pass, so the replay can't make it pass."""
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    unknown = TaskEvent("command_run", at, {"at": "t", "key": "eslint .", "exit_code": None})
+    failed = TaskEvent("command_run", at, {"at": "t", "key": "eslint .", "exit_code": 1})
+    passed, _ = detection_eval.pair_replays([unknown], "t")
+    assert passed[0].data["exit_code"] is None
+    assert detection_eval.pair_replays([failed], "t")[0][0].data["exit_code"] == 0

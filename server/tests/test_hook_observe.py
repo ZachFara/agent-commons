@@ -123,6 +123,19 @@ def test_test_runs_record_exit_codes(
     ]
 
 
+def test_a_background_start_is_unknown_and_a_timeout_failed(
+    env: HookEnv, session: tuple[str, str], database_url: str
+) -> None:
+    """MIT-1040: `run_in_background` returns at start; a timed-out call failed (124)."""
+    session_id, task_id = session
+    started = bash(session_id, "npm run build", "Command running in background")
+    started["tool_input"]["run_in_background"] = True
+    env.run("post-tool-use", started)
+    env.run("post-tool-use-failure", bash_failed(session_id, "npm run build", "Command timed out"))
+
+    assert [run["exit_code"] for run in command_runs(database_url, task_id)] == [None, 124]
+
+
 def test_a_piped_test_run_is_judged_by_its_summary_not_the_pipe(
     env: HookEnv, session: tuple[str, str], database_url: str
 ) -> None:
@@ -253,19 +266,19 @@ def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
     assert runs == [
         {
             "key": hashed_key(secret, "pytest", "pytest tests/a.py"),
-            "key_version": 2,
+            "key_version": 3,
             "exit_code": 0,
             "is_test": True,
         },
         {
             "key": hashed_key(secret, "npm run", "npm run build"),
-            "key_version": 2,
+            "key_version": 3,
             "exit_code": 1,
             "is_test": False,
         },
         {
             "key": hashed_key(secret, "ls", "ls"),
-            "key_version": 2,
+            "key_version": 3,
             "exit_code": None,
             "is_test": False,
         },

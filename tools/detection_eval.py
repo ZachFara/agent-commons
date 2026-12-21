@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from commons.domain.observations import ToolUse
+from commons.domain.observations import TIMED_OUT, ToolUse
 from commons.domain.recoveries import (
     MATCHING_STEPS,
     CaptureConfig,
@@ -179,9 +179,14 @@ def _output(found: dict[str, Any], step: dict[str, Any]) -> str:
 
 
 def _exit_code(step: dict[str, Any]) -> int | None:
-    """Return the exit code the hook sees: a masked failure and a background start look like 0."""
-    if step.get("status") in {"pass", "fail_in_output", "background"}:
+    """Return the exit code the hook sees (`cli/hooks.py`).
+
+    A masked failure looks like 0, a background start is unknown, a timeout is `TIMED_OUT`.
+    """
+    if step.get("status") in {"pass", "fail_in_output"}:
         return 0
+    if step.get("status") == "timeout":
+        return TIMED_OUT
     code = step.get("exit")
     return code if isinstance(code, int) else None
 
@@ -305,8 +310,12 @@ def runs_of(events: list[TaskEvent], tag: str) -> list[TaskEvent]:
 
 
 def passing(event: TaskEvent, tag: str, later: timedelta) -> TaskEvent:
-    """Return a run as if it passed: every test it ran passed, with no error signature."""
-    data: dict[str, object] = {**event.data, "at": tag, "exit_code": 0}
+    """Return a run as if it passed: every test it ran passed, with no error signature.
+
+    A run the hook read as unknown (`|| true`, a masked 0) stays unknown: it can pass nothing.
+    """
+    code = None if event.data.get("exit_code") is None else 0
+    data: dict[str, object] = {**event.data, "at": tag, "exit_code": code}
     if event.kind == "test_run":
         ids = {*_ids(data.pop("failed_tests", None)), *_ids(data.pop("passed_tests", None))}
         data |= {"failed_tests": [], "passed_tests": sorted(ids)}

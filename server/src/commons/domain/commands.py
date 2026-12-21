@@ -18,20 +18,32 @@ Every Bash hook runs this, so it stays linear in the command's length.
 
 import hmac
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
-from commons.domain.observations import INSTALL, command_tail, is_test_command
+from commons.domain.observations import (
+    INSTALL,
+    command_tail,
+    is_test_command,
+    summary_exit_code,
+    summary_lines,
+)
 from commons.domain.retries import (
+    _HEREDOC,
     PLUMBING,
+    Program,
     command_segments,
+    is_inspection,
     parse_command,
     past_launchers,
     program_name,
+    program_of,
     simple_commands,
+    without_heredocs,
 )
 
-KEY_VERSION = 2  # bump when a change here gives an old command a different key
+KEY_VERSION = 3  # bump when a change here gives an old command a different key
 MAX_KEY_LENGTH = 500
 UNPARSED = "<unparsed>"  # an unbalanced quote: no key can be told apart safely
 
@@ -65,6 +77,10 @@ _USER_FLAGS = frozenset({"-u", "--user"})  # curl's `-u user:pass`
 _ATTACHED_PASSWORD = frozenset({"mysql", "mysqldump", "mysqladmin", "mariadb", "sshpass"})
 _SHORTEST_ROOT = 2  # path parts: a project root shallower than `/Users/name` is no project
 _LAST_WORD = re.compile(r"\S*\Z")
+# Interpreters that read a heredoc as their script.
+_READS_SCRIPT = frozenset(
+    {"python", "node", "ruby", "perl", "bash", "sh", "zsh", "tsx", "deno", "bun"}
+)
 
 
 def command_key(
@@ -86,7 +102,24 @@ def command_key(
     root = project_dir.rstrip("/") if project_dir else None
     if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
         root = None
-    return " ".join(_normalized(chosen[1], root, secret))
+    words = chosen[1]
+    if "<<" in command and words and program_name(words[0]) in _READS_SCRIPT:
+        words = [*words, *_scripts_fed_to(command, words[0])]  # `python3 - <<EOF`
+    return " ".join(_normalized(words, root, secret))
+
+
+def _scripts_fed_to(command: str, program: str) -> list[str]:
+    """Return the heredocs on the program's own line: the script it runs, as one word each.
+
+    A word with a newline keys as `<str:` and its digest, so two scripts key apart.
+    """
+    found = []
+    for match in _HEREDOC.finditer(command):
+        start = command.rfind("\n", 0, match.start()) + 1
+        line = command[start : command.find("\n", match.start())]  # its `<<` line
+        if program in line.split():
+            found.append(match.group())
+    return found
 
 
 def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
@@ -120,18 +153,152 @@ def _main_command(
 
     None if the command doesn't parse.
     """
-    segments = command_segments(command_tail(command))
+    found = _main_segment(command, tuple(extra_patterns))
+    return None if found is None else found[0]
+
+
+@lru_cache(maxsize=4)  # a hook asks for the key, the setup and the exit code of one command
+def _main_segment(
+    command: str, extra_patterns: tuple[str, ...]
+) -> tuple[tuple[list[str], list[str]], int, list[tuple[str, list[str]]]] | None:
+    """Return the main command's words (as written, past launchers), its index and the segments.
+
+    Heredoc bodies go before the command is cut to its tail, so a long one never leaves an
+    unbalanced quote behind (MIT-1040).
+    """
+    segments = command_segments(command_tail(without_heredocs(command)))
     if not segments:
         return None
-    candidates = [  # (as written, past its launchers)
-        (raw, words)
-        for separator, raw in segments
+    candidates = [  # (index, as written, past its launchers)
+        (index, raw, words)
+        for index, (separator, raw) in enumerate(segments)
         if (words := list(past_launchers(raw)))
         and not (separator == "|" and program_name(words[0]) in _FILTERS)
     ]
-    working = [pair for pair in candidates if program_name(pair[1][0]) not in PLUMBING]
-    tests = [pair for pair in working if is_test_command(" ".join(pair[1]), extra_patterns)]
-    return (tests or working or candidates or [([], [])])[-1]
+    working = [
+        found
+        for found in candidates
+        if program_name(found[2][0]) not in PLUMBING
+        and not is_inspection(program_of(found[2]) or Program(""))
+    ]
+    tests = [found for found in working if is_test_command(" ".join(found[2]), extra_patterns)]
+    index, raw, words = (tests or working or candidates or [(0, [], [])])[-1]
+    return (raw, words), index, segments
+
+
+# Separators after a command that let another command decide the call's exit code.
+_MASKING = frozenset({"|", "||", ";", "\n"})
+_PIPEFAIL = re.compile(r"\bset\s+(?:-[a-z]+\s+)*-[a-z]*o\s+pipefail\b")
+# Failure lines no error signature reads: the program never ran, or a build tool's step failed.
+_SHELL_FAILURE = re.compile(
+    r'command not found|command "[^"]+" not found|ERR_PNPM_\w+|^make: \*\*\* .*Error \d+$'
+    r"|^npm ERR!|^npm error\b|^error Command failed\b|ELIFECYCLE|\bFound [1-9]\d* errors?\b"
+    r"|^✖ [1-9]\d* problems?\b",  # eslint
+    re.IGNORECASE | re.MULTILINE,
+)
+# A command after the check that makes the call exit 0 whatever the check did.
+_WEAKENERS = frozenset(
+    {("||", "true"), ("||", "/bin/true"), ("||", ":"), ("||", "exit 0")}
+    | {(";", "true"), (";", "/bin/true"), (";", ":"), (";", "exit 0")}
+)
+_LOOP_HEADS = frozenset({"for", "while", "until", "select"})
+# Steps before a check that don't fail, or that say so when they do (`cd`, `mkdir`).
+_NEVER_FAIL = frozenset({"cd", "mkdir", "set", "export", "unset", "echo", "sleep", "true"})
+# zsh `(eval):cd:1: no such file…`, bash `bash: line 0: cd: /x: No such file…`, `mkdir: x: …`
+_STEP_FAILED = re.compile(r"(?:^|[:\s])(?:cd|mkdir):(?:\d+:)?\s", re.MULTILINE)
+_SHELLS = frozenset({"bash", "sh", "zsh"})
+
+
+def check_exit_code(
+    command: str,
+    exit_code: int | None,
+    output: str,
+    extra_patterns: Sequence[str] = (),
+    *,
+    has_error: Callable[[str], bool],
+) -> int | None:
+    """Return the exit code of the call's check, its main command; None if unknown (MIT-1040).
+
+    `has_error` says whether text shows an error signature. A Bash call often runs more than its
+    check: a step before it (`sed -i ... && pytest`), a pipe or command after it (`| tail`,
+    `; git status`, `|| echo failed`). So:
+
+    - A call with `|| true`, `; exit 0` or the like after its check is no check: it can't fail.
+      Nor is a negated one (`! grep -q x`), whose 0 is its program's failure.
+    - A check started in the background (`&`) is its runner summary, if any, else unknown.
+    - Behind a masking pipe or command, a test run is its runner summary; any check fails if
+      the output shows an error or a shell failure line, else it is unknown: the 0 is another
+      command's.
+    - A failure after another step, with none of the check's own output (a test run's
+      summary, another command's error), is unknown: that step may be what failed.
+    """
+    found = _main_segment(command, tuple(extra_patterns))
+    if (
+        exit_code is None
+        or found is None
+        or _cannot_fail(found[0][0], found[2][found[1] + 1 :])
+        or (found[1] > 0 and _STEP_FAILED.search(output) is not None)  # the check never ran
+    ):
+        return None
+    (_, words), index, segments = found
+    later = segments[index + 1 :]
+    is_test = is_test_command(" ".join(words), extra_patterns)
+    looped = any(rest[:1] and rest[0] in _LOOP_HEADS for _, rest in segments[:index])
+    summary = (
+        _test_summary(output, segments, extra_patterns, has_error, looped=looped)
+        if is_test
+        else None
+    )
+    background = bool(later) and later[0][0] == "&"  # only a runner summary tells
+    error_seen = not background and (has_error(output) or _SHELL_FAILURE.search(output) is not None)
+    if background or _masked(command, words, later):
+        return summary if summary is not None else (exit_code or 1) if error_seen else None
+    if exit_code == 0:  # nothing after the check: its own 0, but a loop's is its last pass's
+        return summary if looped and summary is not None else 0
+    stepped_first = any(rest[:1] and rest[0] not in _NEVER_FAIL for _, rest in segments[:index])
+    own_output = summary is not None if is_test else error_seen  # a test run's is its summary
+    return None if stepped_first and not own_output else exit_code
+
+
+def _cannot_fail(raw: list[str], later: list[tuple[str, list[str]]]) -> bool:
+    """Whether the call exits 0 whatever its check did (`|| true`), or negates it (`! grep`)."""
+    return raw[:1] == ["!"] or any((sep, " ".join(rest)) in _WEAKENERS for sep, rest in later)
+
+
+def _masked(command: str, words: list[str], later: list[tuple[str, list[str]]]) -> bool:
+    """Whether a command after the check decides the call's exit code."""
+    after = {separator for separator, _ in later}
+    if _PIPEFAIL.search(command):
+        after.discard("|")
+    if program_name(words[0]) in _SHELLS and "-c" in words and any("|" in w for w in words):
+        after.add("|")  # `bash -c 'make | tail'`
+    return bool(after & _MASKING)
+
+
+def _test_summary(
+    output: str,
+    segments: list[tuple[str, list[str]]],
+    extra_patterns: Sequence[str],
+    has_error: Callable[[str], bool],
+    *,
+    looped: bool,
+) -> int | None:
+    """Return the exit code the main test run's summary reports; None if it shows none.
+
+    With several runs in a call (`pytest a; pytest b`) the last summary is the main run's, if
+    each run printed one. In a loop any failure is the check's. Either way an error after the
+    last passing summary is a later run's failure.
+    """
+    runs = sum(is_test_command(" ".join(rest), extra_patterns) for _, rest in segments)
+    found = summary_lines(output)
+    passed_end = max((end for end, code in found if code == 0), default=0)
+    if (runs > 1 or looped) and passed_end and has_error(output[passed_end:]):
+        return 1
+    if runs > 1 and not looped and len(found) < runs:
+        return None
+    if runs > 1 and not looped:
+        return found[-1][1]
+    return summary_exit_code(output)
 
 
 def cut_words(text: str, limit: int) -> str:
@@ -188,6 +355,9 @@ def _placeholder(match: re.Match[str], root: str | None) -> str:
         return _URL_PORT.sub(":<port>", _URL_USER.sub("//<credentials>@", text))
     if kind == "path":
         return _relative(text, root)
+    if kind == "tmp":  # `node <tmp>/probe.mjs` is not `node <tmp>/shot.mjs` (MIT-1040)
+        name = text.rstrip("/").rpartition("/")[2]
+        return f"<tmp>/{name}" if "." in name else "<tmp>"
     return f"<{kind}>"
 
 
@@ -301,6 +471,7 @@ _RUNNER_SUBCOMMANDS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "d
 # Test runner options that take a value; those in _SELECTING choose which tests run.
 _TEST_VALUED = frozenset(
     {"-p", "-c", "-o", "-n", "-W", "--rootdir", "--maxfail", "--durations", "--tb", "-timeout"}
+    | {"-C"}  # a package manager's directory, put last in the key (MIT-1040)
 )
 # Options known to run every test the targets name. Any other option may exclude tests or
 # run none (`--deselect`, `-k "not x"`, `cargo test -- --skip x`, `--testPathIgnorePatterns`,
@@ -311,7 +482,7 @@ _KEEPS_COVERAGE = frozenset(
     | {"--import-mode", "--no-cov", "--runInBand", "-i", "--ci", "--bail", "--no-cache"}
     | {"--forceExit", "--detectOpenHandles", "--watchAll", "--reporter", "--release", "--locked"}
     | {"--frozen", "--all-features", "--workspace", "--nocapture", "--no-fail-fast", "-race"}
-    | {"-count", "-cover", "-failfast"}
+    | {"-count", "-cover", "-failfast", "--maxWorkers", "--minWorkers"}
 )
 # Combined flags (`-xvs`), a short option's attached value (`-n0`), pytest's `-rA`, `--cov-report`.
 _KEEPS_COVERAGE_FORMS = re.compile(r"-[xsvql]+|-[pcnoW]\S+|-r[fEsxXpPaAN]+|--cov(?:-\w+)?")

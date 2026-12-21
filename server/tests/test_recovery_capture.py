@@ -61,8 +61,10 @@ def local(
     return LocalBackend(test_connection)
 
 
-def bash(session: str, command: str, exit_code: int, agent: str | None = None) -> ToolUse:
-    return ToolUse(session, "Bash", command, None, None, exit_code, agent_id=agent)
+def bash(
+    session: str, command: str, exit_code: int, agent: str | None = None, output: str | None = None
+) -> ToolUse:
+    return ToolUse(session, "Bash", command, None, None, exit_code, agent_id=agent, output=output)
 
 
 def edit(session: str, text: str, agent: str | None = None) -> ToolUse:
@@ -71,7 +73,7 @@ def edit(session: str, text: str, agent: str | None = None) -> ToolUse:
 
 def fail_twice_then_pass(backend: HookBackend, session: str, agent: str | None = None) -> None:
     for step in (
-        bash(session, "pytest tests/test_billing.py 2>&1 | tail -5", 1, agent),
+        bash(session, "pytest tests/test_billing.py 2>&1 | tail -5", 0, agent, "1 failed in 0.2s"),
         bash(session, "grep -n refund billing.py", 1, agent),
         edit(session, "first try", agent),
         bash(session, "pytest tests/test_billing.py", 1, agent),
