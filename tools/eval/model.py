@@ -23,6 +23,8 @@ class Seed:
     cause: str
     fix: str
     libraries: dict[str, str]
+    language: str = "python 3.12"
+    domains: tuple[str, ...] = ("python",)
 
 
 @dataclass(frozen=True)

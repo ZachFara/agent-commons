@@ -404,10 +404,10 @@ def seed_entries(conn: psycopg.Connection, scenario: Scenario) -> None:
             "(SELECT 1 FROM entries WHERE created_by = %s AND symptom = %s)",
             (
                 entry.symptom,
-                Jsonb({"language": "python 3.12", "libraries": entry.libraries}),
+                Jsonb({"language": entry.language, "libraries": entry.libraries}),
                 entry.cause,
                 entry.fix,
-                ["python"],
+                list(entry.domains),
                 author,
                 model,
                 author,

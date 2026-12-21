@@ -55,7 +55,16 @@ from commons.store.counterfactuals import CounterfactualRun, known_entries, reco
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))  # the eval package lives under tools/, which isn't installed
 
-from tools.eval import container, github_tasks, holdout, leaks, repos, runner, screen  # noqa: E402
+from tools.eval import (  # noqa: E402
+    container,
+    github_tasks,
+    holdout,
+    leaks,
+    repos,
+    runner,
+    screen,
+    upstream_seeds,
+)
 from tools.eval.scenarios import SCENARIOS  # noqa: E402
 
 if TYPE_CHECKING:
@@ -85,6 +94,8 @@ def check(*, on_host: bool = False) -> int:
         execute = repos.run_on_host
     broken = 0
     for name, scenario in sorted(SCENARIOS.items()):
+        if name in upstream_seeds.SEEDED:
+            continue  # the same project as the scenario it seeds, checked under that name
         if scenario.repo:
             ok, outcome = repos.check(scenario.repo, execute)
         elif scenario.outcome is not None:
@@ -145,7 +156,10 @@ def run(args: argparse.Namespace) -> int:
 # sessions load the skill. The skill reaches Commons through the MCP tools, so `skill` is
 # `mcp` plus the skill. The subagent path waits on MIT-954.
 PULL_PATHS = {"mcp": False, "skill": True}
-KNOWN_ENTRY = sorted(name for name in SCENARIOS if name.startswith("known-"))
+# The written known-entry scenarios; the real ones' seeded variants run through configs.
+KNOWN_ENTRY = sorted(
+    name for name in SCENARIOS if name.startswith("known-") and name not in upstream_seeds.SEEDED
+)
 
 
 def pulls(args: argparse.Namespace) -> int:
