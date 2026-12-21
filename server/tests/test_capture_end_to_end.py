@@ -110,8 +110,8 @@ def machine(database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     forks: list[subprocess.Popen[bytes]] = []
 
-    def launch(recovery_id: uuid.UUID, cwd: str) -> subprocess.Popen[bytes]:
-        forks.append(REAL_LAUNCH(recovery_id, cwd))  # kept, to be waited for
+    def launch(recovery_id: uuid.UUID, session_id: str, cwd: str) -> subprocess.Popen[bytes]:
+        forks.append(REAL_LAUNCH(recovery_id, session_id, cwd))  # kept, to be waited for
         return forks[-1]
 
     monkeypatch.setattr(capture, "launch", launch)

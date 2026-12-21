@@ -115,7 +115,7 @@ def local(
 ) -> LocalBackend:
     del reporter
     monkeypatch.setenv("COMMONS_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(capture, "launch", lambda _recovery_id, _cwd: None)
+    monkeypatch.setattr(capture, "launch", lambda _recovery_id, _session_id, _cwd: None)
     return LocalBackend(connection(db))
 
 
@@ -147,7 +147,8 @@ def test_stop_records_the_sessions_assigned_config_and_a_fork_entry_copies_it(
         "SELECT id FROM recoveries WHERE task_id = %s", (task_id,)
     ).fetchall()
     execute, _ = fork_proposing(db, reporter, propose=True, output=json.dumps(RESULT))
-    assert capture.run(local, recovery_id, str(tmp_path), execute=execute) == "captured"
+    claimed = capture.Claimed(recovery_id, session)
+    assert capture.run(local, claimed, str(tmp_path), execute=execute) == "captured"
     entry = db.execute(
         "SELECT e.capture_config, e.capture_config_hash FROM entries e "
         "JOIN recoveries r ON r.captured_entry_id = e.id WHERE r.id = %s",

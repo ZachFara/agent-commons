@@ -31,6 +31,7 @@ from commons.domain.status import StoreStatus
 from commons.mcp.auth import ApiKeyVerifier, calling_reporter, require_review_scope
 from commons.mcp.call_log import CallLog, log_calls_to_stdout
 from commons.mcp.errors import StructuredValidationErrors, structured_errors
+from commons.mcp.fork_proxy import run_fork_proxy
 from commons.service import agent_text, proposals, reports, reviews, telemetry
 from commons.service import search as search_service
 from commons.service import status as status_service
@@ -460,10 +461,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address.")
     parser.add_argument("--port", type=int, default=8000, help="HTTP port.")
     parser.add_argument(
+        "--fork-proxy", action="store_true", help="A capture fork's proxy to the joined server."
+    )
+    parser.add_argument(
         "--capture", action="store_true", help="Serve the capture fork's tools (propose, report)."
     )
     args = parser.parse_args(argv)
     telemetry.configure(SERVICE)
+    if args.fork_proxy:
+        run_fork_proxy()
+        return
     if not args.http:
         build_server(capture=args.capture).run(show_banner=False)
         return
