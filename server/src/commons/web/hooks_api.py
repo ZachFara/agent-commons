@@ -706,12 +706,19 @@ def _own_recovery(conn: Connection, body: Body) -> UUID | None:
 
 
 def _capture_begin(conn: Connection, body: Body) -> Body:
-    """Record a fork's start and send its window; null for another reporter's recovery."""
+    """Record a fork's start; send its window and prompt, or null for another's recovery.
+
+    The prompt is rendered here, so the version the recovery names is the text the fork gets.
+    """
+    capture_task = UUID(str(body["capture_task_id"]))
     recovery_id = _own_recovery(conn, body)
-    window = None if recovery_id is None else capture.begin(conn, recovery_id)
-    if window is None:
+    start = None if recovery_id is None else capture.begin(conn, recovery_id, capture_task)
+    if start is None:
         return {"window": None}
+    window = start.window
     return {
+        "prompt": start.prompt,
+        "tools": list(start.tools),
         "window": {
             "session_id": window.session_id,
             "check_kind": window.check_kind,
@@ -721,7 +728,7 @@ def _capture_begin(conn: Connection, body: Body) -> Body:
             "command": window.command,
             "errors": list(window.errors),
             "model": window.model,
-        }
+        },
     }
 
 

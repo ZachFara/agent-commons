@@ -87,7 +87,9 @@ def test_planted_tool_output_stays_on_its_quoted_line(case: dict[str, str]) -> N
 
 
 def test_the_fork_gets_its_values_in_the_environment() -> None:
-    environment = capture.fork_environment("session-1", "the prompt", None, {"command": "c"})
+    environment = capture.fork_environment(
+        "session-1", "the prompt", None, {"command": "c"}, ("search", "propose")
+    )
 
     servers = json.loads(environment["COMMONS_FORK_MCP"])["mcpServers"]
     assert servers == {"commons": {"command": "c"}}
@@ -106,7 +108,9 @@ def test_the_fork_may_call_search_propose_and_report_and_nothing_else(
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     server = LocalBackend(lambda: pytest.fail("no database")).fork_server()
-    environment = capture.fork_environment("session-1", "the prompt", "claude-sonnet-4-5", server)
+    environment = capture.fork_environment(
+        "session-1", "the prompt", "claude-sonnet-4-5", server, ("search", "propose")
+    )
 
     *argv, mcp_file = capture.run_fork(environment, str(tmp_path)).split("\0")
 

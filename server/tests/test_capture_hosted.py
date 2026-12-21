@@ -10,9 +10,10 @@ import psycopg
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from commons.domain.recoveries import CaptureConfig
-from commons.service import capture, hook_client
+from commons.service import agent_text, capture, hook_client
 from commons.service.hook_client import RemoteBackend
 from commons.service.keys import create_key
 from commons.store.connection import Connection
@@ -34,7 +35,7 @@ def app(db: psycopg.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 
 def keyed(
-    app: Starlette, db: psycopg.Connection, name: str
+    app: ASGIApp, db: psycopg.Connection, name: str
 ) -> tuple[RemoteBackend, uuid.UUID, dict[str, str]]:
     """A client of the hosted app under a new agent key, the key's reporter and headers."""
     pseudonym = f"{name}-{uuid.uuid4().hex[:8]}"
@@ -98,7 +99,7 @@ def test_another_key_can_neither_read_nor_score_the_recovery(
     hook_client.on_stop(owner, session, None, str(tmp_path))
     [recovery_id] = launched
 
-    assert other.begin_capture(recovery_id) is None
+    assert other.begin_capture(recovery_id, uuid.uuid4()) is None
     assert other.claim_forks(session, CaptureConfig()) == []
     finish = {
         "recovery_id": str(recovery_id),
@@ -127,3 +128,44 @@ def test_a_client_that_names_no_trigger_is_recorded_as_not_forking(
     record = db.execute("SELECT capture_config FROM tasks WHERE id = %s", (task_id,)).fetchone()
     assert record
     assert record[0]["trigger_type"] == "off"
+
+
+def server_release(app: Starlette, prompt: str, variant: str) -> ASGIApp:
+    """The app as a server on another release: its own capture text and tool names."""
+
+    async def serve(scope: Scope, receive: Receive, send: Send) -> None:
+        with pytest.MonkeyPatch.context() as patch:  # the client waits while a request runs
+            patch.setattr(agent_text, "CAPTURE_PROMPT", prompt)
+            patch.setenv("COMMONS_INSTRUCTIONS_VARIANT", variant)
+            await app(scope, receive, send)
+
+    return serve
+
+
+def test_a_hosted_fork_is_sent_the_text_whose_version_its_rows_record(
+    app: Starlette, db: psycopg.Connection, tmp_path: Path, launched: list[uuid.UUID]
+) -> None:
+    """The server renders the prompt, so client and server releases can differ (MIT-1021)."""
+    names = agent_text.SHIPPED.replace("n0", "n1")  # find_known_fix, share_fix
+    server = server_release(app, "Server release. " + agent_text.CAPTURE_PROMPT, names)
+    backend, reporter, _ = keyed(server, db, "old-client")
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    recover(backend, session, failures=3)
+    hook_client.on_stop(backend, session, None, str(tmp_path))
+    [recovery_id] = launched
+
+    execute, seen = fork_proposing(db, reporter, propose=True, output=json.dumps(RESULT))
+    assert capture.run(backend, recovery_id, str(tmp_path), execute=execute) == "captured"
+
+    [environment] = seen
+    assert environment["COMMONS_FORK_PROMPT"].startswith("Server release. ")
+    allowed = json.loads(environment["COMMONS_FORK_SETTINGS"])["permissions"]["allow"]
+    assert "mcp__commons__share_fix" in allowed
+    version_id = recovery_of(db, task_id)[4]
+    row = db.execute("SELECT hash, surfaces FROM prompt_versions WHERE id = %s", (version_id,))
+    version_hash, surfaces = row.fetchone() or (None, None)
+    assert surfaces["prompt"].startswith("Server release. ")
+    record = db.execute("SELECT capture_config FROM tasks WHERE id = %s", (task_id,)).fetchone()
+    assert record
+    assert record[0]["capture_prompt_version"] == version_hash

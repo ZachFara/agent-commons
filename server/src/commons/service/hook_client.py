@@ -204,10 +204,10 @@ class LocalBackend:
         with self._connection() as conn:
             return capture.claim(conn, session_id, config)
 
-    def begin_capture(self, recovery_id: UUID) -> CaptureWindow | None:
-        """Record that a fork starts on the recovery; return its window."""
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
+        """Record that a fork starts on the recovery; return its window and prompt."""
         with self._connection() as conn:
-            return capture.begin(conn, recovery_id)
+            return capture.begin(conn, recovery_id, capture_task)
 
     def finish_capture(
         self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
@@ -425,20 +425,30 @@ class RemoteBackend:
             return []
         return [UUID(item) for item in claimed]
 
-    def begin_capture(self, recovery_id: UUID) -> CaptureWindow | None:
-        """Fetch the recovery's window from the server, which records the fork's start."""
-        window = self._post("capture-begin", {"recovery_id": str(recovery_id)})["window"]
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
+        """Fetch the window and the prompt the server rendered; it records the fork's start."""
+        body = {"recovery_id": str(recovery_id), "capture_task_id": str(capture_task)}
+        result = self._post("capture-begin", body)
+        window = result["window"]
         if window is None:
             return None
-        return CaptureWindow(
-            window["session_id"],
-            window["check_kind"],
-            int(window["attempts"]),
-            datetime.fromisoformat(window["first_failed_at"]),
-            datetime.fromisoformat(window["passed_at"]),
-            window["command"],
-            tuple(window["errors"]),
-            window["model"],
+        search, propose = result["tools"]
+        if not (str(search).isidentifier() and str(propose).isidentifier()):  # no wildcards
+            msg = f"capture-begin named tools {search!r} and {propose!r}."
+            raise ValueError(msg)
+        return capture.ForkStart(
+            CaptureWindow(
+                window["session_id"],
+                window["check_kind"],
+                int(window["attempts"]),
+                datetime.fromisoformat(window["first_failed_at"]),
+                datetime.fromisoformat(window["passed_at"]),
+                window["command"],
+                tuple(window["errors"]),
+                window["model"],
+            ),
+            str(result["prompt"]),
+            (str(search), str(propose)),
         )
 
     def finish_capture(
