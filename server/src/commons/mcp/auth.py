@@ -6,7 +6,7 @@ from uuid import UUID
 
 import anyio
 from fastmcp.server.auth import AccessToken, TokenVerifier
-from fastmcp.server.dependencies import get_access_token, get_context
+from fastmcp.server.dependencies import get_access_token, get_context, get_http_headers
 from typing_extensions import override
 
 from commons.domain.errors import NotPermittedError
@@ -66,11 +66,18 @@ def calling_reporter() -> Iterator[None]:
 
 
 def _client_agent() -> Agent:
-    """Return the harness the MCP client named on connecting (note §17), if it did."""
+    """Return the harness the MCP client named (note §17): its clientInfo, else User-Agent.
+
+    Hosted MCP is stateless HTTP: a client on a handshake protocol version sent clientInfo
+    only in its `initialize` request, so later calls fall back to the User-Agent's first
+    product (`name/version`). Over stdio there are no headers and nothing else is known.
+    """
     params = get_context().session.client_params
-    if params is None:
-        return Agent()
-    return Agent.named(params.client_info.name, params.client_info.version)
+    if params is not None:
+        return Agent.named(params.client_info.name, params.client_info.version)
+    product = get_http_headers().get("user-agent", "").split(" ", 1)[0]
+    name, _, version = product.partition("/")
+    return Agent.named(name, version)
 
 
 @contextmanager

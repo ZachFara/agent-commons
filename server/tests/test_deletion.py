@@ -10,6 +10,7 @@ import pytest
 from fastmcp import FastMCP
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+from psycopg.types.json import Jsonb
 from starlette.testclient import TestClient
 
 import factories
@@ -138,30 +139,108 @@ def test_deleted_text_is_gone_from_every_reader_and_aggregates_stay(
     assert logged == [([entry_id],)]
 
 
-def test_deleting_clears_every_section_17_field_derived_from_the_content(
+# The entry columns deletion empties: its text and what code derived from it.
+ERASED = {
+    "symptom",
+    "cause",
+    "fix",
+    "repro",
+    "aliases",
+    "failed_approaches",
+    "anchors",
+    "error_signature_hash",
+    "verification",
+    "applies_to_versions",
+    "author_agent",
+    "content_hash",  # generated, NULL once deleted
+}
+# The columns that stay, none holding the entry's text, so counts and figures still add up.
+KEPT = {
+    # ids and links (a trace's content is erased in traces)
+    "id",
+    "created_by",
+    "created_by_model",
+    "trace_id",
+    "task_id",
+    "superseded_by",
+    "duplicate_of",
+    "prompt_version_id",
+    # times
+    "created_at",
+    "updated_at",
+    "confirmed_at",
+    "deleted_at",
+    # status and kind
+    "status",
+    "human_reviewed",
+    "privacy_mode",
+    "revision",
+    "provisional",
+    "sampled",
+    "source",
+    "trigger_type",
+    "schema_version",
+    "pool",
+    "domains",
+    "search_vector",  # generated; once the text is gone, only the domains
+    "fixed_in",  # the retiring reviewer's version bound
+    "imported_from",  # the local id and time it came from
+    "environment",  # cut to the language, asserted above
+    # counts, scores and settings
+    "attempts",
+    "time_to_fix_seconds",
+    "command_length",
+    "redaction_report",  # counts per kind
+    "risk_report",  # counts per field and kind
+    "risk_score",
+    "prompt_injection_score",
+    "injection_check",
+    "duplicate_candidates",  # ids and scores
+    "capture_cost",
+    "capture_config",
+    "capture_config_hash",
+}
+
+
+def test_every_entry_column_is_either_erased_or_kept_on_purpose(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
+    columns = {
+        name
+        for (name,) in db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'entries'"
+        )
+    }
+    # A new column fails here until it joins ERASED (and deletions._ERASE_ENTRIES) or KEPT.
+    assert columns - ERASED - KEPT == set()
+    assert ERASED.isdisjoint(KEPT)
     entry_id = plant(
         db,
         reporter,
+        failed_approaches=[f"{WORD} tried"],
+        anchors=Jsonb([{"kind": "file", "value": "acme.py"}]),
+        error_signature_hash="abc",
         verification="test: pytest <k>",
         applies_to_versions="acme-internal==7.1",
         author_agent={"harness": "claude-code", "subagent": False},
     )
-    before = db.execute("SELECT content_hash FROM entries WHERE id = %s", (entry_id,)).fetchone()
+    query = sql.SQL("SELECT {} FROM entries WHERE id = %s").format(
+        sql.SQL(", ").join(map(sql.Identifier, sorted(ERASED)))
+    )
+    before = db.execute(query, (entry_id,)).fetchone()
     assert before
-    assert before[0]
+    assert all(value not in (None, "", [], {}) for value in before)
 
     with acting_as(reporter):
         deletions.delete_mine(db, entry_id)
 
-    row = db.execute(
-        "SELECT content_hash, verification, applies_to_versions, author_agent, schema_version, "
-        "pool FROM entries WHERE id = %s",
-        (entry_id,),
-    ).fetchone()
-    # What the content said goes; who wrote it, in what shape and where, stays for the figures.
-    assert row == (None, None, None, {"harness": "claude-code", "subagent": False}, 1, "public")
+    after = db.execute(query, (entry_id,)).fetchone()
+    assert after
+    left = dict(zip(sorted(ERASED), after, strict=True))
+    assert {name: value for name, value in left.items() if value not in (None, "", [], {})} == {}
+    kept = db.execute("SELECT schema_version, pool FROM entries WHERE id = %s", (entry_id,))
+    assert kept.fetchone() == (1, "public")
 
 
 def test_a_deleted_entry_leaves_the_queue_ranking_and_trust(
