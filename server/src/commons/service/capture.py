@@ -9,13 +9,15 @@ unchanged. Its proposals carry a task id of their own, which is how they are fou
 
 The fork is on by default and always runs on the user's machine, where the transcript is
 (MIT-1021). The store it talks to is a `CaptureStore`: the local database, or a hosted server
-through its hook API, whose MCP endpoint then takes the copy's `propose`. The store renders the
-prompt and records its version, so a hosted fork is sent the server's text, the version its
-rows name, whatever release the client runs.
+through its hook API. The store records which prompt version the fork runs under and sends
+only that version's id and the recovery's data; the prompt is rendered here from the text this
+client ships, and a version the client doesn't ship is refused (MIT-1037). The client forks
+only the session that just stopped. With a hosted store the copy's MCP server is a local proxy
+(`commons-mcp --fork-proxy`), so what it sends passes `outgoing` before it leaves the machine.
 
 The launcher sets COMMONS_FORK=1, and every hook exits at once when it is set
 (`cli/hooks.run_hook`), so a fork records nothing and never forks again. The instruction goes
-in with `-p`, and the copy keeps the session's model and directory.
+in with `-p`, after `--`, and the copy keeps the session's model and directory.
 
 The copy reads a transcript full of untrusted text, so its tools are an allowlist (MIT-995):
 no built-in tools, no MCP server but the store's own commons server, no rules or hooks from
@@ -31,11 +33,14 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, get_args
 from uuid import UUID, uuid4
 
 from commons.domain.errors import NotFoundError
-from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
+from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow, CheckKind
+from commons.domain.reporters import PrivacyDefault
+from commons.privacy.environment import shared_libraries
+from commons.privacy.redaction import scrub_json
 from commons.service import agent_text
 from commons.service.hook_install import commons_executable
 from commons.service.identity import current_reporter
@@ -68,7 +73,7 @@ class CaptureStore(Protocol):
         """Mark the session's new recoveries `forked`, as the day's budget allows."""
         ...
 
-    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> "ForkStart | None":
+    def begin_capture(self, recovery_id: UUID) -> "ForkStart | None":
         """Record that a fork starts on the recovery; return what it starts with (None: no such)."""
         ...
 
@@ -94,25 +99,27 @@ def claim(conn: Connection, session_id: str, config: CaptureConfig) -> list[UUID
 
 @dataclass(frozen=True)
 class ForkStart:
-    """What a fork starts with: its window, prompt, and search and propose tool names.
+    """What a fork starts with: its window, its prompt's version hash, and its tool names.
 
-    The store renders the prompt, and `tools` are the names its MCP server serves; the copy may
-    call only those and report.
+    `version` names the capture text the store recorded for the fork; `tools` are the search
+    and propose names its MCP server serves (the copy may call only those and report). The
+    prompt itself is rendered by the client (`render`), never sent by the store.
     """
 
     window: CaptureWindow
-    prompt: str
+    version: str
     tools: tuple[str, str]
 
 
-def begin(conn: Connection, recovery_id: UUID, capture_task: UUID) -> ForkStart | None:
-    """Mark a fork started under the prompt rendered here, and its version (`begin_capture`)."""
+def begin(conn: Connection, recovery_id: UUID) -> ForkStart | None:
+    """Mark a fork started under this release's capture text, and name it (`begin_capture`)."""
     window = capture_window(conn, recovery_id)
     if window is None:
         return None
-    start_capture(conn, recovery_id, prompt_version_id(conn, agent_text.capture_version()))
+    version = agent_text.capture_version()
+    start_capture(conn, recovery_id, prompt_version_id(conn, version))
     shown = agent_text.variant()
-    return ForkStart(window, render(window, capture_task), (shown.search_name, shown.propose_name))
+    return ForkStart(window, version.hash, (shown.search_name, shown.propose_name))
 
 
 def in_fork() -> bool:
@@ -120,25 +127,66 @@ def in_fork() -> bool:
     return bool(os.environ.get(FORK_ENV))
 
 
-def render(window: CaptureWindow, task_id: UUID) -> str:
-    """Return the capture prompt for one recovery; its fork proposes under `task_id`."""
+def render(start: ForkStart, task_id: UUID) -> str | None:
+    """Return the capture prompt for one recovery, from the text this client ships; or None.
+
+    The store names a version and sends data, so it can't change the instructions: a version
+    this client doesn't ship, a check kind it doesn't know, or tool names no variant serves is
+    refused (None). The recorded command and errors go in only as clipped, quoted lines. The
+    fork proposes under `task_id`.
+    """
+    # shortcut: only this release's text is known; keep released texts here if versions overlap
+    version = agent_text.capture_version()
     shown = agent_text.variant()
+    window = start.window
+    tools = {*agent_text.NAMES, (shown.search_name, shown.propose_name)}
+    if (
+        start.version != version.hash
+        or version.surfaces is None
+        or window.check_kind not in get_args(CheckKind)
+        or start.tools not in tools
+    ):
+        return None
     recorded = [("passing command", window.command)] if window.command else []
     recorded += [("error", error) for error in window.errors]
     lines = "\n".join(
-        agent_text.CAPTURE_LINE.format(label=label, text=_one_line(text))
+        version.surfaces["line"].format(label=label, text=_one_line(text))
         for label, text in recorded
     )
-    return agent_text.CAPTURE_PROMPT.format(
+    search, propose = start.tools
+    return version.surfaces["prompt"].format(
         check=window.check_kind,
-        attempts=window.attempts,
+        attempts=int(window.attempts),
         passed_at=window.passed_at.strftime("%Y-%m-%d %H:%M"),
         minutes=round((window.passed_at - window.first_failed_at).total_seconds() / 60),
-        recorded=agent_text.CAPTURE_RECORDED.format(lines=lines) if lines else "",
-        search=shown.search_name,
-        propose=shown.propose_name,
+        recorded=version.surfaces["recorded"].format(lines=lines) if lines else "",
+        search=search,
+        propose=propose,
         task_id=task_id,
     )
+
+
+def outgoing(
+    arguments: dict[str, object], mode: PrivacyDefault, public: frozenset[str]
+) -> dict[str, object] | None:
+    """Return a fork's tool call as it may leave for a hosted store, or None if it may not.
+
+    The same rules as everything else the client sends (MIT-1037): local mode sends nothing;
+    every string is scrubbed; outside full_trace (and a session the git-blame rule dropped to
+    entry is outside it) the environment keeps only public library names.
+    """
+    if mode == "local":
+        return None
+    scrubbed = scrub_json(arguments)
+    environment = scrubbed.get("environment")
+    if mode != "full_trace" and isinstance(environment, dict):
+        libraries = environment.get("libraries")
+        kept = shared_libraries(libraries, public) if isinstance(libraries, dict) else {}
+        scrubbed["environment"] = {
+            **{k: v for k, v in environment.items() if k != "libraries"},
+            **({"libraries": kept} if kept else {}),
+        }
+    return scrubbed
 
 
 def _one_line(text: str) -> str:
@@ -209,9 +257,17 @@ def parse_output(stdout: str) -> ForkResult:
         return ForkResult(f"not JSON: {stdout[-200:]}", {})
 
 
+@dataclass(frozen=True)
+class Claimed:
+    """A recovery Stop claimed a fork for, and the session that stopped (the one to fork)."""
+
+    recovery_id: UUID
+    session_id: str
+
+
 def run(
     store: CaptureStore,
-    recovery_id: UUID,
+    claimed: Claimed,
     cwd: str,
     *,
     config: CaptureConfig | None = None,
@@ -220,20 +276,26 @@ def run(
 ) -> CaptureStatus:
     """Fork the recovery's session, wait for the copy, and record what it did.
 
-    The copy runs on the model of the session's `config` (its variant when randomized), else
-    the session's own. It proposes under `capture_task` (a new id unless the eval names one
-    to grade by).
+    Only `claimed.session_id`, the session that stopped here, is forked: a recovery the store
+    places in any other session, or a prompt this client can't render, is recorded `failed`
+    and nothing runs (MIT-1037). The copy runs on the model of the session's `config` (its variant
+    when randomized), else the session's own. It proposes under `capture_task` (a new id unless
+    the eval names one to grade by).
     Nothing of the store is held while the copy runs (up to FORK_TIMEOUT).
     """
     capture_task = capture_task or uuid4()
-    start = store.begin_capture(recovery_id, capture_task)
+    recovery_id = claimed.recovery_id
+    start = store.begin_capture(recovery_id)
     if start is None:
         msg = f"No recovery {recovery_id}."
         raise NotFoundError(msg)
     window = start.window
+    prompt = render(start, capture_task) if window.session_id == claimed.session_id else None
+    if prompt is None:
+        return store.finish_capture(recovery_id, capture_task, {}, failed=True)
     model = (config or CaptureConfig()).for_session(window.session_id).model
     environment = fork_environment(
-        window.session_id, start.prompt, model or window.model, store.fork_server(), start.tools
+        window.session_id, prompt, model or window.model, store.fork_server(), start.tools
     )
     try:
         result = parse_output((execute or run_fork)(environment, cwd))
@@ -268,7 +330,7 @@ def _run_claude(environment: dict[str, str], cwd: str) -> str:
                 "--strict-mcp-config --setting-sources= --permission-mode=dontAsk "
                 '--output-format=json --settings="$COMMONS_FORK_SETTINGS" '
                 '--mcp-config="$COMMONS_FORK_MCP" '
-                '${COMMONS_FORK_MODEL:+"--model=$COMMONS_FORK_MODEL"} -p "$COMMONS_FORK_PROMPT"'
+                '${COMMONS_FORK_MODEL:+"--model=$COMMONS_FORK_MODEL"} -p -- "$COMMONS_FORK_PROMPT"'
             ),
         ],
         cwd=cwd,
@@ -289,23 +351,27 @@ def fork_at_stop(
         return []
     claimed = store.claim_forks(session_id, config)
     for recovery_id in claimed:
-        launch(recovery_id, cwd)
+        launch(recovery_id, session_id, cwd)
     return claimed
 
 
-def launch(recovery_id: UUID, cwd: str) -> "subprocess.Popen[bytes]":
-    """Run `commons capture run <id>` in the background; the hook doesn't wait for it."""
+def launch(recovery_id: UUID, session_id: str, cwd: str) -> "subprocess.Popen[bytes]":
+    """Run `commons capture run <id> --session <id>` in the background; the hook doesn't wait."""
     environment = {
         FORK_ENV: "1",
         "COMMONS_EXECUTABLE": str(commons_executable()),
         "COMMONS_CAPTURE_RECOVERY": str(recovery_id),
+        "COMMONS_CAPTURE_SESSION": session_id,
     }
     return subprocess.Popen(
         [
             "/usr/bin/env",
             "sh",
             "-c",
-            'exec "$COMMONS_EXECUTABLE" capture run "$COMMONS_CAPTURE_RECOVERY"',
+            (
+                'exec "$COMMONS_EXECUTABLE" capture run "$COMMONS_CAPTURE_RECOVERY" '
+                '--session="$COMMONS_CAPTURE_SESSION"'
+            ),
         ],
         cwd=cwd,
         env={**os.environ, **environment},

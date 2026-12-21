@@ -1454,7 +1454,7 @@ def capture_forks(
         task = uuid.uuid4()
         status = capture.run(
             LocalBackend(lambda: psycopg.connect(session.url)),
-            recovery_id,
+            capture.Claimed(recovery_id, session_id or ""),
             str(session.project),
             execute=execute,
             capture_task=task,

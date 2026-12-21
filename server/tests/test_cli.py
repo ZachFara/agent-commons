@@ -69,6 +69,15 @@ def test_init_creates_reporter_and_config(cli_env: Path, database_url: str) -> N
     assert json.loads(cli_env.read_text()) == {"pseudonym": pseudonym}
 
 
+def test_init_says_capture_is_on_and_how_to_turn_it_off(
+    cli_env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["init", "--pseudonym", unique_pseudonym()]) == 0
+    out = capsys.readouterr().out
+    assert "Capture is on" in out
+    assert f'Turn it off with "capture": {{"trigger": "off"}} in {cli_env}.' in out
+
+
 def test_init_again_reuses_reporter_and_updates_privacy(cli_env: Path, database_url: str) -> None:
     del cli_env
     pseudonym = unique_pseudonym()

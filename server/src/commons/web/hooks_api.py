@@ -778,18 +778,18 @@ def _own_recovery(conn: Connection, body: Body) -> UUID | None:
 
 
 def _capture_begin(conn: Connection, body: Body) -> Body:
-    """Record a fork's start; send its window and prompt, or null for another's recovery.
+    """Record a fork's start; send its window, prompt version and tool names, or null.
 
-    The prompt is rendered here, so the version the recovery names is the text the fork gets.
+    Null for another's recovery. Only data goes back: the client renders the prompt from its
+    own text for that version, or refuses to fork (MIT-1037).
     """
-    capture_task = UUID(str(body["capture_task_id"]))
     recovery_id = _own_recovery(conn, body)
-    start = None if recovery_id is None else capture.begin(conn, recovery_id, capture_task)
+    start = None if recovery_id is None else capture.begin(conn, recovery_id)
     if start is None:
         return {"window": None}
     window = start.window
     return {
-        "prompt": start.prompt,
+        "prompt_version": start.version,
         "tools": list(start.tools),
         "window": {
             "session_id": window.session_id,

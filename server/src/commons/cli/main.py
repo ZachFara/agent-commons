@@ -121,6 +121,7 @@ def _init(args: argparse.Namespace) -> int:
     sys.stdout.write(
         f"reporter {result.pseudonym} ready (privacy default: {privacy}); "
         f"identity written to {result.config_path}\n"
+        + onboarding.capture_notice(result.config_path)
     )
     if added:
         sys.stdout.write(f"added {added} seed entries\n")
@@ -1037,17 +1038,21 @@ def _capture_arguments(parser: argparse.ArgumentParser) -> None:
         "run", help="Fork a recovery's session here and let the copy decide whether to propose."
     )
     run.add_argument("recovery_id", type=UUID)
+    run.add_argument(
+        "--session", required=True, help="The recovery's session; any other is never forked."
+    )
 
 
 def _capture(args: argparse.Namespace) -> int:
     config = configured_capture()
     server = hosted_server_or_none()
     cwd = str(Path.cwd())
+    claimed = capture.Claimed(args.recovery_id, args.session)
     if server is None:
-        status = capture.run(LocalBackend(connect), args.recovery_id, cwd, config=config)
+        status = capture.run(LocalBackend(connect), claimed, cwd, config=config)
     else:
         with remote_client(*server) as client:
-            status = capture.run(RemoteBackend(client), args.recovery_id, cwd, config=config)
+            status = capture.run(RemoteBackend(client), claimed, cwd, config=config)
     sys.stdout.write(f"capture {status}\n")
     return 0
 
@@ -1140,7 +1145,7 @@ COMMANDS: dict[str, Command] = {
         _judge_arguments,
     ),
     "capture": Command(
-        "Capture by fork: `capture run <recovery id>` (Stop runs it unless capture.trigger=off).",
+        "Capture by fork: `capture run <recovery id> --session <id>`, as Stop runs it.",
         _capture,
         _capture_arguments,
     ),

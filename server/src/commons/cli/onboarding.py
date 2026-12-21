@@ -30,6 +30,18 @@ def mcp_add_command(server: str, key: str) -> str:
     return f"claude mcp add --scope user --transport http commons {url} --header {header}"
 
 
+def capture_notice(config: Path) -> str:
+    """Say that capture is on and how to turn it off (MIT-1037).
+
+    `init` and `join` write a new config, so capture is on after either.
+    """
+    return (
+        "\nCapture is on: when a session fixes a check that kept failing, a background copy of "
+        "it on this machine decides whether the fix belongs in Commons and may propose it for "
+        f'review. Turn it off with "capture": {{"trigger": "off"}} in {config}.\n'
+    )
+
+
 def invite_message(server: str, key: str) -> str:
     """Return the message an invitee pastes into Claude Code to set everything up."""
     server = server.rstrip("/")
@@ -72,7 +84,7 @@ def join(args: argparse.Namespace) -> int:
         f"  identity saved in {config}\n"
         f"  hooks installed in {settings}\n\n"
         "Last step, if you haven't already: register the MCP server, then restart Claude Code:\n"
-        f"  {mcp_add_command(server, key)}\n"
+        f"  {mcp_add_command(server, key)}\n" + capture_notice(config)
     )
     if stale:
         sys.stdout.write(
