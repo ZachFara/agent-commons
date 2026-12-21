@@ -135,7 +135,8 @@ def test_a_client_config_only_tightens_the_servers() -> None:
             "once_per_entry_per_session": False,
             "risky": "warn",
             "holdout_rate": 0,
-        }
+        },
+        holdout_off=True,  # as /api/hooks/inject parses a client's settings
     )
     assert stricter(loose, DEFAULT) == DEFAULT
     assert stricter(loose, InjectionConfig()).holdout_rate == 0.15  # can't turn the holdout off

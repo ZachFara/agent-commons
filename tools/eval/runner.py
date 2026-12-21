@@ -40,7 +40,9 @@ from psycopg.types.json import Jsonb
 from commons.domain.injection import PUSH_PATHS
 from commons.privacy.secrets import redact
 from commons.service import agent_text, capture
+from commons.service.hook_client import LocalBackend
 from commons.service.hook_install import commons_executable, commons_hooks
+from commons.service.identity import EVAL_HOLDOUT_OFF
 from commons.store.migrate import apply_migrations
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
@@ -496,10 +498,12 @@ def commons_config(*, capture: bool = False, features: str = "") -> dict[str, An
 
     A capture session counts one failure fixed by an edit as a recovery: current models solve
     the written scenarios at their first fix, so the default of two would leave nothing to fork.
+    The hooks never fork (`capture_forks` does, after the session), so the trigger is off.
     """
     config: dict[str, Any] = {"pseudonym": "eval-agent", **json.loads(features or "{}")}
+    config["capture"] = {"trigger": "off", **config.get("capture", {})}
     if capture:
-        config["capture"] = {"min_failures": 1, **config.get("capture", {})}
+        config["capture"] = {"min_failures": 1, **config["capture"]}
     return config
 
 
@@ -527,6 +531,7 @@ def session_files(
         "PYTHONPATH": str(workdir / SITE_DIR),
         "NODE_PATH": str(workdir / SITE_DIR),
         VARIANT_KEY: variant,  # read by the MCP server and the hooks alike
+        EVAL_HOLDOUT_OFF: "1",  # a variant may turn the holdout off; production never can
     }
     # Eval sessions run on the owner's Claude subscription login, never an API key (billed).
     env.pop("ANTHROPIC_API_KEY", None)
@@ -1444,7 +1449,7 @@ def capture_forks(
     for (recovery_id,) in pending:
         task = uuid.uuid4()
         status = capture.run(
-            lambda: psycopg.connect(session.url),
+            LocalBackend(lambda: psycopg.connect(session.url)),
             recovery_id,
             str(session.project),
             execute=execute,

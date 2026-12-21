@@ -30,7 +30,7 @@ from commons.domain.errors import (
     StoreUnavailableError,
 )
 from commons.domain.holdout import Comparison
-from commons.domain.injection import PUSH_PATHS, Cue, push_path
+from commons.domain.injection import HOLDOUT_RATE, PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.outcomes import DECISIVE_RESULTS
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault, anonymous_id
@@ -65,7 +65,7 @@ from commons.service import (
 from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
-from commons.service.hook_client import RemoteBackend, remote_client
+from commons.service.hook_client import LocalBackend, RemoteBackend, remote_client
 from commons.service.hook_install import (
     default_settings_path,
     install_hooks,
@@ -77,6 +77,7 @@ from commons.service.identity import (
     configured_capture,
     configured_injection,
     configured_replay,
+    holdout_zero_ignored,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -193,6 +194,11 @@ def _status(_args: argparse.Namespace) -> int:
         lines.append(
             f"holdout OFF for {unheld} push{'' if unheld == 1 else 'es'} in the last 30 days "
             "(injection.holdout_rate = 0): they can't show whether entries help"
+        )
+    if holdout_zero_ignored():
+        lines.append(
+            "injection.holdout_rate = 0 in your config is ignored: the holdout is never off, "
+            f"so it runs at {HOLDOUT_RATE:.0%}. Remove the setting to silence this."
         )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
@@ -1035,7 +1041,13 @@ def _capture_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _capture(args: argparse.Namespace) -> int:
     config = configured_capture()
-    status = capture.run(connect, args.recovery_id, str(Path.cwd()), config=config)
+    server = hosted_server_or_none()
+    cwd = str(Path.cwd())
+    if server is None:
+        status = capture.run(LocalBackend(connect), args.recovery_id, cwd, config=config)
+    else:
+        with remote_client(*server) as client:
+            status = capture.run(RemoteBackend(client), args.recovery_id, cwd, config=config)
     sys.stdout.write(f"capture {status}\n")
     return 0
 
@@ -1128,7 +1140,7 @@ COMMANDS: dict[str, Command] = {
         _judge_arguments,
     ),
     "capture": Command(
-        "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
+        "Capture by fork: `capture run <recovery id>` (Stop runs it unless capture.trigger=off).",
         _capture,
         _capture_arguments,
     ),
