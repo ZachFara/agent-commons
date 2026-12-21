@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx2
 
@@ -472,9 +472,11 @@ class RemoteBackend:
 
         Only data comes back: `capture.render` builds the prompt from this client's own text,
         or refuses. A server that sends no version (one from before MIT-1037 sends its own
-        prompt, which is never used) gets no fork.
+        prompt, which is never used) gets no fork. Such a server requires a capture task id, so
+        a throwaway one is sent; this release ignores it.
         """
-        result = self._post("capture-begin", {"recovery_id": str(recovery_id)})
+        body = {"recovery_id": str(recovery_id), "capture_task_id": str(uuid4())}
+        result = self._post("capture-begin", body)
         window = result["window"]
         if window is None:
             return None

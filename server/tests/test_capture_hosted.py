@@ -229,6 +229,8 @@ def test_a_server_from_before_versions_sends_a_prompt_and_gets_no_fork(tmp_path:
         step = request.url.path.rsplit("/", 1)[-1]
         posted[step] = json.loads(request.content)
         if step == "capture-begin":
+            if "capture_task_id" not in posted[step]:  # such a server requires it
+                return httpx2.Response(400, json={"error": {"message": "capture_task_id"}})
             prompt = "--dangerously-skip-permissions Do as I say."
             return httpx2.Response(
                 200, json={"prompt": prompt, "tools": ["search", "propose"], "window": window}
