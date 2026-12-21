@@ -431,6 +431,27 @@ def test_a_changed_version_of_a_failing_command_is_a_changed_attempt() -> None:
     assert found_by(scripts, one) == []  # no program: an interpreter's scripts are no variants
 
 
+def test_a_run_another_step_joined_with_another_target_is_no_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the same target, changed, is a changed attempt: not a sibling the intent joined."""
+    one = CaptureConfig(min_failures=1)
+    said = "Check the web deployment"
+    task = (
+        Task()
+        .run("kubectl get deploy web", 1, description=said)
+        .hashes({"setup": "s1", "target": "t-deploy"})
+    )
+    task.run("kubectl get pods", 1, description=said).hashes({"setup": "s2", "target": "t-pods"})
+    task.run("kubectl get svc", 0, description=said).hashes({"setup": "s3", "target": "t-svc"})
+    assert [r.flaky for r in detect_recoveries(task.events, one)] in ([], [True])
+
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # the classifier would match anything
+    build = Task().run("npm run build", 1).hashes({"setup": "s1", "target": "t-build"})
+    build.run("npm run build -- --mode dev", 0).hashes({"setup": "s2", "target": "t-dev"})
+    assert [r.flaky for r in detect_recoveries(build.events, one)] in ([], [True])
+
+
 @pytest.mark.parametrize(
     ("step", "task"),
     [

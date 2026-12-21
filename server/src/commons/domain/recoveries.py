@@ -119,6 +119,7 @@ class CaptureConfig:
             "min_failures": self.min_failures,
             "window_minutes": self.window_minutes,
             "trigger": self.trigger,
+            "min_attempts": self.min_attempts,
             **model,
         }
         if not self.match_description:
@@ -701,11 +702,16 @@ def _variant_of(run: _Run, commands: dict[Check, _Episode]) -> list[Check]:
 
 
 def _varied(run: _Run, episode: _Episode) -> bool:
-    """Whether a non-test run differs from the episode's last failure in key or setup."""
+    """Whether a non-test run is the episode's last failure changed: the same target, new setup.
+
+    A run another step joined (stated intent, the learned matcher) with another target
+    (`kubectl get svc` after `kubectl get pods`) is another command, not a change.
+    """
     last = episode.last
-    return (
-        last is not None and not run.is_test and (run.setup or run.key) != (last.setup or last.key)
-    )
+    if last is None or run.is_test:
+        return False
+    same = run.key == last.key or (run.target is not None and run.target == last.target)
+    return same and (run.setup or run.key) != (last.setup or last.key)
 
 
 def _name_join(episode: _Episode, run: _Run) -> None:

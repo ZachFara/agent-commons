@@ -238,7 +238,13 @@ def test_a_subagents_recovery_over_http(app: Starlette, db: psycopg.Connection) 
         [[b.get("command_run"), b["file_change"]] for b in tool_uses]
     )
     assert [body["capture"] for step, body in sent if step == "stop"] == [
-        {"enabled": True, "min_failures": 2, "window_minutes": 60, "trigger": "fork"}
+        {
+            "enabled": True,
+            "min_failures": 2,
+            "window_minutes": 60,
+            "trigger": "fork",
+            "min_attempts": 2,
+        }
     ]
     agents = db.execute(
         "SELECT DISTINCT data->>'agent_id' FROM task_events WHERE task_id = %s "
@@ -491,6 +497,16 @@ def test_bash_only_recoveries_each_behind_its_switch(
 
     configure(tmp_path, capture={"min_failures": 1, "matching": {switch: False}})
     assert [row[3] for row in recoveries(db, run_bash_only(local, steps))] in ([], [True])
+
+
+def test_a_hosted_server_records_the_clients_min_attempts(
+    app: Starlette, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    configure(tmp_path, capture={"min_failures": 1, "min_attempts": 3})
+    recorder, _sent = recording(app, create_key(db, "attempts-remote", admin=False))
+    task_id = run_bash_only(RemoteBackend(recorder), BASH_ONLY["eslint-upgrade"][0])
+    [(recorded,)] = db.execute("SELECT capture_config FROM tasks WHERE id = %s", (task_id,))
+    assert (recorded["min_failures"], recorded["min_attempts"]) == (1, 3)
 
 
 def test_bash_changes_cross_to_a_hosted_server_as_hashes(
