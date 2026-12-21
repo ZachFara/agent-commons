@@ -18,6 +18,7 @@ from commons.domain.recoveries import (
     capture_record_hash,
 )
 from commons.store.connection import Connection
+from commons.store.rows import returned_id
 
 
 def task_history(conn: Connection, task_id: UUID) -> list[TaskEvent]:
@@ -151,16 +152,27 @@ def capture_window(conn: Connection, recovery_id: UUID) -> CaptureWindow | None:
     return CaptureWindow(session_id, kind, attempts, first, passed, command, tuple(errors), model)
 
 
+def recovery_reporter(conn: Connection, recovery_id: UUID) -> UUID | None:
+    """Return the reporter whose task a recovery belongs to, or None if there is none."""
+    row = conn.execute(
+        "SELECT t.reporter_id FROM recoveries r JOIN tasks t ON t.id = r.task_id WHERE r.id = %s",
+        (recovery_id,),
+    ).fetchone()
+    return None if row is None else returned_id(row)
+
+
 def claim_forks(conn: Connection, task_id: UUID, config: CaptureConfig) -> list[UUID]:
     """Mark the task's pending recoveries `forked`, as many as the day's budget has left.
 
     Only the main agent's recoveries with `min_attempts` or more: the fork resumes the main
     session, which sees a subagent's work only as its summary. Test traffic is never forked.
+    The budget is the task's reporter's, so on a hosted store one user never spends another's.
     """
     rows = conn.execute(
-        "WITH spent AS (SELECT count(*) AS n FROM recoveries "
-        " WHERE capture_status IN ('forked', 'captured', 'declined', 'failed') "
-        " AND updated_at > now() - interval '1 day'), "
+        "WITH spent AS (SELECT count(*) AS n FROM recoveries r JOIN tasks t ON t.id = r.task_id "
+        " WHERE r.capture_status IN ('forked', 'captured', 'declined', 'failed') "
+        " AND r.updated_at > now() - interval '1 day' "
+        " AND t.reporter_id = (SELECT reporter_id FROM tasks WHERE id = %(t)s)), "
         "picked AS (SELECT id FROM recoveries WHERE task_id = %(t)s "
         " AND capture_status = 'pending' AND NOT excluded AND NOT subagent "
         " AND attempts >= %(min)s ORDER BY passed_at DESC "
@@ -201,7 +213,7 @@ def finish_capture(
         " time_to_fix_seconds = extract(epoch FROM r.passed_at - r.first_failed_at)::int, "
         " capture_config = t.capture_config, capture_config_hash = t.capture_config_hash "
         " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
-        " WHERE r.id = %(r)s AND e.task_id = %(t)s "
+        " WHERE r.id = %(r)s AND e.task_id = %(t)s AND e.created_by = t.reporter_id "
         " RETURNING e.id, e.created_at) "
         "UPDATE recoveries SET capture_cost = %(cost)s, "
         " captured_entry_id = (SELECT id FROM proposed ORDER BY created_at, id LIMIT 1), "

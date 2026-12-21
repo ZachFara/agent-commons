@@ -26,7 +26,7 @@ RESULT = json.loads(
 def stored_recovery(url: str, session_id: str) -> uuid.UUID:
     passed = datetime.now(UTC)
     with psycopg.connect(url) as conn:
-        reporter = upsert_reporter(conn, f"eval-{uuid.uuid4().hex[:8]}", "entry")
+        reporter = upsert_reporter(conn, "eval-agent", "entry")  # the fork proposes as it
         task_id = start_task(conn, session_id, reporter, None)
         row = conn.execute(
             "INSERT INTO recoveries (task_id, check_kind, check_key_hash, matched_by, attempts, "
@@ -117,4 +117,4 @@ def test_a_capture_session_counts_one_fixed_failure_as_a_recovery(tmp_path: Path
         commons=runner.commons_config(capture=True),
     )
     config = json.loads(Path(env["COMMONS_CONFIG"]).read_text(encoding="utf-8"))
-    assert config["capture"] == {"min_failures": 1}
+    assert config["capture"] == {"min_failures": 1, "trigger": "off"}  # the runner forks

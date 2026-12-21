@@ -42,6 +42,7 @@ from commons.domain.observations import (
     observed_exit_code,
 )
 from commons.domain.prompts import PromptVersion
+from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
 from commons.domain.reporters import PrivacyDefault
 from commons.domain.retries import CommandRun, fixed_failing_command
 from commons.domain.survival import SurvivalVerdict, fix_lines
@@ -62,6 +63,7 @@ from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS, shared_test_run
 from commons.service import agent_text, capture, contributors, hooks, survival
 from commons.service.environments import registry_packages
+from commons.service.hook_install import commons_executable
 from commons.service.hooks import StopResult
 from commons.service.identity import (
     configured_capture,
@@ -89,13 +91,14 @@ from commons.service.local_state import (
     state_dir,
 )
 from commons.store.connection import Connection
+from commons.store.recoveries import finish_capture
 from commons.store.task_events import TaskRetrieval
 
 CLOCK_SKEW = timedelta(seconds=5)
 
 
-class HookBackend(Protocol):
-    """Where derived observations go."""
+class HookBackend(capture.CaptureStore, Protocol):
+    """Where derived observations go, and the store a capture fork works with."""
 
     def session_start(self, session_id: str, model: str | None, prompt: PromptVersion) -> UUID:
         """Create or resume the session's task, recording the hook version it shows."""
@@ -196,10 +199,26 @@ class LocalBackend:
             )
             return hooks.finish_turn(conn, session_id, model, used, seen)
 
-    def fork_recoveries(self, task_id: UUID, session_id: str, cwd: str | None) -> None:
-        """Start a capture fork for the task's new recoveries, if the session's config says so."""
-        config = configured_capture().for_session(session_id)
-        capture.fork_at_stop(self._connection, task_id, cwd, config)
+    def claim_forks(self, session_id: str, config: CaptureConfig) -> list[UUID]:
+        """Mark the session's new recoveries `forked`, as the day's budget allows."""
+        with self._connection() as conn:
+            return capture.claim(conn, session_id, config)
+
+    def begin_capture(self, recovery_id: UUID) -> CaptureWindow | None:
+        """Record that a fork starts on the recovery; return its window."""
+        with self._connection() as conn:
+            return capture.begin(conn, recovery_id)
+
+    def finish_capture(
+        self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
+    ) -> CaptureStatus:
+        """Record the fork's outcome from what it proposed under `capture_task`."""
+        with self._connection() as conn:
+            return finish_capture(conn, recovery_id, capture_task, cost, failed=failed)
+
+    def fork_server(self) -> dict[str, object]:
+        """Return this install's stdio MCP server, on the environment the copy inherits."""
+        return {"command": str(commons_executable().with_name("commons-mcp"))}
 
     def artifact_frequencies(self) -> ArtifactFrequencies:
         """Count artifacts across the store's approved fixes."""
@@ -377,8 +396,8 @@ class RemoteBackend:
         }
         if fixed_failing_command is not None:
             body["fixed_failing_command"] = fixed_failing_command
-        # Servers before MIT-945 ignore it; only a local store forks, so the server gets detection.
-        body["capture"] = configured_capture().for_session(session_id).detection()
+        # Servers before MIT-945 ignore it; the fork's own settings stay here.
+        body["capture"] = configured_capture().for_session(session_id).shared()
         result = self._post("stop", body)
         if result["task_id"] is None:
             return None
@@ -390,6 +409,58 @@ class RemoteBackend:
             nudge=result.get("nudge") if isinstance(result.get("nudge"), str) else None,
             fixed_test_ids=frozenset(result.get("fixed_test_ids") or ()),  # since MIT-944
         )
+
+    def claim_forks(self, session_id: str, config: CaptureConfig) -> list[UUID]:
+        """Have the server mark the session's new recoveries `forked`; none from older servers."""
+        body = {
+            "session_id": session_id,
+            "capture": {
+                "max_forks_per_day": config.max_forks_per_day,
+                "min_attempts": config.min_attempts,
+            },
+        }
+        try:
+            claimed = self._post("capture-claim", body)["recoveries"]
+        except httpx2.HTTPError:  # a server from before MIT-1021, or unreachable: no fork
+            return []
+        return [UUID(item) for item in claimed]
+
+    def begin_capture(self, recovery_id: UUID) -> CaptureWindow | None:
+        """Fetch the recovery's window from the server, which records the fork's start."""
+        window = self._post("capture-begin", {"recovery_id": str(recovery_id)})["window"]
+        if window is None:
+            return None
+        return CaptureWindow(
+            window["session_id"],
+            window["check_kind"],
+            int(window["attempts"]),
+            datetime.fromisoformat(window["first_failed_at"]),
+            datetime.fromisoformat(window["passed_at"]),
+            window["command"],
+            tuple(window["errors"]),
+            window["model"],
+        )
+
+    def finish_capture(
+        self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
+    ) -> CaptureStatus:
+        """Have the server record the fork's outcome from what it proposed there."""
+        body = {
+            "recovery_id": str(recovery_id),
+            "capture_task_id": str(capture_task),
+            "cost": cost,
+            "failed": failed,
+        }
+        status: CaptureStatus = self._post("capture-finish", body)["status"]
+        return status
+
+    def fork_server(self) -> dict[str, object]:
+        """Return the server's MCP endpoint with this machine's key, as `commons join` adds it."""
+        return {
+            "type": "http",
+            "url": str(self._client.base_url).rstrip("/") + "/mcp",
+            "headers": {"Authorization": self._client.headers["authorization"]},
+        }
 
     def survival(self, session_id: str, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
         """Send a retrieval's survival verdict (model H): its three values only."""
@@ -898,8 +969,8 @@ def on_stop(
         if used[item.retrieval_id].used in {"yes", "partial"}
     }
     survival.remember(session_id, cwd, fixes)
-    if result is not None and isinstance(backend, LocalBackend):
-        backend.fork_recoveries(result.task_id, session_id, cwd)
+    if result is not None:
+        capture.fork_at_stop(backend, session_id, cwd, configured_capture().for_session(session_id))
     return result
 
 

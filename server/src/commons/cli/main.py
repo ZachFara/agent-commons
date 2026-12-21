@@ -65,7 +65,7 @@ from commons.service import (
 from commons.service import injection as injection_service
 from commons.service import search as search_service
 from commons.service import status as status_service
-from commons.service.hook_client import RemoteBackend, remote_client
+from commons.service.hook_client import LocalBackend, RemoteBackend, remote_client
 from commons.service.hook_install import (
     default_settings_path,
     install_hooks,
@@ -1031,7 +1031,13 @@ def _capture_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _capture(args: argparse.Namespace) -> int:
     config = configured_capture()
-    status = capture.run(connect, args.recovery_id, str(Path.cwd()), config=config)
+    server = hosted_server_or_none()
+    cwd = str(Path.cwd())
+    if server is None:
+        status = capture.run(LocalBackend(connect), args.recovery_id, cwd, config=config)
+    else:
+        with remote_client(*server) as client:
+            status = capture.run(RemoteBackend(client), args.recovery_id, cwd, config=config)
     sys.stdout.write(f"capture {status}\n")
     return 0
 
@@ -1124,7 +1130,7 @@ COMMANDS: dict[str, Command] = {
         _judge_arguments,
     ),
     "capture": Command(
-        "Capture by fork: `capture run <recovery id>` (Stop runs it when capture.trigger=fork).",
+        "Capture by fork: `capture run <recovery id>` (Stop runs it unless capture.trigger=off).",
         _capture,
         _capture_arguments,
     ),

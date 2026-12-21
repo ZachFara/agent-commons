@@ -57,9 +57,10 @@ class CaptureConfig:
     """The `capture` section of the commons config (INSTALL.md).
 
     `enabled`, `min_failures` and `window_minutes` tune detection, which a hosted server runs
-    too. The rest is the capture fork (MIT-947), which only a local store starts: `trigger`
-    (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a recovery
-    needs to be forked, and the fork's model (None: the session's own, so its cache is reused).
+    too. The rest is the capture fork (MIT-947), which runs on the user's machine whatever the
+    store (MIT-1021): `trigger` (`fork`, the default, or `off`), how many forks a rolling day
+    may start, the fewest attempts a recovery needs to be forked, and the fork's model (None:
+    the session's own, so its cache is reused).
     `variants` (MIT-948) are the `capture.configs` a `capture.randomize` config assigns
     sessions from; `for_session` picks one.
     """
@@ -67,7 +68,7 @@ class CaptureConfig:
     enabled: bool = True
     min_failures: int = 2
     window_minutes: int = 60
-    trigger: CaptureTrigger = "off"
+    trigger: CaptureTrigger = "fork"
     max_forks_per_day: int = 5
     min_attempts: int = 2
     model: str | None = None
@@ -80,12 +81,15 @@ class CaptureConfig:
         digest = hashlib.sha256(session_id.encode()).digest()
         return self.variants[int.from_bytes(digest[:8]) % len(self.variants)]
 
-    def detection(self) -> dict[str, object]:
-        """Return the detection settings, which is all a hosted server is sent."""
+    def shared(self) -> dict[str, object]:
+        """Return what a hosted server is sent at Stop: detection, and what the task records."""
+        model = {} if self.model is None else {"model": self.model}
         return {
             "enabled": self.enabled,
             "min_failures": self.min_failures,
             "window_minutes": self.window_minutes,
+            "trigger": self.trigger,
+            **model,
         }
 
 
@@ -141,7 +145,7 @@ def capture_config(raw: object) -> CaptureConfig:
     if not isinstance(enabled, bool):
         msg = "capture.enabled must be true or false."
         raise InvalidInputError(msg)
-    trigger = raw.get("trigger", "off")
+    trigger = raw.get("trigger", CaptureConfig.trigger)
     if trigger not in get_args(CaptureTrigger):
         msg = "capture.trigger must be fork or off."
         raise InvalidInputError(msg)

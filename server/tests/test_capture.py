@@ -22,11 +22,12 @@ from commons.domain.errors import InvalidInputError
 from commons.domain.observations import ToolUse
 from commons.domain.recoveries import CaptureConfig, CaptureWindow, capture_config
 from commons.service import agent_text, capture, hook_client
-from commons.service.hook_client import LocalBackend
+from commons.service.hook_client import HookBackend, LocalBackend
 from commons.service.hook_install import commons_executable
 from commons.store.connection import Connection
 from commons.store.entries import insert_entry
 from commons.store.models import model_id
+from commons.store.reporters import upsert_reporter
 
 TESTS = Path(__file__).parent
 RESULT = json.loads((TESTS / "fixtures" / "capture_fork_result.json").read_text(encoding="utf-8"))
@@ -86,8 +87,10 @@ def test_planted_tool_output_stays_on_its_quoted_line(case: dict[str, str]) -> N
 
 
 def test_the_fork_gets_its_values_in_the_environment() -> None:
-    environment = capture.fork_environment("session-1", "the prompt", None)
+    environment = capture.fork_environment("session-1", "the prompt", None, {"command": "c"})
 
+    servers = json.loads(environment["COMMONS_FORK_MCP"])["mcpServers"]
+    assert servers == {"commons": {"command": "c"}}
     assert environment["COMMONS_FORK"] == "1"
     assert environment["COMMONS_FORK_SESSION"] == "session-1"
     assert environment["COMMONS_FORK_PROMPT"] == "the prompt"
@@ -98,13 +101,14 @@ def test_the_fork_may_call_search_propose_and_report_and_nothing_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Deny by default (MIT-995): the copy reads untrusted text, so it gets no other tool."""
-    fake = tmp_path / "claude"  # prints the arguments the real script passes to `claude`
-    fake.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\n', encoding="utf-8")
+    fake = tmp_path / "claude"  # prints its arguments, then the MCP config file it was given
+    fake.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\ncat "$COMMONS_FORK_MCP"\n', encoding="utf-8")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-    environment = capture.fork_environment("session-1", "the prompt", "claude-sonnet-4-5")
+    server = LocalBackend(lambda: pytest.fail("no database")).fork_server()
+    environment = capture.fork_environment("session-1", "the prompt", "claude-sonnet-4-5", server)
 
-    argv = capture.run_fork(environment, str(tmp_path)).split("\0")[:-1]
+    *argv, mcp_file = capture.run_fork(environment, str(tmp_path)).split("\0")
 
     flags = dict(arg.partition("=")[::2] for arg in argv if arg.startswith("-"))
     assert flags == {
@@ -128,10 +132,9 @@ def test_the_fork_may_call_search_propose_and_report_and_nothing_else(
         }
     }
     commons_mcp = commons_executable().with_name("commons-mcp")
-    assert json.loads(flags["--mcp-config"]) == {
-        "mcpServers": {"commons": {"command": str(commons_mcp)}}
-    }
+    assert json.loads(mcp_file) == {"mcpServers": {"commons": {"command": str(commons_mcp)}}}
     assert commons_mcp.exists()
+    assert not Path(flags["--mcp-config"]).exists()  # a hosted entry's key is not left behind
 
 
 def test_a_recorded_result_gives_the_cost_and_the_cache_reads() -> None:
@@ -165,7 +168,7 @@ def test_an_errored_or_unreadable_result_is_an_error(output: str, error: str) ->
 
 
 def test_the_config_reads_the_fork_settings() -> None:
-    assert capture_config(None).trigger == "off"
+    assert capture_config(None).trigger == "fork"  # on by default (MIT-1021)
     assert capture_config(
         {"trigger": "fork", "max_forks_per_day": 3, "min_attempts": 4, "model": "claude-x-1"}
     ) == CaptureConfig(trigger="fork", max_forks_per_day=3, min_attempts=4, model="claude-x-1")
@@ -260,7 +263,7 @@ def configure(tmp_path: Path, **section: object) -> None:
     path.write_text(json.dumps(current | {"capture": section}), encoding="utf-8")
 
 
-def recover(backend: LocalBackend, session: str, failures: int = 2) -> None:
+def recover(backend: HookBackend, session: str, failures: int = 2) -> None:
     """The same test fails `failures` times with an edit before each retry, then passes."""
     for attempt in range(failures):
         if attempt:
@@ -295,10 +298,15 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> list[uuid.UUID]:
     return started
 
 
-def test_stop_forks_a_new_recovery_once_when_the_trigger_is_fork(
-    local: LocalBackend, db: psycopg.Connection, tmp_path: Path, launched: list[uuid.UUID]
+@pytest.mark.parametrize("section", [{}, {"trigger": "fork"}], ids=["default", "fork"])
+def test_stop_forks_a_new_recovery_once(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    tmp_path: Path,
+    launched: list[uuid.UUID],
+    section: dict[str, object],
 ) -> None:
-    configure(tmp_path, trigger="fork")
+    configure(tmp_path, **section)
     session = str(uuid.uuid4())
     task_id = hook_client.on_session_start(local, session, "claude-sonnet-4-5", HOOK_VERSION)
     recover(local, session)
@@ -313,8 +321,8 @@ def test_stop_forks_a_new_recovery_once_when_the_trigger_is_fork(
 
 @pytest.mark.parametrize(
     "section",
-    [{}, {"trigger": "off"}, {"trigger": "fork", "min_attempts": 3}],
-    ids=["default", "off", "too-few-attempts"],
+    [{"trigger": "off"}, {"min_attempts": 3}],
+    ids=["off", "too-few-attempts"],
 )
 def test_stop_forks_nothing_unless_turned_on_and_earned(
     local: LocalBackend,
@@ -337,12 +345,19 @@ def test_stop_forks_nothing_unless_turned_on_and_earned(
 def test_the_days_fork_budget_holds_across_tasks(
     local: LocalBackend, db: psycopg.Connection, tmp_path: Path, launched: list[uuid.UUID]
 ) -> None:
-    spent = db.execute(  # other tests' forks today spend from the same budget
-        "SELECT count(*) FROM recoveries WHERE capture_status "
-        "IN ('forked', 'captured', 'declined', 'failed') AND updated_at > now() - interval '1 day'"
-    ).fetchone()
-    assert spent
-    configure(tmp_path, trigger="fork", max_forks_per_day=spent[0] + 1)
+    """Each reporter's own: other reporters' forks today spend nothing of it (MIT-1021)."""
+    other = hook_client.on_session_start(local, str(uuid.uuid4()), None, HOOK_VERSION)
+    db.execute(
+        "INSERT INTO recoveries (task_id, check_kind, check_key_hash, matched_by, attempts, "
+        "first_failed_at, passed_at, command_length, flaky, searched, subagent, capture_status) "
+        "VALUES (%s, 'test', 'x', 'test_id', 2, now(), now(), 6, false, false, false, 'forked')",
+        (other,),
+    )
+    db.execute(
+        "UPDATE tasks SET reporter_id = %s WHERE id = %s",
+        (upsert_reporter(db, f"other-{uuid.uuid4().hex[:8]}", "entry"), other),
+    )
+    configure(tmp_path, max_forks_per_day=1)
     tasks = []
     for _ in range(2):
         session = str(uuid.uuid4())
@@ -396,7 +411,7 @@ def test_a_forks_outcome_is_read_from_its_proposals_and_its_result(
     recovery_id = recovery_of(db, task_id)[0]
     execute, seen = fork_proposing(db, reporter, propose=propose, output=output)
 
-    assert capture.run(connection(db), recovery_id, str(tmp_path), execute=execute) == status
+    assert capture.run(local, recovery_id, str(tmp_path), execute=execute) == status
 
     [environment] = seen
     assert environment["COMMONS_FORK_SESSION"] == session
