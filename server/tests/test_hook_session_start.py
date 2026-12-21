@@ -169,7 +169,7 @@ def test_compact_and_clear_keep_the_store_the_session_started_with(
 
     env.run("session-start", {"session_id": session, "source": source})
 
-    assert bound_store(session) == {"store": store}
+    assert bound_store(session) == {"store": store, "privacy_mode": "entry"}  # mode: MIT-1026
 
 
 def test_resume_binds_to_the_store_the_restarted_mcp_server_uses(

@@ -48,9 +48,11 @@ def test_hooks_run_this_installs_commons_executable() -> None:
         ("mcp__claude_ai_Context7__query-docs", True),
         ("mcp__plugin_context7_context7__query-docs", True),
         ("mcp__claude_ai_Context7__resolve-library-id", False),
-        ("NotebookEdit", False),
+        ("NotebookEdit", True),
         ("TodoWrite", False),
-        ("Read", False),
+        ("Read", True),
+        ("Grep", True),
+        ("Glob", False),
     ],
 )
 def test_the_post_tool_use_matcher_covers_query_docs(tool: str, *, matched: bool) -> None:

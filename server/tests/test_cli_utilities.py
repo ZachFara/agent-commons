@@ -86,6 +86,27 @@ def test_doctor_warns_about_hooks_without_the_query_docs_matcher(home: Path) -> 
     assert check.status == "ok"
 
 
+@pytest.mark.parametrize(
+    "matcher",
+    [
+        "^(Bash|Edit|Write|MultiEdit|mcp__.*__query-docs)$",  # before MIT-1026
+        "Bash|Edit|NotebookEdit|mcp__.*__query-docs",  # a regex: Edit matches NotebookEdit
+    ],
+)
+def test_doctor_warns_about_hooks_that_dont_see_reads(home: Path, matcher: str) -> None:
+    """A full_trace session that reads a colleague's file must drop to entry (MIT-1026)."""
+    settings = home / "claude" / "settings.json"
+    install_hooks(settings)
+    written = json.loads(settings.read_text(encoding="utf-8"))
+    written["hooks"]["PostToolUse"][0]["matcher"] = matcher
+    settings.write_text(json.dumps(written), encoding="utf-8")
+
+    (check,) = [c for c in doctor.run_checks(unreachable, no_server) if c.name == "hooks"]
+    assert check.status == "warn"
+    assert "PostToolUse doesn't match Read, Grep" in check.detail
+    assert "commons install-hooks" in check.detail
+
+
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
 def test_doctor_warns_about_hooks_installed_before_a_newer_event(home: Path, event: str) -> None:
     settings = home / "claude" / "settings.json"

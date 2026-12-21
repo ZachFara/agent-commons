@@ -69,6 +69,7 @@ from commons.service.identity import (
     configured_capture,
     configured_injection,
     configured_test_runners,
+    current_reporter,
     read_config,
 )
 from commons.service.injection import inject_for_session
@@ -92,9 +93,11 @@ from commons.service.local_state import (
 )
 from commons.store.connection import Connection
 from commons.store.recoveries import finish_capture
+from commons.store.searches import privacy_mode
 from commons.store.task_events import TaskRetrieval
 
 CLOCK_SKEW = timedelta(seconds=5)
+BLAME_TIMEOUT = 10  # seconds; PostToolUse allows 30
 
 
 class HookBackend(capture.CaptureStore, Protocol):
@@ -151,6 +154,10 @@ class HookBackend(capture.CaptureStore, Protocol):
         """Return what a push path shows for the cue, rendered by the store, or None."""
         ...
 
+    def drop_to_entry(self, session_id: str) -> None:
+        """Record the full_trace session as entry mode: it touched others' code (MIT-1026)."""
+        ...
+
 
 class LocalBackend:
     """Write straight to the database (local mode)."""
@@ -160,9 +167,14 @@ class LocalBackend:
         self._connection = connection
 
     def session_start(self, session_id: str, model: str | None, prompt: PromptVersion) -> UUID:
-        """Create or resume the session's task; store the hook version with its surfaces."""
+        """Create or resume the session's task; store the hook version with its surfaces.
+
+        The task's privacy mode goes with the binding, as a hosted one does, for `others_code`.
+        """
         with self._connection() as conn:
-            return hooks.session_start(conn, session_id, model, prompt=prompt)
+            task_id = hooks.session_start(conn, session_id, model, prompt=prompt)
+            bind_privacy_mode(session_id, privacy_mode(conn, current_reporter(conn), task_id))
+        return task_id
 
     def tool_use(
         self,
@@ -245,6 +257,11 @@ class LocalBackend:
         with self._connection() as conn:
             shown = inject_for_session(conn, session_id, cue, configured_injection())
         return None if shown is None else shown.text
+
+    def drop_to_entry(self, session_id: str) -> None:
+        """Record the full_trace session as entry mode: it touched others' code (MIT-1026)."""
+        with self._connection() as conn:
+            hooks.session_drops_to_entry(conn, session_id)
 
 
 # Test-run fields sent beside `test_run`, under these body keys.
@@ -526,6 +543,10 @@ class RemoteBackend:
             return None
         return context if isinstance(context, str) else None
 
+    def drop_to_entry(self, session_id: str) -> None:
+        """Tell the server the full_trace session touched others' code: entry mode from now on."""
+        self._post("drop-to-entry", {"session_id": session_id})
+
     def _shared_cue(self, cue: Cue, mode: PrivacyDefault) -> Cue | None:
         """Return the cue as `mode` lets it leave, or None if nothing of it may.
 
@@ -723,8 +744,15 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     and test ids, which leave the machine hashed outside full_trace (MIT-944). A doc lookup is
     not spooled: its library and redacted query go to the backend, which keeps the query only
     in full_trace mode. A hosted backend sends the query only when the session's task is
-    full_trace.
+    full_trace. A full_trace session that reads or edits code git blame gives to someone else
+    is entry mode from that call on (MIT-1026): Read, Edit, Write, MultiEdit, NotebookEdit,
+    and Grep when its path is one file. A read through Bash (`cat`, `sed -n`, `grep`) or a Grep
+    over a folder is not checked: its paths are in free text, so the session stays full_trace.
     """
+    full_trace = bound_privacy_mode(use.session_id) == "full_trace"
+    if use.file_path and full_trace and others_code(Path(use.file_path)):
+        bind_privacy_mode(use.session_id, "entry")  # this machine sends less at once
+        backend.drop_to_entry(use.session_id)
     if use.command is not None:
         append_spool(use.session_id, _command_record(use))
     where = {"path": use.file_path} if use.file_path else {}
@@ -739,6 +767,67 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     lookup = _scrubbed(use.doc_lookup)
     if any(part is not None for part in (test_run, command_run, file_change, lookup)):
         backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
+
+
+def others_code(file: Path) -> bool:
+    """Say whether git blame gives any line of `file` to someone other than the user.
+
+    The user is the repo's `user.email`; uncommitted lines are theirs. A file outside a repo or
+    untracked is not others' code. A file in a repo git won't read safely (`survival.run_git`:
+    another user's, or a partial clone) is, as is one whose blame runs out of time: a session
+    never stays full_trace because blame could not clear the file.
+    """
+    folder = file.parent
+    if not folder.is_dir():
+        return False
+    ran: list[Path] = []
+
+    def blame_file(env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+        ran.append(file)
+        return _blame(file, env)
+
+    try:
+        blame = survival.run_git(folder, blame_file, raise_timeout=True, timeout=BLAME_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return True
+    if not ran:  # git declined; a filesystem walk, so git never runs in an unsafe repo
+        return any((parent / ".git").exists() for parent in (folder, *folder.parents))
+    user = survival.run_git(
+        folder,
+        lambda env: subprocess.run(
+            ["/usr/bin/env", "git", "config", "user.email"],
+            cwd=folder,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=BLAME_TIMEOUT,
+        ),
+    )
+    # Porcelain puts file lines after a tab, so only headers start with "author-mail ".
+    authors = {
+        line.removeprefix("author-mail ").lower()
+        for line in (blame or "").splitlines()
+        if line.startswith("author-mail ")
+    }
+    return bool(authors - {f"<{(user or '').strip().lower()}>", "<not.committed.yet>"})
+
+
+def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """Run `git blame --porcelain` on the file; its name goes through env, never the argv.
+
+    It blames HEAD with textconv off: the working tree would run the repo's own clean filter
+    and textconv. Uncommitted lines then get no author, which keeps them the user's.
+    """
+    return subprocess.run(
+        ["/bin/sh", "-c", 'exec git blame --porcelain --no-textconv HEAD -- "$COMMONS_BLAME_FILE"'],
+        cwd=file.parent,
+        env={**env, "COMMONS_BLAME_FILE": file.name},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=BLAME_TIMEOUT,
+    )
 
 
 def _file_change(use: ToolUse) -> dict[str, object] | None:

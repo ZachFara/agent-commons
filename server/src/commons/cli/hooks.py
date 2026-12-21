@@ -10,7 +10,7 @@ import os
 import posixpath
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TextIO
 from uuid import UUID
 
@@ -227,7 +227,7 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         session_id=str(payload["session_id"]),
         tool_name=name,
         command=str(tool_input.get("command", "")) if is_bash else None,
-        file_path=None if is_bash or failed else tool_input.get("file_path"),
+        file_path=None if is_bash or failed else _touched_file(name, tool_input),
         new_text=None if is_bash or failed else _new_text(tool_input),
         old_text=None if is_bash or failed else _old_text(tool_input),
         exit_code=_exit_code(payload, failed=failed) if is_bash else None,
@@ -238,6 +238,14 @@ def _tool_use(payload: Payload, *, failed: bool) -> ToolUse:
         project_dir=_text(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")),
         agent_id=_text(payload.get("agent_id")),
     )
+
+
+def _touched_file(name: str, tool_input: Payload) -> str | None:
+    """Return the file a tool read or changed; a Grep's path only when it is one file."""
+    if name == "Grep":
+        path = _text(tool_input.get("path"))
+        return path if path and Path(path).is_file() else None
+    return _text(tool_input.get("file_path") or tool_input.get("notebook_path"))
 
 
 def _text(value: object) -> str | None:

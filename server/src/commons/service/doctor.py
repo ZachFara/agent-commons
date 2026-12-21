@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -143,9 +144,33 @@ def _hooks() -> Check:
     # Hooks installed before MIT-622 don't see Context7 lookups.
     if not any(event == "PostToolUse" and "query-docs" in m for event, m in ours):
         stale.append("PostToolUse doesn't match Context7's query-docs")
+    # Hooks installed before MIT-1026 don't see reads, so full_trace never drops to entry.
+    unseen = [
+        tool
+        for tool in ("Read", "Grep", "NotebookEdit")
+        if not any(event == "PostToolUse" and _matches(m, tool) for event, m in ours)
+    ]
+    if unseen:
+        stale.append(f"PostToolUse doesn't match {', '.join(unseen)}")
     if stale:
         return Check("hooks", "warn", f"{'; '.join(stale)}; run `commons install-hooks`")
     return Check("hooks", "ok", f"installed in {path}")
+
+
+def _matches(matcher: str, tool: str) -> bool:
+    """Say whether a Claude Code hook matcher matches `tool`, as Claude Code reads it.
+
+    Empty or `*` is every tool; only letters, digits, `_`, `-`, spaces, `,` and `|` is a list
+    of exact names; anything else is an unanchored regex.
+    """
+    if matcher in {"", "*"}:
+        return True
+    if re.fullmatch(r"[\w\s,|-]*", matcher):
+        return tool in {name.strip() for name in re.split(r"[,|]", matcher)}
+    try:
+        return re.search(matcher, tool) is not None
+    except re.error:
+        return False
 
 
 def _mcp(*, hosted: bool) -> Check:
