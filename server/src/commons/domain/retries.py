@@ -155,9 +155,14 @@ def simple_commands(command: str) -> list[list[str]]:
 
 def command_segments(command: str) -> list[tuple[str, list[str]]]:
     """Like `simple_commands`, each with the separator before it ("" first), empty ones kept."""
+    return [(separator, words) for separator, words, _ in shell_segments(command)]
+
+
+def shell_segments(command: str) -> list[tuple[str, list[str], list[str]]]:
+    """Like `command_segments`, each also with the files its output redirections write."""
     text = _HEREDOC.sub(r"\3", command)
-    commands: list[tuple[str, list[str]]] = [("", [])]
-    target = False  # the next word is a redirection's file
+    commands: list[tuple[str, list[str], list[str]]] = [("", [], [])]
+    target = ""  # the redirection whose file the next word is
     position = 0
     while position < len(text):
         token = _TOKEN.match(text, position)
@@ -166,13 +171,16 @@ def command_segments(command: str) -> list[tuple[str, list[str]]]:
         position = token.end()
         kind = token.lastgroup
         if kind == "separator":
-            commands.append((token.group(), []))
+            commands.append((token.group(), [], []))
         elif kind == "redirect":
-            target = not token.group()[-1].isdigit() and not token.group().endswith("-")
+            closed = token.group()[-1].isdigit() or token.group().endswith("-")
+            target = "" if closed else token.group()
         elif kind == "word" and not target:
             commands[-1][1].append(_QUOTED.sub(_unquoted, token.group()))
         elif kind == "word":
-            target = False
+            if ">" in target:
+                commands[-1][2].append(_QUOTED.sub(_unquoted, token.group()))
+            target = ""
     return commands
 
 

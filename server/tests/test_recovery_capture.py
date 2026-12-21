@@ -326,3 +326,104 @@ def test_status_and_the_overview_count_recoveries(
         assert main(["status"]) == 0
     out = capsys.readouterr().out
     assert "recoveries in the last 30 days: 1 (0% searched Commons first), plus 1 flaky" in out
+
+
+# Bash-only recoveries from the symptoms of real Commons entries (MIT-1033): no file edit, the
+# fix is a changed command or a changed environment. Each is (steps, the switch that finds it).
+PG17 = "/opt/homebrew/opt/postgresql@17/bin/pg_restore"
+BASH_ONLY: dict[str, tuple[list[tuple[str, int]], str]] = {
+    "bw-session-prefix": (
+        [("bw list items", 1), ("BW_SESSION=abc123 bw list items", 0)],
+        "command_variants",
+    ),
+    "bw-session-export": (
+        [
+            ("timeout 20 bw list items", 124),
+            ("export BW_SESSION=abc123", 0),
+            ("timeout 20 bw list items", 0),
+        ],
+        "env_changes",
+    ),
+    "gcloud-role": (
+        [
+            ("gcloud storage ls gs://demo-bucket", 1),
+            (
+                "gcloud projects add-iam-policy-binding demo --role=roles/viewer",
+                0,
+            ),
+            ("gcloud storage ls gs://demo-bucket", 0),
+        ],
+        "env_changes",
+    ),
+    "compose-config": (
+        [
+            ("docker compose up --wait", 1),
+            ("sed -i '' 's/retries: 3/retries: 10/' compose.yaml", 0),
+            ("docker compose up --wait", 0),
+        ],
+        "bash_edits",
+    ),
+    "pg-restore-version": (
+        [("pg_restore -d app dump.custom", 1), (f"{PG17} -d app dump.custom", 0)],
+        "command_variants",
+    ),
+    "eslint-upgrade": (
+        [("npx eslint src", 2), ("npm install -D eslint@9.15.0", 0), ("npx eslint src", 0)],
+        "env_changes",
+    ),
+}
+
+
+def run_bash_only(backend: HookBackend, steps: list[tuple[str, int]]) -> uuid.UUID:
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    for command, code in steps:
+        hook_client.on_tool_use(backend, bash(session, command, code))
+    hook_client.on_stop(backend, session, None)
+    return task_id
+
+
+@pytest.mark.parametrize("name", sorted(BASH_ONLY))
+def test_bash_only_recoveries_each_behind_its_switch(
+    name: str,
+    local: LocalBackend,
+    db: psycopg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps, switch = BASH_ONLY[name]
+    monkeypatch.setenv("COMMONS_CONFIG", str(tmp_path / "config.json"))
+    configure(tmp_path, capture={"min_failures": 1})
+    [found] = recoveries(db, run_bash_only(local, steps))
+    assert (found[2], found[3]) == (1, False)  # one attempt, not flaky
+
+    configure(tmp_path, capture={"min_failures": 1, "matching": {switch: False}})
+    assert [row[3] for row in recoveries(db, run_bash_only(local, steps))] in ([], [True])
+
+
+def test_bash_changes_cross_to_a_hosted_server_as_hashes(
+    app: Starlette, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    """Older servers check file_change and command_run exactly: the new fields go beside."""
+    configure(tmp_path, capture={"min_failures": 1})
+    recorder, sent = recording(app, create_key(db, "bash-remote", admin=False))
+    backend = RemoteBackend(recorder)
+    tasks = {
+        name: run_bash_only(backend, BASH_ONLY[name][0])
+        for name in ("compose-config", "eslint-upgrade", "pg-restore-version")
+    }
+    found = {name: recoveries(db, task_id) for name, task_id in tasks.items()}
+    assert [rows[0][2:4] for rows in found.values()] == [(1, False)] * 3
+    assert found["pg-restore-version"][0][1] == "command_key"
+
+    uses = [body for step, body in sent if step == "tool-use"]
+    assert any(body.get("file_change_tool") == "Bash" for body in uses)
+    assert any(body.get("env_change") for body in uses)
+    assert all("tool" not in (body["file_change"] or {}) for body in uses)
+    assert all({"setup", "program", "scopes"}.isdisjoint(body["command_run"]) for body in uses)
+    rows = db.execute(
+        "SELECT data FROM task_events WHERE task_id = ANY(%s)", (list(tasks.values()),)
+    )
+    stored = json.dumps(rows.fetchall())
+    for text in ("eslint@9", "retries", "compose.yaml", "postgresql@17"):
+        assert text not in stored

@@ -79,7 +79,9 @@ def test_each_session_gets_the_same_variant_every_time() -> None:
     assert first == again
     assert set(first) == set(config.variants)  # both get sessions
     assert min(Counter(first).values()) > 60
-    assert config.variants[1] == CaptureConfig(min_failures=3, window_minutes=30, trigger="fork")
+    assert config.variants[1] == CaptureConfig(
+        min_failures=3, window_minutes=30, trigger="fork", min_attempts=3
+    )
     assert capture_config({"trigger": "fork"}).for_session("s") == CaptureConfig(trigger="fork")
 
 
@@ -135,6 +137,8 @@ def test_stop_records_the_sessions_assigned_config_and_a_fork_entry_copies_it(
     record, digest = task_config(db, task_id)
     assert record == capture_settings(assigned)
     assert digest == capture_record_hash(capture_settings(assigned))
+    # Every matching switch and the fork threshold are recorded too (MIT-1033).
+    assert (record["matching"], record["min_attempts"]) == (assigned.steps(), assigned.min_attempts)
     [(recovery_id,)] = db.execute(
         "SELECT id FROM recoveries WHERE task_id = %s", (task_id,)
     ).fetchall()
@@ -174,3 +178,13 @@ def test_a_later_stop_records_a_changed_config(
     assert digest != before[1]
     assert isinstance(record, dict)
     assert record["min_failures"] == 4
+
+
+def test_switching_a_matching_step_off_records_a_config_of_its_own() -> None:
+    off = capture_config({"matching": {"command_variants": False}})
+    assert capture_settings(off)["matching"] == off.steps()
+    assert capture_record_hash(capture_settings(off)) != capture_record_hash(
+        capture_settings(CaptureConfig())
+    )
+    variant = capture_config({"randomize": True, "configs": [{"matching": {"bash_edits": False}}]})
+    assert "bash_edits" not in variant.variants[0].matching

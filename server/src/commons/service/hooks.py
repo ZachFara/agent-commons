@@ -127,6 +127,14 @@ def record_tool_use(
             add_task_event(conn, task_id, "command_run", shared)
 
 
+def record_env_change(conn: Connection, session_id: str, change: dict[str, object]) -> None:
+    """Store that a Bash call changed the environment (MIT-1033), before its command run."""
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is not None:
+            add_task_event(conn, task_id, "env_change", change)
+
+
 def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
     """Record a submitted prompt (its hash and time) as a task-segment boundary (MIT-953).
 
@@ -280,6 +288,7 @@ def capture_settings(config: CaptureConfig) -> dict[str, object]:
         asdict(config)
         | {
             "trigger_type": config.trigger,
+            "matching": config.steps(),
             "capture_prompt_version": prompt,
             "checklist_version": prompt,
             "matcher_version": KEY_VERSION,

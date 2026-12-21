@@ -239,6 +239,20 @@ def test_every_bash_call_is_a_command_run_and_the_raw_command_stays_local(
     words = [run.pop("description_words", None) for run in runs]  # keyed hashes (MIT-946)
     assert words[0] == words[1]
     assert (len(words[0]), words[2]) == (6, None)
+    # Keyed with this install's key in every mode (MIT-1033): a test run's scopes, a non-test
+    # run's program, every run's setup.
+    ours = install_key()
+    assert ours is not None
+    hashes = [{k: run.pop(k) for k in ("setup", "program", "scopes") if k in run} for run in runs]
+    assert hashes[0]["scopes"] == [
+        [keyed_hash(f"pytest\0\0{target}", ours)[:16] for target in ("", "tests", "tests/a.py")]
+    ]
+    assert hashes[1]["program"] == keyed_hash("npm run", ours)[:16]
+    assert [sorted(found) for found in hashes] == [
+        ["scopes", "setup"],
+        ["program", "setup"],
+        ["setup"],  # `ls` is no check, so it has no changed versions
+    ]
     assert runs == [
         {
             "key": hashed_key(secret, "pytest", "pytest tests/a.py"),

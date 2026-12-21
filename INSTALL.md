@@ -159,6 +159,31 @@ in the `capture` object of the same config:
 `window_minutes` how long an attempt can run from its first failure to the pass (1 to 1440).
 `commons status` and the dashboard's Overview show the counts.
 
+Each way of telling that two runs are the same check, and each kind of change between them,
+can be switched off in `matching` (all are on by default):
+
+```json
+"capture": {"matching": {"learned_matcher": false, "command_variants": false}}
+```
+
+- `test_id`: the same test id failed and then passed.
+- `command_key`: the same command, normalized. Turning it off also turns off the next three,
+  which add runs to its checks.
+- `learned_matcher`: a reworded command the learned matcher scores as the same.
+- `covering_runs`: a test run covers the narrower failing run of the same runner
+  (`pytest tests` after `pytest tests/test_a.py`), and a passing `pytest -q`, which lists no
+  test ids, passes the failing tests it covers.
+- `command_variants`: a failing command run again changed (another flag, a `VAR=value` prefix,
+  another path to the program, another `cd`) is the same check, and the change counts as one.
+- `error_signature`: the same error across different commands.
+- `bash_edits`: files a Bash command writes (`sed -i`, `cat > f`, `tee`, `cp`, `mv`, `patch`,
+  `git apply|checkout|restore|stash`, a write in inline Python or Node) count as a change.
+- `env_changes`: installs and upgrades, `export`, config commands, logins, IAM role bindings,
+  service restarts and `chmod` count as a change.
+
+A Bash change repeated as it was (`sed -i ... && pytest` run again) is not a new change. Only
+keyed hashes of targets, commands and paths leave the machine, in every privacy mode.
+
 With a local store, a recovery can also be captured by a fork (off by default): at Stop, a
 copy of the session is resumed in the background (`claude -p --resume <session>
 --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons, and
@@ -171,7 +196,7 @@ turn per fork, about the session's size in input tokens. Turn it on in the same 
 ```
 
 `max_forks_per_day` (1 to 100) caps forks in any 24 hours, `min_attempts` (1 to 20) is the
-fewest failed attempts worth a fork, and `model` sets the fork's model (default: the session's
+fewest failed attempts worth a fork (default: `min_failures`), and `model` sets the fork's model (default: the session's
 own). `commons capture run <recovery id>` runs one fork by hand
 from the session's directory.
 
@@ -199,7 +224,8 @@ without bubblewrap), the arms fail and the replay records `unknown`. The check t
 arm runs outside that sandbox, in the clone, as it ran in your session.
 
 Each session's capture settings are recorded on its task, as named fields and a hash (no paths
-or free text): `min_failures`, `window_minutes`, the trigger, `model`, and the versions of the
+or free text): `min_failures`, `min_attempts`, `window_minutes`, every `matching` switch, the
+trigger, `model`, and the versions of the
 capture prompt, the command matcher and the error signatures. A fork's entries carry the same
 record. To compare settings, let each session run under one of several, picked by its session
 id:
@@ -209,7 +235,7 @@ id:
             "configs": [{"min_failures": 2}, {"min_failures": 3, "window_minutes": 30}]}
 ```
 
-Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `trigger` and `model`
+Each of `configs` (1 to 20) may set `min_failures`, `window_minutes`, `matching`, `trigger` and `model`
 over the rest of the object. The dashboard's Overview shows recoveries, forks, proposals and
 approvals per config.
 

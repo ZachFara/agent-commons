@@ -25,6 +25,7 @@ from commons.domain.observations import INSTALL, command_tail, is_test_command
 from commons.domain.retries import (
     PLUMBING,
     command_segments,
+    parse_command,
     past_launchers,
     program_name,
     simple_commands,
@@ -79,22 +80,56 @@ def command_key(
     a guess at it can't be confirmed without the secret. The key is unbounded: scrub it, then
     `cut_words` it.
     """
+    chosen = _main_command(command, extra_patterns)
+    if chosen is None:
+        return UNPARSED
+    root = project_dir.rstrip("/") if project_dir else None
+    if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
+        root = None
+    return " ".join(_normalized(list(past_launchers(chosen)), root, secret))
+
+
+def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
+    """Return what a retry can change that its key leaves out (MIT-1033).
+
+    That is the main command's launchers and `VAR=value` words, its program as written
+    (`/opt/pg17/bin/pg_restore`), and the `cd`s before it: `BW_SESSION=x bw list items` after
+    `bw list items` is the same check, changed. Callers hash it: assignments can hold secrets.
+    """
+    chosen = _main_command(command, extra_patterns) or []
+    launched = list(past_launchers(chosen))
+    prefix = chosen[: len(chosen) - len(launched)] + launched[:1]
+    cds = [" ".join(raw) for _, raw in command_segments(command_tail(command)) if raw[:1] == ["cd"]]
+    return " ".join([*cds, *prefix])
+
+
+def command_program(key: str) -> str | None:
+    """Return the program and subcommand a key runs, which its changed versions share.
+
+    None for a script an interpreter runs: its name, not the interpreter, names the work.
+    """
+    program = next(iter(parse_command(key).programs), None)
+    if program is None or program.name in _INTERPRETERS:
+        return None
+    return f"{program.name} {program.subcommand}".strip()
+
+
+def _main_command(command: str, extra_patterns: Sequence[str]) -> list[str] | None:
+    """Return the words of the command's main simple command, launchers kept; None if unparsed."""
     segments = command_segments(command_tail(command))
     if not segments:
-        return UNPARSED
+        return None
     candidates = [
-        words
+        raw
         for separator, raw in segments
         if (words := list(past_launchers(raw)))
         and not (separator == "|" and program_name(words[0]) in _FILTERS)
     ]
-    working = [words for words in candidates if program_name(words[0]) not in PLUMBING]
-    tests = [words for words in working if is_test_command(" ".join(words), extra_patterns)]
-    chosen = (tests or working or candidates or [[]])[-1]
-    root = project_dir.rstrip("/") if project_dir else None
-    if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
-        root = None
-    return " ".join(_normalized(chosen, root, secret))
+    working = [raw for raw in candidates if program_name(past_launchers(raw)[0]) not in PLUMBING]
+    tests = [
+        raw for raw in working if is_test_command(" ".join(past_launchers(raw)), extra_patterns)
+    ]
+    return (tests or working or candidates or [[]])[-1]
 
 
 def cut_words(text: str, limit: int) -> str:
@@ -252,3 +287,65 @@ def _package(word: str) -> tuple[str, str] | None:
     if not _PACKAGE_NAME.fullmatch(name):
         return None
     return name.lower(), version
+
+
+# A failing `python x.py` and a passing `python y.py` are two scripts, not one command changed.
+_INTERPRETERS = frozenset({"python", "node", "bash", "sh", "zsh", "ruby", "perl", "php", "deno"})
+MAX_SCOPES = 20  # test targets a run sends scopes for
+MAX_SCOPE_DEPTH = 64  # a target's ancestors, both with and without a test selection
+SHORT_HASH = 16  # hex digits of a keyed hash sent for a scope or a command's setup
+
+
+# Test runners whose next word is a subcommand (`npm test`, `cargo test`, `go test`).
+_RUNNER_SUBCOMMANDS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "dotnet", "deno"})
+# Test runner options that take a value; those in _SELECTING choose which tests run.
+# shortcut: excluding options (`--ignore`, `--deselect`) don't narrow a run's scope, since
+# agents exclude what fails for other reasons; send excluded paths if that misleads.
+_TEST_VALUED = frozenset(
+    {"-p", "-c", "-o", "-n", "--rootdir", "--maxfail", "--durations"}
+    | {"--ignore", "--ignore-glob", "--deselect"}
+)
+_SELECTING = frozenset({"-k", "-m", "-t"})
+_SELECTING_FLAGS = frozenset({"--lf", "--last-failed", "--sw", "--stepwise", "--only-changed"})
+_TARGET_PARTS = re.compile(r"/|::")
+
+
+def target_scopes(key: str) -> list[list[str]]:
+    """Return each target of a test command's key with its ancestors, itself last.
+
+    Each scope names the runner and the options that select tests, so `pytest tests` covers
+    `pytest tests/test_a.py::test_x` but not `pytest -k slow tests/test_a.py`. A run with no
+    target has one scope, the runner's whole suite; a run that selects tests by option also
+    lists its targets' scopes without the selection, which a run without one covers (MIT-1033).
+    shortcut: targets are path prefixes; `go test ./...` and `cargo test name` filters cover
+    only themselves until logs show they matter.
+    """
+    words = key.split()
+    head = 1 + (words[:1] != [] and words[0] in _RUNNER_SUBCOMMANDS)
+    head += head > 1 and words[1:2] == ["run"]  # `npm run test`
+    runner, selection, targets = " ".join(words[:head]), [], []
+    rest = iter(words[head:])
+    for word in rest:
+        if word in _SELECTING or word.split("=")[0] in _SELECTING_FLAGS:
+            selection += [word, *([] if word in _SELECTING_FLAGS else [next(rest, "")])]
+        elif word in _TEST_VALUED:
+            next(rest, "")
+        elif not word.startswith("-"):
+            targets.append(word.removeprefix("./").rstrip("/"))
+    selected = " ".join(selection)
+    return [
+        [
+            *(_ancestors(runner, "", target) if selected else []),
+            *_ancestors(runner, selected, target),
+        ]
+        for target in targets or [""]
+    ]
+
+
+def _ancestors(runner: str, selection: str, target: str) -> list[str]:
+    parts = _TARGET_PARTS.split(target) if target else []
+    seps = _TARGET_PARTS.findall(target)
+    ancestors = [""]
+    for index, part in enumerate(parts):
+        ancestors.append(ancestors[-1] + (seps[index - 1] if index else "") + part)
+    return [f"{runner}\0{selection}\0{ancestor}" for ancestor in ancestors]
