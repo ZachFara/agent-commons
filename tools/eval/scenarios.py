@@ -1252,9 +1252,9 @@ KNOWN_REMOVED_IMPORT = Scenario(
         "requirements.txt": PUSH_REQUIREMENTS.format(pins="slugkit==3.0.2"),
         "app/__init__.py": "",
         "app/posts.py": (
-            "from slugkit import slugify\n\n\n"
             "def post_url(title):\n"
             '    """The URL of a blog post: /posts/<slug of its title>."""\n'
+            "    from slugkit import slugify\n\n"
             '    return "/posts/" + slugify(title)\n'
         ),
         "tests/test_posts.py": (

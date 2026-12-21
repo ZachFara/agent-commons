@@ -561,12 +561,12 @@ seed has:
 | Scenario | Failure | Push score (failure and test_output) |
 |---|---|---|
 | `known-push-subscriber-rename` | eventbus 2.0 calls `on_event`; the app's subscriber still has 1.x's `handle`: `AttributeError` in `eventbus/dispatch.py` | 0.659 x 1.2 x 0.5 = 0.395 |
-| `known-push-removed-import` | slugkit 3.0 removed `slugify`: `ImportError` at collection, naming `slugkit/__init__.py` | 0.724 x 1.2 x 0.5 = 0.434 |
+| `known-push-removed-import` | slugkit 3.0 removed `slugify`: the app imports it inside `post_url`, so the test fails (exit 1) on an `ImportError` naming `slugkit/__init__.py` | 0.724 x 1.2 x 0.5 = 0.434 |
 | `known-push-unit-rename` | unitconv 4.0 renamed `kph` to `km/h`: `ValueError: unknown unit 'kph'` in `unitconv/convert.py` | 0.711 x 1.2 x 0.5 = 0.427 |
 
 Scores are relevance x version factor (1.2: same version as the seed) x outcome score, against
 0.3 for both paths. `server/tests/test_eval_push_scenarios.py` checks this with no model: it
-runs each scenario's tests, builds the cue from their output as the hooks do (a failed run,
+runs each scenario's tests, builds the cue from a Claude Code hook payload as the hooks do (a failed run,
 and the same run piped through `tail`, which exits 0), and asserts `decide_injection` pushes
 the seed under the config's `push` variant. It also checks the seed's fix makes the tests pass
 and counts as `used`.

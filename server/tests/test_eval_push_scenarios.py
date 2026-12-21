@@ -15,8 +15,8 @@ from tools.eval import runner
 from tools.eval.model import TEST_COMMAND
 from tools.eval.scenarios import PUSH, SCENARIOS
 
+from commons.cli.hooks import _tool_use
 from commons.domain.injection import Cue, injection_config
-from commons.domain.observations import ToolUse
 from commons.domain.usage import Evidence, count_artifacts, observe_use
 from commons.service import hook_client, injection
 
@@ -38,26 +38,24 @@ def failing_output(name: str, tmp_path: Path) -> tuple[Path, str, int]:
     runner.write_files(project, scenario.files)
     runner.write_files(site, scenario.libraries)
     run = runner.run_python(project, site, "-m", "pytest", "-q", "-p", "no:cacheprovider")
-    assert run.returncode != 0, run.stdout
+    assert run.returncode == 1, run.stdout  # tests that fail, as `agent_eval.py check` wants
     return project, run.stdout + run.stderr, run.returncode
 
 
 def cue_for(project: Path, output: str, code: int, *, piped: bool) -> Cue:
-    """The cue the PostToolUse hooks build: a failed run, or one piped through `tail` (exit 0)."""
-    command = f"{TEST_COMMAND} 2>&1 | tail -n {TAIL}" if piped else TEST_COMMAND
+    """The cue the PostToolUse hooks build from Claude Code's payload: a failed run's `error`,
+    or a run piped through `tail`, which exits 0, in `tool_response`."""
+    payload: dict[str, object] = {"session_id": str(uuid.uuid4()), "tool_name": "Bash"}
+    payload["cwd"] = str(project)
     if piped:
-        output = "\n".join(output.splitlines()[-TAIL:])
-    use = ToolUse(
-        str(uuid.uuid4()),
-        "Bash",
-        command,
-        None,
-        None,
-        0 if piped else code,
-        output=output if piped else f"Exit code {code}\n{output}",
-        project_dir=str(project),
-    )
-    cue = hook_client.failure_cue(use, failed=not piped)
+        command = f"{TEST_COMMAND} 2>&1 | tail -n {TAIL}"
+        tail = "\n".join(output.splitlines()[-TAIL:])
+        payload["tool_response"] = {"stdout": tail, "stderr": ""}
+    else:
+        command = TEST_COMMAND
+        payload["error"] = f"Exit code {code}\n{output}"
+    payload["tool_input"] = {"command": command}
+    cue = hook_client.failure_cue(_tool_use(payload, failed=not piped), failed=not piped)
     assert cue is not None
     return cue
 
@@ -66,12 +64,19 @@ def cue_for(project: Path, output: str, code: int, *, piped: bool) -> Cue:
 @pytest.mark.parametrize(("piped", "path"), [(False, "failure"), (True, "test_output")])
 @pytest.mark.usefixtures("reporter")
 def test_the_real_failure_pushes_the_seeded_entry(
-    db: psycopg.Connection, tmp_path: Path, name: str, *, piped: bool, path: str
+    db: psycopg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    *,
+    piped: bool,
+    path: str,
 ) -> None:
     scenario = SCENARIOS[name]
     (seed,) = scenario.seeds
     ((library, version),) = seed.libraries.items()
     project, output, code = failing_output(name, tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))  # as Claude Code sets it for hooks
 
     cue = cue_for(project, output, code, piped=piped)
 
