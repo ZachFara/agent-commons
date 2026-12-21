@@ -41,14 +41,16 @@
     "description": "Provisionally approve an entry. Recorded as an agent review; a human confirms later.",
     "arguments": {
       "entry_id": "The entry's id.",
-      "reason": "Optional note on why."
+      "reason": "Optional note on why.",
+      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown."
     }
   },
   "tool/reject": {
     "description": "Provisionally reject an entry. Recorded as an agent review; a human confirms later.",
     "arguments": {
       "entry_id": "The entry's id.",
-      "reason": "Why the entry is wrong or not useful."
+      "reason": "Why the entry is wrong or not useful.",
+      "model": "Your exact model id, e.g. claude-opus-5-5. Omit if unknown."
     }
   },
   "tool/pending": {

@@ -203,15 +203,21 @@ def finish_capture(
 ) -> CaptureStatus:
     """Record a fork's outcome from what it proposed under `capture_task_id`.
 
-    Entries it proposed are marked `fork`, with its cost, the recovery's difficulty and its
-    task's capture config (MIT-948), and the first is linked: `captured`. Otherwise `failed`
-    if the fork errored, else `declined`.
+    Entries it proposed are marked `fork`, with its cost, the recovery's difficulty, its
+    task's capture config (MIT-948), the passing check as their verification and a main
+    session (not a subagent) as their author, and the first is linked: `captured`.
+    Otherwise `failed` if the fork errored, else `declined`.
     """
     row = conn.execute(
         "WITH proposed AS (UPDATE entries e SET trigger_type = 'fork', capture_cost = %(cost)s, "
         " attempts = r.attempts, command_length = r.command_length, "
         " time_to_fix_seconds = extract(epoch FROM r.passed_at - r.first_failed_at)::int, "
-        " capture_config = t.capture_config, capture_config_hash = t.capture_config_hash "
+        " capture_config = t.capture_config, capture_config_hash = t.capture_config_hash, "
+        # the passing run's command key, as `_WINDOW` reads it
+        " verification = concat_ws(': ', r.check_kind::text, (SELECT p.data->>'key' "
+        "  FROM task_events p WHERE p.task_id = r.task_id AND p.kind = 'command_run' "
+        "  AND p.created_at = r.passed_at LIMIT 1)), "
+        " author_agent = coalesce(e.author_agent, '{}') || '{\"subagent\": false}' "
         " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
         " WHERE r.id = %(r)s AND e.task_id = %(t)s AND e.created_by = t.reporter_id "
         " RETURNING e.id, e.created_at) "

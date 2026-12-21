@@ -373,6 +373,10 @@ def test_the_days_fork_budget_holds_across_tasks(
     assert len(launched) == 1
 
 
+# The fork resumes the main session; its harness comes from its MCP client, absent here.
+FORK_AUTHOR = {"subagent": False}
+
+
 def fork_proposing(
     db: psycopg.Connection, reporter: uuid.UUID, *, propose: bool, output: str
 ) -> tuple[capture.Execute, list[dict[str, str]]]:
@@ -428,11 +432,14 @@ def test_a_forks_outcome_is_read_from_its_proposals_and_its_result(
     assert kind.fetchone() == ("capture",)
     if propose:
         row = db.execute(
-            "SELECT trigger_type::text, capture_cost, attempts, time_to_fix_seconds IS NOT NULL "
-            "FROM entries WHERE id = %s",
+            "SELECT trigger_type::text, capture_cost, attempts, time_to_fix_seconds IS NOT NULL, "
+            "verification, author_agent FROM entries WHERE id = %s",
             (entry_id,),
         ).fetchone()
-        assert row == ("fork", cost, 3, True)
+        assert row
+        assert row[:4] == ("fork", cost, 3, True)
+        assert str(row[4]).startswith("test: pytest <args:")  # the passing check's keyed key
+        assert row[5] == FORK_AUTHOR
     else:
         assert entry_id is None
 

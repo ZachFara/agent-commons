@@ -184,4 +184,6 @@ def test_resume_binds_to_the_store_the_restarted_mcp_server_uses(
 
     env.run("session-start", {"session_id": session, "source": "resume"})
 
-    assert bound_store(session) == {"store": "https://x.example", "key": "ac_x"}
+    # the privacy mode bound at startup stays through the resume (MIT-1038)
+    expected = {"store": "https://x.example", "key": "ac_x", "privacy_mode": "entry"}
+    assert bound_store(session) == expected

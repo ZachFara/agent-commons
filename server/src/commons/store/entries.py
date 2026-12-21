@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 from commons.domain.entries import TRIGGER_OF_SOURCE, Proposal
 from commons.domain.errors import NotFoundError
+from commons.domain.risks import RISK_DETECTOR, RISK_DETECTOR_VERSION
 from commons.store.connection import Connection
 from commons.store.rows import returned_id
 from commons.store.search import _SEARCHABLE
@@ -47,13 +48,24 @@ def insert_entry(
     return returned_id(cursor.fetchone())
 
 
+def set_author_agent(conn: Connection, entry_id: UUID, agent: dict[str, object] | None) -> None:
+    """Store the agent that wrote the entry: harness and version, subagent or not (note §17)."""
+    if agent is not None:
+        conn.execute("UPDATE entries SET author_agent = %s WHERE id = %s", (Jsonb(agent), entry_id))
+
+
 def set_derived(
-    conn: Connection, entry_id: UUID, anchors: list[dict[str, str | None]], signature: str | None
+    conn: Connection,
+    entry_id: UUID,
+    anchors: list[dict[str, str | None]],
+    signature: str | None,
+    applies_to: str | None,
 ) -> None:
-    """Store what code derives from the entry's text: its anchors and error signature hash."""
+    """Store what code derives from the entry's text: anchors, error signature, versions."""
     conn.execute(
-        "UPDATE entries SET anchors = %s, error_signature_hash = %s WHERE id = %s",
-        (Jsonb(anchors), signature, entry_id),
+        "UPDATE entries SET anchors = %s, error_signature_hash = %s, applies_to_versions = %s "
+        "WHERE id = %s",
+        (Jsonb(anchors), signature, applies_to, entry_id),
     )
 
 
@@ -61,7 +73,8 @@ def derivable_entries(conn: Connection) -> list[dict[str, Any]]:
     """Every entry that still has its text, with what is derived from it, locked for an update."""
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
-            "SELECT id, symptom, fix, environment, anchors, error_signature_hash FROM entries "
+            "SELECT id, symptom, fix, environment, anchors, error_signature_hash, "
+            "applies_to_versions FROM entries "
             "WHERE deleted_at IS NULL ORDER BY created_at, id FOR UPDATE"
         )
         return cursor.fetchall()
@@ -73,8 +86,17 @@ def approved_fixes(conn: Connection) -> list[str]:
 
 
 def set_risk_report(conn: Connection, entry_id: UUID, report: dict[str, object]) -> None:
-    """Store what the risk scanner found in the entry's text (decision 0029)."""
-    conn.execute("UPDATE entries SET risk_report = %s WHERE id = %s", (Jsonb(report), entry_id))
+    """Store what the risk scanner found in the entry's text (decision 0029).
+
+    The risk and prompt-injection scores follow from the report (generated columns), and
+    `injection_check` records the scanner version that produced them.
+    """
+    check = {"detector": RISK_DETECTOR, "version": RISK_DETECTOR_VERSION}
+    conn.execute(
+        "UPDATE entries SET risk_report = %s, "
+        "injection_check = %s || jsonb_build_object('ran_at', now()) WHERE id = %s",
+        (Jsonb(report), Jsonb(check), entry_id),
+    )
 
 
 def scannable_entries(conn: Connection, *, lock: bool) -> list[dict[str, Any]]:
@@ -108,7 +130,8 @@ def scan_row(conn: Connection, entry_id: UUID) -> dict[str, Any]:
 
 _SCAN_COLUMNS = (
     "SELECT id, status::text AS status, symptom, environment, cause, fix, repro, domains, "
-    "task_id, failed_approaches, risk_report, provisional AND NOT human_reviewed AS unreviewed "
+    "task_id, failed_approaches, risk_report, injection_check, "
+    "provisional AND NOT human_reviewed AS unreviewed "
     "FROM entries e "
 )
 _SCANNABLE = (

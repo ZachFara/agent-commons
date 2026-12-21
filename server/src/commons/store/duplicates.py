@@ -24,6 +24,17 @@ def same_task_entries(conn: Connection, task_id: UUID, reporter_id: UUID) -> set
     return {entry_id for (entry_id,) in rows}
 
 
+def same_content(conn: Connection, entry_id: UUID, limit: int) -> list[UUID]:
+    """Live entries whose content_hash equals this entry's: exact duplicates, oldest first."""
+    rows = conn.execute(
+        "SELECT o.id FROM entries e JOIN entries o ON o.content_hash = e.content_hash "
+        "WHERE e.id = %s AND o.id <> e.id AND o.status IN ('approved', 'pending') "
+        "AND o.superseded_by IS NULL ORDER BY o.created_at, o.id LIMIT %s",
+        (entry_id, limit),
+    )
+    return [other for (other,) in rows]
+
+
 def add_distinct_pair(conn: Connection, first: UUID, second: UUID, by: str) -> None:
     """Remember that two entries are distinct, and drop them from each other's candidates."""
     low, high = sorted((first, second))

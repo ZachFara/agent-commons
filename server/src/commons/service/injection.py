@@ -14,6 +14,7 @@ from uuid import UUID
 from commons.domain.commands import planned_install
 from commons.domain.errors import NotFoundError
 from commons.domain.injection import Cue, InjectionConfig, PushPath, clip, injection_config
+from commons.domain.models import HOOK_HARNESS, Agent
 from commons.domain.search import CHARS_PER_TOKEN, SearchHit, SearchRequest
 from commons.privacy.error_signatures import error_signature
 from commons.privacy.redaction import scrub
@@ -344,6 +345,7 @@ def log_pushes(conn: Connection, cue: PushCue, pushes: list[Push]) -> None:
         model_id=current_model(conn, None),  # Stop sets the task's observed model on its rows
         prompt_version_id=None,
         excluded=test_traffic(),  # a test key's retrievals never count (decision 0030)
+        agent=Agent(HOOK_HARNESS),
     )
     version_id = prompt_version_id(conn, agent_text.injection_version())
     if version_id is None:
