@@ -135,6 +135,9 @@ def test_target_scopes_name_each_target_and_its_ancestors_under_the_runner() -> 
         f"pytest\0\0{t}" for t in ("", "tests", "tests/test_a.py", "tests/test_a.py::test_x")
     ]
     assert target_scopes("npm run test") == [["npm run test\0\0"]]
+    # Worker counts and a package manager's directory run every test (MIT-1040).
+    workers = "vitest run src --maxWorkers=2 --minWorkers=1 -C ui"
+    assert target_scopes(workers) == target_scopes("vitest run src") != []
     # A selection narrows the run; its targets' unselected ancestors come first.
     [selected] = target_scopes("jest -t slow tests")
     assert selected == [

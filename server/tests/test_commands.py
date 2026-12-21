@@ -5,7 +5,14 @@ import time
 
 import pytest
 
-from commons.domain.commands import MAX_KEY_LENGTH, UNPARSED, command_key, cut_words
+from commons.domain.commands import (
+    KEY_VERSION,
+    MAX_KEY_LENGTH,
+    UNPARSED,
+    check_exit_code,
+    command_key,
+    cut_words,
+)
 from commons.privacy.command_runs import shared_command_run
 from commons.privacy.keyed import keyed_hash
 from commons.privacy.redaction import scrub
@@ -131,8 +138,9 @@ def test_different_checks_keep_different_keys(first: str, second: str) -> None:
 
 def test_a_configured_runner_is_the_main_command() -> None:
     """The key names the command whose result `is_test` and the exit code carry."""
-    assert command_key("make check && git status") == "git status"
-    assert command_key("make check && git status", extra_patterns=[r"make check"]) == "make check"
+    both = "make check && npm run build"
+    assert command_key(both) == "npm run build"
+    assert command_key(both, extra_patterns=[r"make check"]) == "make check"
 
 
 def test_without_a_project_every_absolute_path_is_a_placeholder() -> None:
@@ -264,3 +272,126 @@ def test_a_thousand_keys_take_under_fifty_milliseconds() -> None:
             command_key(command, PROJECT)
         timings.append(time.perf_counter() - start)
     assert min(timings) < 0.050
+
+
+def test_scripts_and_directories_key_apart() -> None:
+    """MIT-1040: a heredoc an interpreter runs is its script; a manager's directory a target."""
+    one, other = "python3 - <<'EOF'\nimport a\nEOF", "python3 - <<'EOF'\nprint(2)\nEOF"
+    assert command_key(one) != command_key(other)
+    assert command_key(one) == command_key(one.replace("python3", "python"))
+    assert command_key("cat <<'EOF' | node\nthrow 1\nEOF").startswith("node <str:")
+    assert command_key("cat > a.py <<'EOF'\nx = 1\nEOF\npytest") == "pytest"  # writes a file
+    assert command_key("pnpm -C ui build") != command_key("pnpm -C api build")
+    assert command_key("pnpm -C ui build") == command_key("pnpm --dir ui build")
+
+
+@pytest.mark.parametrize(
+    ("command", "key"),
+    [
+        # MIT-1040: a compound call is keyed by its check, past shell keywords and launchers.
+        ("for t in a b; do cargo test -p core --test $t; done", "cargo test -p core --test $t"),
+        ("if true; then npm run build; fi", "npm run build"),
+        (
+            "cd app && sed -i 's/a/b/' x.rs && cargo test -p core | tail; git status",
+            "cargo test -p core",
+        ),
+        ("make check && git log --oneline -3", "make check"),  # an inspection is no check
+        ("pnpm -C ui exec vitest run src/a.test.ts", "vitest run src/a.test.ts -C ui"),
+        ("pnpm --dir api exec vitest run src/a.test.ts", "vitest run src/a.test.ts -C api"),
+        ("pnpm exec vitest run src/a.test.ts", "vitest run src/a.test.ts"),
+        ("uv run scripts/check.py", "python scripts/check.py"),
+        ("python3 scripts/check.py", "python scripts/check.py"),
+        ("pytest /tmp/xyz/test_a.py", "pytest <tmp>/test_a.py"),
+        ("python3 - <<'EOF'\nprint('it''s')\nEOF\npytest", "pytest"),  # heredoc body is no command
+    ],
+)
+def test_a_compound_call_is_keyed_by_its_check(command: str, key: str) -> None:
+    assert command_key(command) == key
+    assert KEY_VERSION == 3
+
+
+JEST_PASS, JEST_FAIL = "Tests:       3 passed, 3 total", "Tests:       1 failed, 5 passed, 6 total"
+VITEST_PASS, VITEST_FAIL = "      Tests  3 passed (3)", "      Tests  1 failed | 5 passed (6)"
+
+
+def _has_error(text: str) -> bool:
+    return "error" in text.lower()
+
+
+@pytest.mark.parametrize(
+    ("command", "exit_code", "output", "code"),
+    [
+        # Behind a masking pipe: an error or a shell failure line is a failure, else unknown.
+        ("npm run build 2>&1 | tail -5", 0, "src/a.ts(3,1): error TS2304: x", 1),
+        ("npm run build 2>&1 | tail -5", 0, "built in 2s", None),  # the 0 is tail's
+        ("npm run build 2>&1 | tail -5", 1, "built in 2s", None),  # tail's or grep's 1
+        ("npm run build 2>&1 | head -3", 0, "> app@1.0 build\n> tsc -p .", None),
+        ("npm run build 2>&1 | tail -1", 0, "npm ERR! code ELIFECYCLE", 1),
+        ("npm run build 2>&1 | tail -2", 0, "npm error code 2", 1),
+        ("yarn build | tail -2", 0, "error Command failed with exit code 2.", 1),
+        ("npx tsc --noEmit | tail -1", 0, "Found 3 errors in 2 files.", 1),
+        ("pnpm build | tail -3", 0, "zsh: command not found: vite", 1),
+        ("bash -c 'make | tail -3'", 0, "", None),
+        ("pytest -q 2>&1 | tail -5", 0, "", None),  # a test run's pass needs its summary
+        ("pytest -q 2>&1 | tail -5", 0, "1 failed in 0.1s", 1),
+        ("cargo nextest run | tail -3", 0, "  Summary [ 0.1s] 10 tests run: 10 passed", 0),
+        (
+            "cargo nextest run | tail -3",
+            0,
+            "  Summary [ 0.1s] 10 tests run: 9 passed, 1 failed",
+            100,
+        ),
+        # pipefail gives the pipe the check's code; `-k pipefail` does not.
+        ("set -euo pipefail; npm run build | tail -3", 1, "done", 1),
+        ("pytest -k pipefail | tail -3", 0, "", None),
+        # A fallback after the check: its 0 is the fallback's.
+        ("npm run build || echo 'build failed'", 0, "build failed", None),
+        ("make || echo", 0, "", None),
+        ("pytest || echo FAILED", 0, "1 failed in 0.1s", 1),
+        # A call that can't fail is no check, nor is a negated one.
+        ("npm run lint || true", 0, "", None),
+        ("pytest; exit 0", 0, "1 failed in 0.1s", None),
+        ("make || /bin/true", 0, "", None),
+        ("make; true", 0, "", None),
+        ("make 2>/dev/null || true | tail", 0, "", None),
+        ("! grep -q foo a.py", 0, "", None),
+        # Started in the background: only a runner summary tells.
+        ("npm run dev > /tmp/dev.log 2>&1 &", 0, "", None),
+        ("pytest & wait", 0, "1 failed in 0.1s", 1),
+        # A step before the check: its failure is not the check's.
+        ("sed -i 's/a/b/' a.py && pytest -q", 1, "sed: 1: bad", None),
+        ("sed -i 's/a/b/' a.py && pytest -q", 1, "1 failed in 0.1s", 1),
+        ("pip install foo && pytest", 1, "ERROR: no matching distribution", None),
+        ("cd /nope && pytest", 1, "cd: no such file or directory: /nope", None),
+        ("cd /nope && pytest", 1, "(eval):cd:1: no such file or directory: /nope", None),  # zsh
+        ("cd /nope && make", 2, "bash: line 0: cd: /nope: No such file or directory", None),
+        ("sleep 5 && curl -sf localhost:3000", 22, "", 22),
+        ("true && make", 2, "", 2),
+        ("npm ci && npm run lint", 1, "  3:1  error  'x' is not defined\n\n✖ 1 problem", 1),
+        ("cd app && pytest -q", 1, "", 1),  # `cd` says when it fails
+        ("set -o pipefail; make | tail", 2, "", 2),  # nor does `set`
+        # Several runs: the last summary is the main run's, if each run printed one.
+        ("pytest a.py; pytest b.py", 0, "1 failed in 0.1s\n3 passed in 0.2s", 0),
+        ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "3 passed in 0.1s", None),
+        (
+            "pytest a.py | tail -1; pytest b.py | tail -1",
+            0,
+            "1 failed in 0.1s\n2 passed in 0.1s",
+            0,
+        ),
+        ("pytest a.py | tail -1; pytest b.py | tail -1", 0, "3 passed in 0.1s\nE ImportError", 1),
+        # One summary per line, its failure winning: jest's "1 failed, 5 passed" is one failure.
+        ("npx jest a | tail -3; npx jest b | tail -3", 0, f"{JEST_PASS}\n{JEST_FAIL}", 1),
+        ("npx jest a | tail -3; npx jest b | tail -3", 0, f"{JEST_FAIL}\n{JEST_PASS}", 0),
+        ("npx vitest run a | tail; npx vitest run b | tail", 0, f"{VITEST_PASS}\n{VITEST_FAIL}", 1),
+        # In a loop any failure is the check's.
+        ("for t in a b; do pytest $t; done", 0, "1 failed in 0.1s\n3 passed in 0.1s", 1),
+        ("for t in a b; do pytest $t; done", 0, "3 passed in 0.1s\nE   AssertionError", 1),
+        ("pytest", None, "", None),
+    ],
+)
+def test_the_exit_code_is_the_checks(
+    command: str, exit_code: int | None, output: str, code: int | None
+) -> None:
+    """MIT-1040: a compound Bash call is judged by its check part, unknown where it can't be."""
+    assert check_exit_code(command, exit_code, output, has_error=_has_error) == code

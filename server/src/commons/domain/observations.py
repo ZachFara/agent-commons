@@ -43,12 +43,16 @@ _SEPARATORS = re.compile(r"(&&|\|\||[;|\n])")
 # Runner summary lines, checked failures first. A pipe (`pytest | tail`) reports its last
 # command's exit code, so when the shell says 0 the summary is the only evidence left.
 _FAILED_SUMMARIES: tuple[tuple[re.Pattern[str], int], ...] = (
-    (re.compile(r"\b\d+ (?:failed|errors?)\b[^\n]*\bin [\d.]+s"), 1),  # pytest
+    # pytest; never "0 failed", which cargo's passing summary prints (MIT-1040)
+    (re.compile(r"\b[1-9]\d* (?:failed|errors?)\b[^\n]*\bin [\d.]+s"), 1),
     (re.compile(r"\bno tests ran in [\d.]+s"), 5),  # pytest
     (re.compile(r"^FAILED \((?:failures|errors)=", re.MULTILINE), 1),  # unittest
     (re.compile(r"^test result: FAILED\b", re.MULTILINE), 101),  # cargo
+    # cargo: the tests never compiled, or a test binary failed
+    (re.compile(r"^error: (?:could not compile|test failed, to rerun)\b", re.MULTILINE), 101),
     (re.compile(r"^(?:--- )?FAIL\b", re.MULTILINE), 1),  # go test
     (re.compile(r"^\s*Tests:?\s[^\n]*\b\d+ failed", re.MULTILINE), 1),  # jest, vitest
+    (re.compile(r"^\s*Summary \[[^\]]*\][^\n]*\b[1-9]\d* failed", re.MULTILINE), 100),  # nextest
 )
 _PASSED_SUMMARIES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d+ passed\b[^\n]*\bin [\d.]+s"),  # pytest
@@ -56,6 +60,7 @@ _PASSED_SUMMARIES: tuple[re.Pattern[str], ...] = (
     re.compile(r"^test result: ok\b", re.MULTILINE),  # cargo
     re.compile(r"^ok\s", re.MULTILINE),  # go test
     re.compile(r"^\s*Tests:?\s[^\n]*\b\d+ passed", re.MULTILINE),  # jest, vitest
+    re.compile(r"^\s*Summary \[[^\]]*\] +\d+ tests? run: \d+ passed", re.MULTILINE),  # nextest
 )
 
 # A summary that counts at least one test run: what a quiet pass (`pytest -q`) is trusted on.
@@ -64,6 +69,7 @@ _RAN_TESTS = re.compile(
     r"\b[1-9]\d* passed\b|^Ran [1-9]\d* tests?\b|^ok\s+\S+\s+[\d.]+s", re.MULTILINE
 )
 _EXIT_CODE = re.compile(r"^Exit code (\d+)")
+TIMED_OUT = 124  # a Bash call Claude Code timed out, as timeout(1) reports one
 
 # Context7's query-docs under any MCP server name: mcp__context7__, mcp__claude_ai_Context7__,
 # mcp__plugin_context7_context7__. resolve-library-id only finds ids and is not recorded.
@@ -174,12 +180,32 @@ def observed_exit_code(
     """
     if exit_code != 0:
         return exit_code
+    summary = summary_exit_code(output)
+    if summary is not None:
+        return summary
+    return None if _masks_exit_code(command, extra_patterns) else 0
+
+
+def summary_exit_code(output: str) -> int | None:
+    """Return the exit code a runner summary in the output reports, failures first; None if none."""
     for pattern, code in _FAILED_SUMMARIES:
         if pattern.search(output):
             return code
-    if any(pattern.search(output) for pattern in _PASSED_SUMMARIES):
-        return 0
-    return None if _masks_exit_code(command, extra_patterns) else 0
+    return 0 if any(pattern.search(output) for pattern in _PASSED_SUMMARIES) else None
+
+
+def summary_lines(output: str) -> list[tuple[int, int]]:
+    """Return each runner summary line: where it ends and its exit code, a failure winning.
+
+    One line per summary: jest's `Tests: 1 failed, 5 passed` reads as one failure, not two.
+    """
+    lines: dict[int, tuple[int, int]] = {}
+    for pattern, code in (*_FAILED_SUMMARIES, *((p, 0) for p in _PASSED_SUMMARIES)):
+        for match in pattern.finditer(output):
+            end = output.find("\n", match.start())
+            end = len(output) if end < 0 else end
+            lines.setdefault(output.rfind("\n", 0, match.start()), (end, code))
+    return sorted(lines.values())
 
 
 def ran_tests(output: str) -> bool:
