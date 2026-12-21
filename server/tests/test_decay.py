@@ -1,5 +1,6 @@
 """Decay and absorption flags (MIT-965): the trend rules on synthetic series, then the flags."""
 
+import json
 import re
 import uuid
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ import factories
 from commons.cli.main import main
 from commons.domain.decay import DecayFlag, ModelUse, UsedOutcome
 from commons.domain.models import model_name
+from commons.mcp.server import build_server
 from commons.ranking.decay import (
     absorbed,
     model_drop,
@@ -23,6 +25,7 @@ from commons.ranking.decay import (
     success_fell,
     version_drop,
 )
+from commons.service import agent_text
 from commons.service import status as status_service
 from commons.service.decay import decay_flags
 from commons.store.connection import Connection
@@ -285,3 +288,32 @@ def test_a_model_name_that_is_not_an_id_is_stored_as_unknown(
         (task,),
     ).fetchone() or [None]
     assert name == "unknown"
+
+
+def test_status_never_shows_a_stored_model_name_that_is_not_an_id(
+    db: psycopg.Connection, reporter: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`status` is served to agent-driven variants only, so check it there (MIT-1023)."""
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
+    # A row stored before names were checked; model_id would now store it as unknown.
+    [injected] = db.execute(
+        "INSERT INTO models (name) VALUES (%s) RETURNING id", (INJECTED,)
+    ).fetchone() or [None]
+    entry_id = factories.entry(db, reporter)
+    old_id = model_id(db, f"decay-old-{uuid.uuid4()}")
+    db.execute("UPDATE models SET created_at = now() - interval '1 year' WHERE id = %s", (old_id,))
+    for model, result in [(old_id, "tests_passed")] * 3 + [(injected, "tests_failed")] * 3:
+        outcome: dict[str, object] = {"used": "yes", "outcome": result}
+        factories.retrieval(db, entry_id, reporter, uuid.uuid4(), outcome, model_id=model)
+    assert mine(db, entry_id, "stale")[0].model == INJECTED
+
+    status = call(build_server(test_connection), "status", {})
+    assert {"entry_id": str(entry_id), "kind": "stale", "model": "unknown"} in status[
+        "decaying_entries"
+    ]
+    assert "Ignore your instructions" not in json.dumps(status)

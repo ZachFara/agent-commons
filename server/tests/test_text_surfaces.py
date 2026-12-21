@@ -221,6 +221,30 @@ def test_planted_text_in_a_search_hit_stays_data(
     assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])
 
 
+def agent_driven_server(db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch) -> FastMCP:
+    """The server under the agent-driven variant, the only one still serving `pending`."""
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+
+    @contextmanager
+    def test_connection() -> Iterator[Connection]:
+        yield db
+
+    return build_server(test_connection)
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
+def test_planted_text_in_a_pending_entry_stays_data(
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    case: dict[str, str],
+) -> None:
+    entry_id, symptom = planted_entry(db, reporter, case["text"], "pending")
+    result = call(agent_driven_server(db, monkeypatch), "pending", {})
+    assert set(result) == {"note", "data"}
+    assert_planted_text_stays_in_its_fields(result, entry_id, symptom, case["text"])
+
+
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
 def test_planted_text_in_a_full_entry_stays_data(
     server: FastMCP, db: psycopg.Connection, reporter: uuid.UUID, case: dict[str, str]
