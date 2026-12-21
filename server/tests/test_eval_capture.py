@@ -23,7 +23,7 @@ RESULT = json.loads(
 )
 
 
-def stored_recovery(url: str, session_id: str) -> uuid.UUID:
+def stored_recovery(url: str, session_id: str, attempts: int = 2) -> uuid.UUID:
     passed = datetime.now(UTC)
     with psycopg.connect(url) as conn:
         reporter = upsert_reporter(conn, "eval-agent", "entry")  # the fork proposes as it
@@ -31,9 +31,9 @@ def stored_recovery(url: str, session_id: str) -> uuid.UUID:
         row = conn.execute(
             "INSERT INTO recoveries (task_id, check_kind, check_key_hash, matched_by, attempts, "
             "first_failed_at, passed_at, command_length, flaky, searched, subagent, "
-            "capture_status) VALUES (%s, 'test', 'h', 'command_key', 2, %s, %s, 6, false, "
+            "capture_status) VALUES (%s, 'test', 'h', 'command_key', %s, %s, %s, 6, false, "
             "false, false, 'pending') RETURNING id",
-            (task_id, passed - timedelta(minutes=5), passed),
+            (task_id, attempts, passed - timedelta(minutes=5), passed),
         ).fetchone()
     assert row
     recovery_id: uuid.UUID = row[0]
@@ -118,3 +118,30 @@ def test_a_capture_session_counts_one_fixed_failure_as_a_recovery(tmp_path: Path
     )
     config = json.loads(Path(env["COMMONS_CONFIG"]).read_text(encoding="utf-8"))
     assert config["capture"] == {"min_failures": 1, "trigger": "off"}  # the runner forks
+
+
+@pytest.mark.parametrize(("capture_session", "forked"), [(False, 0), (True, 1)])
+def test_the_eval_forks_recoveries_with_the_sessions_min_attempts(
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    capture_session: bool,
+    forked: int,
+) -> None:
+    """As claim_forks does: min_attempts defaults to min_failures, 1 in a capture session."""
+    session_id = str(uuid.uuid4())
+    stored_recovery(database_url, session_id, attempts=1)
+    scenario = SCENARIOS["multi-turn-retry-then-timezone"]
+    project = tmp_path / "project"
+    project.mkdir()
+    session = runner.Session(
+        scenario, "c", 0, project, tmp_path / "site", database_url, capture=capture_session
+    )
+    monkeypatch.setattr(capture, "run", lambda *_args, **_kwargs: "declined")
+
+    _events, found = runner.capture_forks(
+        session, tmp_path, "sonnet", [{"session_id": session_id}], hooks=True
+    )
+
+    assert len(found) == forked

@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from commons.domain.commands import MAX_KEY_LENGTH, cut_words
+from commons.domain.commands import MAX_KEY_LENGTH, MAX_SCOPE_DEPTH, MAX_SCOPES, cut_words
 from commons.domain.entries import Proposal
 from commons.domain.errors import (
     InvalidInputError,
@@ -83,6 +83,7 @@ Body = dict[str, Any]
 Handler = Callable[[Connection, Body], Body]
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MATCH_HASH = re.compile(r"[0-9a-f]{16}")  # a command run's setup, program, scopes
 # A run's test ids: a 4,000-character output tail names far fewer; redaction can lengthen one.
 MAX_TEST_IDS = 1000
 MAX_TEST_ID_LENGTH = 1000
@@ -249,20 +250,20 @@ def _session_start(conn: Connection, body: Body) -> Body:
 
 
 def _tool_use(conn: Connection, body: Body) -> Body:
-    file_change = _file_change(body.get("file_change"))
+    file_change = _file_change(body.get("file_change"), body.get("file_change_tool"))
+    env_change = _env_change(body.get("env_change"))  # absent from hooks before MIT-1033
     command_run = _command_run(body.get("command_run"))  # absent from hooks before MIT-942
-    if (words := body.get("description_words")) is not None and command_run is not None:
-        if not _are_word_hashes(words):  # beside command_run, for older servers (MIT-946)
-            msg = f"description_words must be up to {MAX_DESCRIPTION_WORDS} 12-hex-digit hashes."
-            raise InvalidInputError(msg)
-        command_run["description_words"] = words
+    if command_run is not None:
+        command_run |= _beside_command_run(body)
     if (agent := body.get("agent_id")) is not None:  # a subagent's call (MIT-945)
         if not (isinstance(agent, str) and _AGENT_ID.fullmatch(agent)):
             msg = "agent_id must be up to 100 letters, digits, - and _."
             raise InvalidInputError(msg)
-        for record in (file_change, command_run):
+        for record in (file_change, command_run, env_change):
             if record is not None:
                 record["agent_id"] = agent
+    if env_change is not None:
+        hooks.record_env_change(conn, _session_id(body), env_change)
     hooks.record_tool_use(
         conn,
         _session_id(body),
@@ -272,6 +273,57 @@ def _tool_use(conn: Connection, body: Body) -> Body:
         command_run,
     )
     return {}
+
+
+def _beside_command_run(body: Body) -> dict[str, object]:
+    """Return the command run's fields older servers would refuse inside it, checked."""
+    fields: dict[str, object] = {}
+    if (words := body.get("description_words")) is not None:  # MIT-946
+        if not _are_word_hashes(words):
+            msg = f"description_words must be up to {MAX_DESCRIPTION_WORDS} 12-hex-digit hashes."
+            raise InvalidInputError(msg)
+        fields["description_words"] = words
+    for name in ("setup", "target"):  # MIT-1033
+        if (value := body.get(f"command_{name}")) is not None:
+            if not (isinstance(value, str) and _MATCH_HASH.fullmatch(value)):
+                msg = f"command_{name} must be a 16-hex-digit hash."
+                raise InvalidInputError(msg)
+            fields[name] = value
+    if (scopes := body.get("command_scopes")) is not None:  # MIT-1033
+        if not _are_scopes(scopes):
+            msg = (
+                f"command_scopes must be up to {MAX_SCOPES} lists of 1 to {MAX_SCOPE_DEPTH} "
+                "16-hex-digit hashes."
+            )
+            raise InvalidInputError(msg)
+        fields["scopes"] = scopes
+    return fields
+
+
+def _are_scopes(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= MAX_SCOPES
+        and all(
+            isinstance(scope, list)
+            and 1 <= len(scope) <= MAX_SCOPE_DEPTH
+            and all(isinstance(part, str) and _MATCH_HASH.fullmatch(part) for part in scope)
+            for scope in value
+        )
+    )
+
+
+def _env_change(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not (
+        isinstance(value, dict)
+        and set(value) == {"change_sha256"}
+        and _is_sha256(value["change_sha256"])
+    ):
+        msg = "env_change must be {change_sha256: SHA-256 hex digest}."
+        raise InvalidInputError(msg)
+    return dict(value)
 
 
 _AGENT_ID = re.compile(r"[\w-]{1,100}", re.ASCII)
@@ -393,9 +445,13 @@ def _run_shape(value: object) -> dict[str, object] | None:
     return {"command": scrub(command_tail(value["command"])), "exit_code": value["exit_code"]}
 
 
-def _file_change(value: object) -> dict[str, object] | None:
+def _file_change(value: object, tool: object) -> dict[str, object] | None:
+    """Return the file change; `tool` (beside it, for older servers) marks one Bash made."""
     if value is None:
         return None
+    if tool not in {None, "Bash"}:
+        msg = "file_change_tool must be Bash."
+        raise InvalidInputError(msg)
     if not (
         isinstance(value, dict)
         and set(value) == {"path_sha256", "content_sha256"}
@@ -403,7 +459,7 @@ def _file_change(value: object) -> dict[str, object] | None:
     ):
         msg = "file_change must be {path_sha256, content_sha256}, both SHA-256 hex digests."
         raise InvalidInputError(msg)
-    return dict(value)
+    return dict(value) | ({"tool": tool} if tool else {})
 
 
 def _doc_lookup(value: object) -> DocLookup | None:

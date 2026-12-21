@@ -1,5 +1,6 @@
 """The recovery detector over synthetic task events (MIT-945)."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -7,7 +8,9 @@ import pytest
 from commons.domain import matcher
 from commons.domain.errors import InvalidInputError
 from commons.domain.recoveries import (
+    MATCHING_STEPS,
     CaptureConfig,
+    MatchingStep,
     Recovery,
     RecoveryCounts,
     TaskEvent,
@@ -77,11 +80,27 @@ class Task:
         self.events.append(TaskEvent("command_run", at, command))
         return self
 
+    def hashes(self, data: Mapping[str, object]) -> "Task":
+        """Add matching hashes (setup, target, scopes; MIT-1033) to the last command run."""
+        last = self.events[-1]
+        self.events[-1] = TaskEvent(last.kind, last.at, {**last.data, **data})
+        return self
+
     def edit(self, path: str = "a" * 64, *, agent: str | None = None) -> "Task":
         data: dict[str, object] = {"path_sha256": path, "content_sha256": "c" * 64}
         if agent:
             data["agent_id"] = agent
         self.events.append(TaskEvent("file_change", self._at(), data))
+        return self
+
+    def bash_edit(self, command: str = "sed -i s/a/b/ app.py") -> "Task":
+        data = {"path_sha256": "b" * 64, "content_sha256": command.ljust(64, "0"), "tool": "Bash"}
+        self.events.append(TaskEvent("file_change", self._at(), data))
+        return self
+
+    def env_change(self, command: str = "pip install -U x") -> "Task":
+        data = {"change_sha256": command.ljust(64, "0")}
+        self.events.append(TaskEvent("env_change", self._at(), data))
         return self
 
     def prompt(self) -> "Task":
@@ -241,7 +260,7 @@ def test_searched_means_a_search_while_the_check_was_failing() -> None:
 def test_capture_config_reads_the_config_section() -> None:
     assert capture_config(None) == CaptureConfig()
     assert capture_config({"min_failures": 3, "enabled": False}) == CaptureConfig(
-        enabled=False, min_failures=3
+        enabled=False, min_failures=3, min_attempts=3
     )
     bad: object
     off = capture_config({"match_description": False})
@@ -307,6 +326,180 @@ def test_a_rewritten_failure_makes_the_original_pass_a_classifier_match(
     assert [(r.matched_by, r.matcher_version) for r in found] == [
         ("classifier", matcher.MATCHER_VERSION)
     ]
+
+
+def steps_off(*steps: MatchingStep) -> CaptureConfig:
+    return CaptureConfig(matching=frozenset(MATCHING_STEPS) - set(steps))
+
+
+def found_by(task: Task, config: CaptureConfig | None = None) -> list[tuple[str, int, bool]]:
+    return [(r.matched_by, r.attempts, r.flaky) for r in detect_recoveries(task.events, config)]
+
+
+def test_a_bash_edit_is_a_change_and_its_rerun_is_not() -> None:
+    task = Task().run(SUITE, 1).bash_edit("sed one").run(SUITE, 1).bash_edit("sed two")
+    task.run(SUITE, 0)
+    assert found_by(task) == [("command_key", 2, False)]
+    assert found_by(task, steps_off("bash_edits")) == [("command_key", 1, True)]
+
+    # `sed -i ... && pytest`, run again as it was: no change after the first.
+    rerun = Task().bash_edit().run(SUITE, 1).bash_edit().run(SUITE, 1).bash_edit().run(SUITE, 0)
+    assert found_by(rerun) == [("command_key", 1, True)]
+
+
+def test_an_environment_change_is_a_change_and_its_repeat_is_not() -> None:
+    task = Task().run("bw list items", 1).env_change("export BW_SESSION=x")
+    task.run("bw list items", 0)
+    one = CaptureConfig(min_failures=1)
+    assert found_by(task, one) == [("command_key", 1, False)]
+    off = CaptureConfig(min_failures=1, matching=steps_off("env_changes").matching)
+    assert found_by(task, off) == [("command_key", 1, True)]
+
+    again = Task().env_change().run("npx eslint src", 2).env_change().run("npx eslint src", 0)
+    assert found_by(again, one) == [("command_key", 1, True)]
+
+
+NARROW = {"scopes": [["root", "tests", "tests/test_a.py"]]}
+BROAD = {"scopes": [["root", "tests"]]}
+SELECTED = {"scopes": [["root", "tests", "sel", "sel-tests"]]}
+TEST_X = "tests/test_a.py::test_x"
+
+
+def test_a_broader_test_run_covers_the_narrower_failing_one() -> None:
+    task = Task().run("pytest tests/test_a.py", 1).hashes(NARROW).edit()
+    task.run("pytest tests", 1).hashes(BROAD).edit().run("pytest tests", 0).hashes(BROAD)
+    assert found_by(task) == [("command_key", 2, False)]
+    assert found_by(task, steps_off("covering_runs")) == []
+
+    narrower_pass = (
+        Task().run("pytest tests", 1).hashes(BROAD).edit().run("pytest tests", 1).hashes(BROAD)
+    )
+    narrower_pass.edit().run("pytest tests/test_a.py", 0).hashes(NARROW)
+    assert found_by(narrower_pass) == []  # a narrower pass says nothing of the rest
+
+    selected = Task().run("pytest tests/test_a.py", 1).hashes(NARROW).edit()
+    selected.run("pytest tests/test_a.py", 1).hashes(NARROW).edit()
+    selected.run("pytest -k x tests", 0).hashes(SELECTED)
+    assert found_by(selected) == []  # `-k x` may leave the failing tests out
+
+
+def test_a_quiet_passing_run_passes_the_failing_test_ids_it_covers() -> None:
+    """`pytest -q` lists no passing ids: exit 0 over the failing run's targets passes them."""
+    task = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ())).hashes(NARROW).edit()
+    node = {"scopes": [["root", "tests", "tests/test_a.py", TEST_X]]}
+    task.run("pytest tests/test_a.py::test_x", 1, tests=((TEST_X,), ())).hashes(node).edit()
+    task.run("pytest tests", 0).hashes(BROAD)
+    assert found_by(task) == [("test_id", 2, False)]
+    assert found_by(task, steps_off("covering_runs")) == []
+
+    # `--deselect`, `--ignore`, `-k` and `--collect-only` runs have no scopes: they pass nothing.
+    excluding = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ())).hashes(NARROW)
+    excluding.edit().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ())).hashes(NARROW)
+    excluding.edit().run("pytest --deselect x tests", 0).hashes({"scopes": []})
+    assert found_by(excluding) == []
+
+
+BW = "bw list items"
+
+
+def test_a_changed_version_of_a_failing_command_is_a_changed_attempt() -> None:
+    """`BW_SESSION=x bw list items` after `bw list items`: same key, new setup."""
+    one = CaptureConfig(min_failures=1)
+    task = (
+        Task()
+        .run(BW, 1)
+        .hashes({"setup": "s1", "target": "bw"})
+        .run(BW, 0)
+        .hashes({"setup": "s2", "target": "bw"})
+    )
+    assert found_by(task, one) == [("command_key", 1, False)]
+    off = CaptureConfig(min_failures=1, matching=steps_off("command_variants").matching)
+    assert found_by(task, off) == [("command_key", 1, True)]
+
+    other_args = Task().run("curl -s api/a", 1).hashes({"setup": "s1", "target": "curl"})
+    other_args.run("curl -sL api/a", 0).hashes({"setup": "s2", "target": "curl"})
+    assert found_by(other_args, one) == [("command_variant", 1, False)]
+    assert found_by(other_args, off) == []
+
+    scripts = (
+        Task()
+        .run("python a.py", 1)
+        .hashes({"setup": "s1"})
+        .run("python b.py", 0)
+        .hashes({"setup": "s2"})
+    )
+    assert found_by(scripts, one) == []  # no program: an interpreter's scripts are no variants
+
+
+def test_a_run_another_step_joined_with_another_target_is_no_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the same target, changed, is a changed attempt: not a sibling the intent joined."""
+    one = CaptureConfig(min_failures=1)
+    said = "Check the web deployment"
+    task = (
+        Task()
+        .run("kubectl get deploy web", 1, description=said)
+        .hashes({"setup": "s1", "target": "t-deploy"})
+    )
+    task.run("kubectl get pods", 1, description=said).hashes({"setup": "s2", "target": "t-pods"})
+    task.run("kubectl get svc", 0, description=said).hashes({"setup": "s3", "target": "t-svc"})
+    assert [r.flaky for r in detect_recoveries(task.events, one)] in ([], [True])
+
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # the classifier would match anything
+    build = Task().run("npm run build", 1).hashes({"setup": "s1", "target": "t-build"})
+    build.run("npm run build -- --mode dev", 0).hashes({"setup": "s2", "target": "t-dev"})
+    assert [r.flaky for r in detect_recoveries(build.events, one)] in ([], [True])
+
+
+@pytest.mark.parametrize(
+    ("step", "task"),
+    [
+        (
+            "test_id",
+            Task()
+            .run("pytest a", 1, tests=(("t",), ()))
+            .edit()
+            .run("pytest b", 1, tests=(("t",), ()))
+            .edit()
+            .run("pytest c", 0, tests=((), ("t",))),
+        ),
+        ("command_key", Task().run(SUITE, 1).edit().run(SUITE, 1).edit().run(SUITE, 0)),
+        (
+            "error_signature",
+            Task()
+            .run("pytest a", 1, signature="5" * 16)
+            .edit()
+            .run("pytest b", 1, signature="5" * 16)
+            .edit()
+            .run("pytest a", 0),
+        ),
+        ("learned_matcher", Task().run(SUITE, 1).edit().run(REWRITTEN, 1).edit().run(REWRITTEN, 0)),
+    ],
+)
+def test_switching_a_matching_step_off_disables_it(step: MatchingStep, task: Task) -> None:
+    assert [r.matched_by for r in detect_recoveries(task.events)] == [
+        "classifier" if step == "learned_matcher" else step
+    ]
+    assert detect_recoveries(task.events, steps_off(step)) == []
+
+
+def test_capture_matching_is_validated_and_sent_only_when_a_step_is_off() -> None:
+    config = capture_config({"matching": {"learned_matcher": False}})
+    assert config.matching == frozenset(MATCHING_STEPS) - {"learned_matcher"}
+    assert config.shared()["matching"] == {s: s != "learned_matcher" for s in MATCHING_STEPS}
+    assert "matching" not in CaptureConfig().shared()  # older servers refuse the key
+    assert capture_config(config.shared()) == config
+    bad: object
+    for bad in ({"intent": True}, {"test_id": "no"}, ["test_id"]):
+        with pytest.raises(InvalidInputError):
+            capture_config({"matching": bad})
+
+
+def test_min_attempts_defaults_to_min_failures() -> None:
+    assert capture_config({"min_failures": 1}).min_attempts == 1
+    assert capture_config({"min_failures": 1, "min_attempts": 3}).min_attempts == 3
+    assert capture_config(None).min_attempts == CaptureConfig().min_failures
 
 
 def test_the_same_stated_intent_is_its_own_match(monkeypatch: pytest.MonkeyPatch) -> None:

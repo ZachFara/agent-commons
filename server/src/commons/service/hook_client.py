@@ -20,7 +20,17 @@ from uuid import UUID
 
 import httpx2
 
-from commons.domain.commands import KEY_VERSION, MAX_KEY_LENGTH, command_key, cut_words
+from commons.domain.commands import (
+    KEY_VERSION,
+    MAX_KEY_LENGTH,
+    MAX_SCOPES,
+    SHORT_HASH,
+    command_key,
+    command_setup,
+    command_target,
+    cut_words,
+    target_scopes,
+)
 from commons.domain.errors import (
     InvalidInputError,
     NotInitializedError,
@@ -40,11 +50,13 @@ from commons.domain.observations import (
     command_tail,
     is_test_command,
     observed_exit_code,
+    ran_tests,
 )
 from commons.domain.prompts import PromptVersion
 from commons.domain.recoveries import CaptureConfig, CaptureStatus, CaptureWindow
 from commons.domain.reporters import PrivacyDefault
 from commons.domain.retries import CommandRun, fixed_failing_command
+from commons.domain.shell_changes import UNKNOWN_FILE, env_changes, written_files
 from commons.domain.survival import SurvivalVerdict, fix_lines
 from commons.domain.test_results import parse_test_results
 from commons.domain.usage import (
@@ -114,6 +126,7 @@ class HookBackend(capture.CaptureStore, Protocol):
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
         command_run: dict[str, object] | None = None,
+        env_change: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         ...
@@ -183,9 +196,12 @@ class LocalBackend:
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
         command_run: dict[str, object] | None = None,
+        env_change: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
         with self._connection() as conn:
+            if env_change is not None:
+                hooks.record_env_change(conn, session_id, env_change)
             hooks.record_tool_use(conn, session_id, test_run, file_change, doc_lookup, command_run)
 
     def retrievals(self, session_id: str) -> list[TaskRetrieval]:
@@ -266,6 +282,12 @@ class LocalBackend:
 
 # Test-run fields sent beside `test_run`, under these body keys.
 _BESIDE_TEST_RUN = {"at": "test_run_at", "error_signature": "test_run_error_signature"}
+_BESIDE_COMMAND_RUN = {
+    "description_words": "description_words",
+    "scopes": "command_scopes",
+    "setup": "command_setup",
+    "target": "command_target",
+}
 
 
 class RemoteBackend:
@@ -319,16 +341,19 @@ class RemoteBackend:
         file_change: dict[str, object] | None,
         doc_lookup: DocLookup | None = None,
         command_run: dict[str, object] | None = None,
+        env_change: dict[str, object] | None = None,
     ) -> None:
         """Store one tool call's derived observations."""
-        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them.
-        agent = (command_run or file_change or {}).get("agent_id")
+        # Older servers refuse unknown keys in these two, so a subagent's id goes beside them,
+        # and so does the tool that made a file change (MIT-1033).
+        agent = (command_run or file_change or env_change or {}).get("agent_id")
         file_change, command_run = _without_agent(file_change), _without_agent(command_run)
         body: dict[str, Any] = {
             "session_id": session_id,
             "test_run": test_run,
             "file_change": file_change,
         }
+        body |= _beside_changes(file_change, env_change)
         if test_run is not None:
             # Older servers accept exactly {command, exit_code} in test_run, so the run's
             # time and error signature go beside it, where they don't look.
@@ -654,13 +679,14 @@ def _command_run_fields(
 
     Outside full_trace the key goes as a keyed hash, the description not at all (MIT-983).
     Older servers check command_run's keys exactly, so the description's word hashes go
-    beside it (MIT-946).
+    beside it (MIT-946), and so do its scopes and setup hashes (MIT-1033).
     """
-    run = {k: v for k, v in command_run.items() if k != "description_words"}
+    run = {k: v for k, v in command_run.items() if k not in _BESIDE_COMMAND_RUN}
     mode = bound_privacy_mode(session_id)
     fields: dict[str, object] = {"command_run": shared_command_run(run, mode, secret)}
-    if "description_words" in command_run:
-        fields["description_words"] = command_run["description_words"]
+    for key, beside in _BESIDE_COMMAND_RUN.items():
+        if key in command_run:
+            fields[beside] = command_run[key]
     return fields
 
 
@@ -670,6 +696,19 @@ def _beside_test_run(test_run: dict[str, object], mode: PrivacyDefault) -> dict[
     if isinstance(found := beside.get("test_run_error_signature"), dict):
         beside["test_run_error_signature"] = shared_signature(found, mode)
     return beside
+
+
+def _beside_changes(
+    file_change: dict[str, object] | None, env_change: dict[str, object] | None
+) -> dict[str, object]:
+    """Return a Bash call's change fields as body fields older servers ignore (MIT-1033)."""
+    fields: dict[str, object] = {}
+    if file_change is not None and "tool" in file_change:
+        fields["file_change"] = {k: v for k, v in file_change.items() if k != "tool"}
+        fields["file_change_tool"] = file_change["tool"]
+    if env_change is not None:
+        fields["env_change"] = _without_agent(env_change)
+    return fields
 
 
 def _without_agent(record: dict[str, object] | None) -> dict[str, object] | None:
@@ -763,10 +802,11 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
             use.session_id, {"tool": use.tool_name, "removed": scrub(use.old_text), **where}
         )
     test_run, command_run = _runs(use) if use.command is not None else (None, None)
-    file_change = _file_change(use)
+    file_change, env_change = _file_change(use), _env_change(use)
     lookup = _scrubbed(use.doc_lookup)
-    if any(part is not None for part in (test_run, command_run, file_change, lookup)):
-        backend.tool_use(use.session_id, test_run, file_change, lookup, command_run)
+    parts = (test_run, command_run, file_change, lookup, env_change)
+    if any(part is not None for part in parts):
+        backend.tool_use(use.session_id, test_run, file_change, lookup, command_run, env_change)
 
 
 def others_code(file: Path) -> bool:
@@ -831,16 +871,49 @@ def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]
 
 
 def _file_change(use: ToolUse) -> dict[str, object] | None:
-    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945)."""
-    if use.file_path is None or use.new_text is None:
+    """Hash an edit's path and new text; a subagent's edits carry its id (MIT-945).
+
+    A Bash command that writes files is one change (MIT-1033): its paths (or a stand-in when
+    one is unknown) and its text, hashed with this install's key, marked as Bash's.
+    """
+    change: dict[str, object]
+    if use.command is not None:
+        secret = _bash_key(use)
+        written = written_files(use.command) if secret is not None else []
+        if secret is None or not written:
+            return None
+        paths = UNKNOWN_FILE if UNKNOWN_FILE in written else "\n".join(sorted(set(written)))
+        change = {
+            "path_sha256": keyed_hash(paths, secret),
+            "content_sha256": keyed_hash(use.command, secret),
+            "tool": "Bash",
+        }
+    elif use.file_path is None or use.new_text is None:
         return None
-    change: dict[str, object] = {
-        "path_sha256": _sha256(use.file_path),
-        "content_sha256": _sha256(use.new_text),
-    }
+    else:
+        change = {"path_sha256": _sha256(use.file_path), "content_sha256": _sha256(use.new_text)}
     if use.agent_id is not None:
         change["agent_id"] = use.agent_id
     return change
+
+
+def _env_change(use: ToolUse) -> dict[str, object] | None:
+    """Hash the commands of a Bash call that change the environment (MIT-1033)."""
+    secret = _bash_key(use)
+    changes = env_changes(use.command or "") if secret is not None else []
+    if secret is None or not changes:
+        return None
+    change: dict[str, object] = {"change_sha256": keyed_hash("\n".join(changes), secret)}
+    if use.agent_id is not None:
+        change["agent_id"] = use.agent_id
+    return change
+
+
+def _bash_key(use: ToolUse) -> bytes | None:
+    """Return the install key for a Bash call that ran; a refused one (no exit code) did nothing."""
+    if use.command is None or use.exit_code is None:
+        return None
+    return install_key()
 
 
 def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | None]:
@@ -891,7 +964,32 @@ def _runs(use: ToolUse) -> tuple[dict[str, object] | None, dict[str, object] | N
         command_run["description_words"] = words
     if use.agent_id is not None:  # a subagent's attempts are tracked apart (MIT-945)
         command_run["agent_id"] = use.agent_id
+    # A test run covers only with a failure or a summary of tests run (not `pytest --version`).
+    scoped = is_test and (code != 0 or ran_tests(use.output or ""))
+    command_run |= _matching_hashes(command, key, runners, secret, is_test=is_test, scoped=scoped)
     return test_run, command_run
+
+
+def _matching_hashes(
+    command: str, key: str, runners: list[str], secret: bytes, *, is_test: bool, scoped: bool
+) -> dict[str, object]:
+    """Return what covering runs and changed retries are matched by (MIT-1033).
+
+    The command's setup, a non-test command's target and a test run's scopes, as keyed hashes
+    in every privacy mode.
+    """
+
+    def hashed(text: str) -> str:
+        return keyed_hash(text, secret)[:SHORT_HASH]
+
+    fields: dict[str, object] = {"setup": hashed(f"{command_setup(command, runners)}\n{key}")}
+    # A changed version of a failing command joins it by its target; a fix (`npm install`) never.
+    target = None if is_test or env_changes(command) else command_target(key)
+    if target is not None:
+        fields["target"] = hashed(target)
+    if scoped:
+        fields["scopes"] = [[hashed(s) for s in scope] for scope in target_scopes(key)[:MAX_SCOPES]]
+    return fields
 
 
 def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:

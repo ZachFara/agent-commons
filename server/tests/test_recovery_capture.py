@@ -238,7 +238,13 @@ def test_a_subagents_recovery_over_http(app: Starlette, db: psycopg.Connection) 
         [[b.get("command_run"), b["file_change"]] for b in tool_uses]
     )
     assert [body["capture"] for step, body in sent if step == "stop"] == [
-        {"enabled": True, "min_failures": 2, "window_minutes": 60, "trigger": "fork"}
+        {
+            "enabled": True,
+            "min_failures": 2,
+            "window_minutes": 60,
+            "trigger": "fork",
+            "min_attempts": 2,
+        }
     ]
     agents = db.execute(
         "SELECT DISTINCT data->>'agent_id' FROM task_events WHERE task_id = %s "
@@ -326,3 +332,206 @@ def test_status_and_the_overview_count_recoveries(
         assert main(["status"]) == 0
     out = capsys.readouterr().out
     assert "recoveries in the last 30 days: 1 (0% searched Commons first), plus 1 flaky" in out
+
+
+# Bash-only recoveries from the symptoms of real Commons entries (MIT-1033): no file edit, the
+# fix is a changed command or a changed environment. Each is (steps, the switch that finds it).
+PG17 = "/opt/homebrew/opt/postgresql@17/bin/pg_restore"
+BASH_ONLY: dict[str, tuple[list[tuple[str, int]], str]] = {
+    "bw-session-prefix": (
+        [("bw list items", 1), ("BW_SESSION=abc123 bw list items", 0)],
+        "command_variants",
+    ),
+    "bw-session-export": (
+        [
+            ("timeout 20 bw list items", 124),
+            ("export BW_SESSION=abc123", 0),
+            ("timeout 20 bw list items", 0),
+        ],
+        "env_changes",
+    ),
+    "gcloud-role": (
+        [
+            ("gcloud storage ls gs://demo-bucket", 1),
+            (
+                "gcloud projects add-iam-policy-binding demo --role=roles/viewer",
+                0,
+            ),
+            ("gcloud storage ls gs://demo-bucket", 0),
+        ],
+        "env_changes",
+    ),
+    "compose-config": (
+        [
+            ("docker compose up --wait", 1),
+            ("sed -i '' 's/retries: 3/retries: 10/' compose.yaml", 0),
+            ("docker compose up --wait", 0),
+        ],
+        "bash_edits",
+    ),
+    "pg-restore-version": (
+        [("pg_restore -d app dump.custom", 1), (f"{PG17} -d app dump.custom", 0)],
+        "command_variants",
+    ),
+    "eslint-upgrade": (
+        [("npx eslint src", 2), ("npm install -D eslint@9.15.0", 0), ("npx eslint src", 0)],
+        "env_changes",
+    ),
+}
+
+
+def run_bash_only(backend: HookBackend, steps: list[tuple[str, int]]) -> uuid.UUID:
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    for command, code in steps:
+        hook_client.on_tool_use(backend, bash(session, command, code))
+    hook_client.on_stop(backend, session, None)
+    return task_id
+
+
+# Reruns that look changed but are not, and other checks that only share a program.
+NOT_RECOVERIES: dict[str, list[tuple[str, int]]] = {
+    "curl-other-urls": [("curl -s https://a.example/x", 1), ("curl -s https://a.example/y", 0)],
+    "kubectl-other-resources": [
+        ("kubectl get deploy web", 1),
+        ("kubectl get pods", 1),
+        ("kubectl get svc", 0),
+    ],
+    "gh-other-prs": [("gh pr view 12", 1), ("gh pr view 13", 1), ("gh pr view 14", 0)],
+    "log-redirect": [("npm run build", 1), ("npm run build > build.log 2>&1", 0)],
+    "cd-prefix": [("npm run build", 1), ("cd web && npm run build", 0)],
+    "grep-for-a-write": [
+        ("npm run build", 1),
+        ("grep -rn '.write_text(' src", 0),
+        ("npm run build", 0),
+    ],
+    "git-config-read": [("npm run build", 1), ("git config user.email", 0), ("npm run build", 0)],
+    "git-branch-switch": [("npm run build", 1), ("git checkout main", 0), ("npm run build", 0)],
+}
+
+
+@pytest.mark.parametrize("name", sorted(NOT_RECOVERIES))
+def test_unchanged_reruns_and_other_targets_are_no_recovery(
+    name: str,
+    local: LocalBackend,
+    db: psycopg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COMMONS_CONFIG", str(tmp_path / "config.json"))
+    configure(tmp_path, capture={"min_failures": 1})
+    found = recoveries(db, run_bash_only(local, NOT_RECOVERIES[name]))
+    assert [row[3] for row in found] in ([], [True])  # none, or a flaky check
+
+
+PYTEST_FAILED = "FAILED tests/test_billing.py::test_refund - assert 1 == 2\n1 failed in 0.12s"
+CARGO_FAILED = "test parse_money ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed"
+# Two failures and a pass, each after an edit; the pass may leave the failing test out.
+FAKE_PASSES: dict[str, list[tuple[str, int, str]]] = {
+    "pytest-version": [
+        ("pytest tests/test_billing.py", 1, PYTEST_FAILED),
+        ("pytest --version", 0, "pytest 8.3.0"),
+    ],
+    "pytest-help": [
+        ("pytest tests/test_billing.py", 1, PYTEST_FAILED),
+        ("pytest --help", 0, "usage: pytest [options] [file_or_dir]"),
+    ],
+    "cargo-skip": [
+        ("cargo test parse_money", 101, CARGO_FAILED),
+        ("cargo test -- --skip parse_money", 0, "test result: ok. 9 passed; 0 failed"),
+    ],
+    "jest-ignore": [
+        ("npx jest src/a.test.js", 1, "FAIL src/a.test.js\nTests: 1 failed, 1 total"),
+        ("npx jest --testPathIgnorePatterns src/a.test.js", 0, "Tests: 9 passed, 9 total"),
+    ],
+}
+
+
+def run_with_output(backend: HookBackend, steps: list[tuple[str, int, str]]) -> uuid.UUID:
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    (failing, code, output), (passing, passed, summary) = steps
+    for attempt in ("first", "second"):
+        hook_client.on_tool_use(backend, edit(session, attempt))
+        use = ToolUse(session, "Bash", failing, None, None, code, output=output)
+        hook_client.on_tool_use(backend, use)
+    hook_client.on_tool_use(backend, edit(session, "third"))
+    use = ToolUse(session, "Bash", passing, None, None, passed, output=summary)
+    hook_client.on_tool_use(backend, use)
+    hook_client.on_stop(backend, session, None)
+    return task_id
+
+
+@pytest.mark.parametrize("name", sorted(FAKE_PASSES))
+def test_a_pass_that_may_leave_the_failing_test_out_is_no_recovery(
+    name: str, local: LocalBackend, db: psycopg.Connection
+) -> None:
+    found = recoveries(db, run_with_output(local, FAKE_PASSES[name]))
+    assert [row[3] for row in found] in ([], [True])  # none, or a flaky check
+
+
+def test_a_quiet_pass_that_ran_tests_passes_the_failing_ones(
+    local: LocalBackend, db: psycopg.Connection
+) -> None:
+    steps = [
+        ("pytest tests/test_billing.py", 1, PYTEST_FAILED),
+        ("pytest -q tests", 0, "5 passed in 0.12s"),
+    ]
+    [found] = recoveries(db, run_with_output(local, steps))
+    assert found[2:4] == (2, False)
+
+
+@pytest.mark.parametrize("name", sorted(BASH_ONLY))
+def test_bash_only_recoveries_each_behind_its_switch(
+    name: str,
+    local: LocalBackend,
+    db: psycopg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps, switch = BASH_ONLY[name]
+    monkeypatch.setenv("COMMONS_CONFIG", str(tmp_path / "config.json"))
+    configure(tmp_path, capture={"min_failures": 1})
+    [found] = recoveries(db, run_bash_only(local, steps))
+    assert (found[2], found[3]) == (1, False)  # one attempt, not flaky
+
+    configure(tmp_path, capture={"min_failures": 1, "matching": {switch: False}})
+    assert [row[3] for row in recoveries(db, run_bash_only(local, steps))] in ([], [True])
+
+
+def test_a_hosted_server_records_the_clients_min_attempts(
+    app: Starlette, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    configure(tmp_path, capture={"min_failures": 1, "min_attempts": 3})
+    recorder, _sent = recording(app, create_key(db, "attempts-remote", admin=False))
+    task_id = run_bash_only(RemoteBackend(recorder), BASH_ONLY["eslint-upgrade"][0])
+    [(recorded,)] = db.execute("SELECT capture_config FROM tasks WHERE id = %s", (task_id,))
+    assert (recorded["min_failures"], recorded["min_attempts"]) == (1, 3)
+
+
+def test_bash_changes_cross_to_a_hosted_server_as_hashes(
+    app: Starlette, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    """Older servers check file_change and command_run exactly: the new fields go beside."""
+    configure(tmp_path, capture={"min_failures": 1})
+    recorder, sent = recording(app, create_key(db, "bash-remote", admin=False))
+    backend = RemoteBackend(recorder)
+    tasks = {
+        name: run_bash_only(backend, BASH_ONLY[name][0])
+        for name in ("compose-config", "eslint-upgrade", "pg-restore-version")
+    }
+    found = {name: recoveries(db, task_id) for name, task_id in tasks.items()}
+    assert [rows[0][2:4] for rows in found.values()] == [(1, False)] * 3
+    assert found["pg-restore-version"][0][1] == "command_key"
+
+    uses = [body for step, body in sent if step == "tool-use"]
+    assert any(body.get("file_change_tool") == "Bash" for body in uses)
+    assert any(body.get("env_change") for body in uses)
+    assert all("tool" not in (body["file_change"] or {}) for body in uses)
+    assert all({"setup", "target", "scopes"}.isdisjoint(body["command_run"]) for body in uses)
+    rows = db.execute(
+        "SELECT data FROM task_events WHERE task_id = ANY(%s)", (list(tasks.values()),)
+    )
+    stored = json.dumps(rows.fetchall())
+    for text in ("eslint@9", "retries", "compose.yaml", "postgresql@17"):
+        assert text not in stored
