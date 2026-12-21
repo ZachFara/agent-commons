@@ -97,9 +97,12 @@ an entry the risk scanner flagged) or `warn` (push it only as a warning). A miss
 error, not ignored. `holdout_rate` is the share of pushes withheld at random, so Commons can
 tell whether its entries help (0.10 to 0.20; it is never off: outside eval and test sessions,
 which set `COMMONS_EVAL_HOLDOUT_OFF=1`, a 0 runs at the default 0.15 and `commons status` says so). `commons inject <path> "<error text>"` shows what a path would push, without logging
-anything or applying the holdout. On a hosted server these settings can only tighten the defaults above (turn a
-path off, raise a `min_score`, lower the budget, raise `holdout_rate`), never loosen them, and every push counts
-against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
+anything or applying the holdout. On a hosted server the store has its own `injection` settings, which its operator sets
+(`commons admin injection`, under Hosting; the defaults above until set). Yours are read over the
+store's and can only tighten them (turn a path off, raise a `min_score`, lower the budget, raise
+`holdout_rate`), never loosen them: `edit`, `compaction` or `prompt` pushes only when the store
+allows that path and your config turns it on, since a path off on your machine sends nothing.
+Every push counts against the key's search rate limit. `session_index_size` is how many entry titles the SessionStart index shows for the
 repo's dependencies; 0 turns it off. The `prompt` path sends a prompt's text to the store only
 when it is on; every prompt sends its SHA-256, never its text.
 
@@ -375,6 +378,12 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
    review key for the review pages only). `commons pending`, `commons review <id>
    approve|reject` and `commons status`, run like the invite above, do the same from a terminal.
    Agents have no review or statistics tools.
+
+The store's push settings are the operator's (MIT-1039). `commons admin injection --set
+'{"edit": {"enabled": true}}'` sets the deployment's `injection` object (the shape and checks of
+the config file's, above; the holdout stays on); `--reporter <pseudonym>` sets one person's, whose
+keys replace the deployment's for them. With neither `--set` nor `--clear` it prints what is
+stored; `--clear` goes back to the defaults. A client's own settings can only narrow these.
 
 Three admin commands for upkeep, run like the invite above (or `uv run commons admin ...` from
 `<path>` on a local store):
