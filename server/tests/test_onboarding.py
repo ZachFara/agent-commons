@@ -1,6 +1,7 @@
 """Inviting a friend to a hosted server and their `commons join`."""
 
 import json
+import re
 import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -61,6 +62,15 @@ def test_invite_prints_three_pasteable_commands(
         ),
     ]
     assert "Set up Agent Commons for me" in out
+
+
+def test_an_invite_without_a_name_gets_a_random_id(
+    database_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("COMMONS_DATABASE_URL", database_url)
+    assert main(["admin", "invite", "--server", SERVER]) == 0
+    first_line = capsys.readouterr().out.splitlines()[0]
+    assert re.match(r"Send this to anon-[0-9a-f]{12} privately", first_line)
 
 
 def test_invite_needs_a_server(

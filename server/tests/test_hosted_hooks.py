@@ -710,11 +710,11 @@ def test_hook_cli_reports_to_the_server_when_connected(
 
     assert main(["hook", "session-start"]) == 0
 
-    out = json.loads(capsys.readouterr().out)
-    task_id = out["hookSpecificOutput"]["additionalContext"].split(": ")[1].split(".")[0]
+    assert capsys.readouterr().out == ""  # the baseline shows no task id line (MIT-1022)
     owner = db.execute(
-        "SELECT r.pseudonym FROM tasks t JOIN reporters r ON r.id = t.reporter_id WHERE t.id = %s",
-        (task_id,),
+        "SELECT r.pseudonym FROM tasks t JOIN reporters r ON r.id = t.reporter_id "
+        "WHERE t.session_id = %s",
+        ("cli-remote-s",),
     ).fetchone()
     assert owner == ("cli-remote",)
 

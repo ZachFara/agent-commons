@@ -539,6 +539,14 @@ def _retrievals(conn: Connection, body: Body) -> Body:
     }
 
 
+# Every push path may be on, at its default score: the client's config decides on or off, and
+# one that sends none gets the note's defaults from injection_config(None) (note section 14).
+_HOSTED_LIMITS = replace(
+    InjectionConfig(),
+    paths={path: replace(c, enabled=True) for path, c in InjectionConfig().paths.items()},
+)
+
+
 def _inject(conn: Connection, body: Body) -> Body:
     """Render a push path's injection on the server, which owns the templates (MIT-950).
 
@@ -563,8 +571,8 @@ def _inject(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     check = None if check is None else cut_words(scrub(check), MAX_KEY_LENGTH)
     cue = Cue(push_path(body["path"]), query, environment, signature=hashed, check=check)
-    # The client's settings may only tighten the server's defaults, never loosen them.
-    config = stricter(injection_config(body.get("injection")), InjectionConfig())
+    # The client's settings may only tighten the server's limits, never loosen them.
+    config = stricter(injection_config(body.get("injection")), _HOSTED_LIMITS)
     injection = injection_service.inject_for_session(conn, _session_id(body), cue, config)
     if injection is None:  # nothing in Commons: the fallback may ask outside (MIT-966)
         injection = fallback.fallback_for_session(conn, _session_id(body), cue, config)

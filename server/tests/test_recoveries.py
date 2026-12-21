@@ -53,7 +53,7 @@ class Task:
         tests: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
         signature: str | None = None,
         agent: str | None = None,
-        matching: Mapping[str, object] | None = None,
+        description: str | None = None,
     ) -> "Task":
         at = self._at()
         failed, passed = tests
@@ -66,9 +66,10 @@ class Task:
             "is_test": is_test,
             "at": stamp,
         }
-        command |= matching or {}  # setup, program, scopes (MIT-1033)
         if agent:
             command["agent_id"] = agent
+        if description:
+            command["description_words"] = matcher.description_words(description, b"k")
         if is_test and exit_code is not None:
             test: dict[str, object] = {"command": key, "exit_code": exit_code, "at": stamp}
             if failed or passed:
@@ -77,6 +78,12 @@ class Task:
                 test["error_signature"] = {"hash": signature}
             self.events.append(TaskEvent("test_run", at, test))
         self.events.append(TaskEvent("command_run", at, command))
+        return self
+
+    def hashes(self, data: Mapping[str, object]) -> "Task":
+        """Add matching hashes (setup, target, scopes; MIT-1033) to the last command run."""
+        last = self.events[-1]
+        self.events[-1] = TaskEvent(last.kind, last.at, {**last.data, **data})
         return self
 
     def edit(self, path: str = "a" * 64, *, agent: str | None = None) -> "Task":
@@ -256,7 +263,18 @@ def test_capture_config_reads_the_config_section() -> None:
         enabled=False, min_failures=3, min_attempts=3
     )
     bad: object
-    for bad in ({"min_failures": 0}, {"window_minutes": True}, {"enabled": "yes"}, {"x": 1}, []):
+    off = capture_config({"match_description": False})
+    assert off == CaptureConfig(match_description=False)
+    assert off.detection()["match_description"] is False  # a hosted server detects the same way
+    assert "match_description" not in CaptureConfig().detection()
+    for bad in (
+        {"min_failures": 0},
+        {"window_minutes": True},
+        {"enabled": "yes"},
+        {"match_description": "no"},
+        {"x": 1},
+        [],
+    ):
         with pytest.raises(InvalidInputError):
             capture_config(bad)
 
@@ -348,36 +366,36 @@ TEST_X = "tests/test_a.py::test_x"
 
 
 def test_a_broader_test_run_covers_the_narrower_failing_one() -> None:
-    task = Task().run("pytest tests/test_a.py", 1, matching=NARROW).edit()
-    task.run("pytest tests", 1, matching=BROAD).edit().run("pytest tests", 0, matching=BROAD)
+    task = Task().run("pytest tests/test_a.py", 1).hashes(NARROW).edit()
+    task.run("pytest tests", 1).hashes(BROAD).edit().run("pytest tests", 0).hashes(BROAD)
     assert found_by(task) == [("command_key", 2, False)]
     assert found_by(task, steps_off("covering_runs")) == []
 
     narrower_pass = (
-        Task().run("pytest tests", 1, matching=BROAD).edit().run("pytest tests", 1, matching=BROAD)
+        Task().run("pytest tests", 1).hashes(BROAD).edit().run("pytest tests", 1).hashes(BROAD)
     )
-    narrower_pass.edit().run("pytest tests/test_a.py", 0, matching=NARROW)
+    narrower_pass.edit().run("pytest tests/test_a.py", 0).hashes(NARROW)
     assert found_by(narrower_pass) == []  # a narrower pass says nothing of the rest
 
-    selected = Task().run("pytest tests/test_a.py", 1, matching=NARROW).edit()
-    selected.run("pytest tests/test_a.py", 1, matching=NARROW).edit()
-    selected.run("pytest -k x tests", 0, matching=SELECTED)
+    selected = Task().run("pytest tests/test_a.py", 1).hashes(NARROW).edit()
+    selected.run("pytest tests/test_a.py", 1).hashes(NARROW).edit()
+    selected.run("pytest -k x tests", 0).hashes(SELECTED)
     assert found_by(selected) == []  # `-k x` may leave the failing tests out
 
 
 def test_a_quiet_passing_run_passes_the_failing_test_ids_it_covers() -> None:
     """`pytest -q` lists no passing ids: exit 0 over the failing run's targets passes them."""
-    task = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ()), matching=NARROW).edit()
+    task = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ())).hashes(NARROW).edit()
     node = {"scopes": [["root", "tests", "tests/test_a.py", TEST_X]]}
-    task.run("pytest tests/test_a.py::test_x", 1, tests=((TEST_X,), ()), matching=node).edit()
-    task.run("pytest tests", 0, matching=BROAD)
+    task.run("pytest tests/test_a.py::test_x", 1, tests=((TEST_X,), ())).hashes(node).edit()
+    task.run("pytest tests", 0).hashes(BROAD)
     assert found_by(task) == [("test_id", 2, False)]
     assert found_by(task, steps_off("covering_runs")) == []
 
     # `--deselect`, `--ignore`, `-k` and `--collect-only` runs have no scopes: they pass nothing.
-    excluding = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ()), matching=NARROW)
-    excluding.edit().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ()), matching=NARROW)
-    excluding.edit().run("pytest --deselect x tests", 0, matching={"scopes": []})
+    excluding = Task().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ())).hashes(NARROW)
+    excluding.edit().run("pytest tests/test_a.py", 1, tests=((TEST_X,), ())).hashes(NARROW)
+    excluding.edit().run("pytest --deselect x tests", 0).hashes({"scopes": []})
     assert found_by(excluding) == []
 
 
@@ -389,22 +407,26 @@ def test_a_changed_version_of_a_failing_command_is_a_changed_attempt() -> None:
     one = CaptureConfig(min_failures=1)
     task = (
         Task()
-        .run(BW, 1, matching={"setup": "s1", "target": "bw"})
-        .run(BW, 0, matching={"setup": "s2", "target": "bw"})
+        .run(BW, 1)
+        .hashes({"setup": "s1", "target": "bw"})
+        .run(BW, 0)
+        .hashes({"setup": "s2", "target": "bw"})
     )
     assert found_by(task, one) == [("command_key", 1, False)]
     off = CaptureConfig(min_failures=1, matching=steps_off("command_variants").matching)
     assert found_by(task, off) == [("command_key", 1, True)]
 
-    other_args = Task().run("curl -s api/a", 1, matching={"setup": "s1", "target": "curl"})
-    other_args.run("curl -sL api/a", 0, matching={"setup": "s2", "target": "curl"})
+    other_args = Task().run("curl -s api/a", 1).hashes({"setup": "s1", "target": "curl"})
+    other_args.run("curl -sL api/a", 0).hashes({"setup": "s2", "target": "curl"})
     assert found_by(other_args, one) == [("command_variant", 1, False)]
     assert found_by(other_args, off) == []
 
     scripts = (
         Task()
-        .run("python a.py", 1, matching={"setup": "s1"})
-        .run("python b.py", 0, matching={"setup": "s2"})
+        .run("python a.py", 1)
+        .hashes({"setup": "s1"})
+        .run("python b.py", 0)
+        .hashes({"setup": "s2"})
     )
     assert found_by(scripts, one) == []  # no program: an interpreter's scripts are no variants
 
@@ -457,3 +479,48 @@ def test_min_attempts_defaults_to_min_failures() -> None:
     assert capture_config({"min_failures": 1}).min_attempts == 1
     assert capture_config({"min_failures": 1, "min_attempts": 3}).min_attempts == 3
     assert capture_config(None).min_attempts == CaptureConfig().min_failures
+
+
+def test_the_same_stated_intent_is_its_own_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Design note section 8 step 4 (MIT-1031): the same Bash description, classifier off."""
+    monkeypatch.setattr(matcher, "THRESHOLD", None)
+    said = "Run the billing tests"
+    task = (
+        Task().run(SUITE, 1, description=said).edit().run("npm test billing", 1, description=said)
+    )
+    task.edit().run("npm test billing", 0, description=said)
+    [found] = detect_recoveries(task.events)
+    assert (found.check_key, found.matched_by, found.attempts) == (SUITE, "description", 2)
+    assert found.matcher_version is None
+
+    other = Task().run(SUITE, 1, description=said).edit()
+    other.run("npm test billing", 1, description="Run the refund tests").edit()
+    other.run("npm test billing", 0, description="Run the refund tests")
+    assert detect_recoveries(other.events) == []
+
+
+def test_an_episode_is_named_by_its_least_reliable_join(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # the classifier would match anything
+    said = "Run the billing tests"
+    task = Task().run(SUITE, 1, description=said).edit().run(REWRITTEN, 1, description=said)
+    task.edit().run(SUITE, 0)  # the original key passes: the description supplied an attempt
+    assert [(r.matched_by, r.matcher_version) for r in detect_recoveries(task.events)] == [
+        ("description", None)
+    ]
+    task = Task().run(SUITE, 1, description=said).edit().run(REWRITTEN, 1, description=said)
+    task.edit().run("npm test billing", 0, description="Check billing")
+    assert [(r.matched_by, r.matcher_version) for r in detect_recoveries(task.events)] == [
+        ("classifier", matcher.MATCHER_VERSION)
+    ]
+
+
+def test_turning_the_stated_intent_step_off_falls_through_to_the_classifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # the classifier would match anything
+    said = "Run the billing tests"
+    task = Task().run(SUITE, 1, description=said).edit().run(REWRITTEN, 1, description=said)
+    task.edit().run(REWRITTEN, 0, description=said)
+    on, off = CaptureConfig(), CaptureConfig(match_description=False)
+    assert [r.matched_by for r in detect_recoveries(task.events, on)] == ["description"]
+    assert [r.matched_by for r in detect_recoveries(task.events, off)] == ["classifier"]

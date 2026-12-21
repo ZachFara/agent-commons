@@ -3,10 +3,11 @@
 A recovery is the hooks' own evidence that the agent solved something non-trivial, so it can
 trigger capture without the agent deciding to propose. Over a task's events, in order:
 
-- A *check* is what failed and later passed, matched four ways (design note section 8):
+- A *check* is what failed and later passed, matched five ways (design note section 8):
   the same test id; the same command key (`domain/commands.py`); the same error signature,
   across commands with different keys; and, for a command whose key no failing check has,
-  the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats a failing command. A
+  the agent's stated intent (the same Bash description as a failing command's, MIT-1031),
+  then the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats one. A
   command is a check only if it runs a program that doesn't fail with nothing wrong (`grep`,
   `ls` and plumbing are not checks).
 - A failure is a new *attempt* only if something changed since the check's previous failure:
@@ -35,20 +36,22 @@ from datetime import datetime, timedelta
 from typing import Literal, get_args
 
 from commons.domain.errors import InvalidInputError
-from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check
+from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check, same_intent
 from commons.domain.models import model_name
 from commons.domain.retries import parse_command
 
 CheckKind = Literal["test", "command"]  # mirrors recovery_check_kind
 # mirrors recovery_match
-MatchKind = Literal["test_id", "command_key", "error_signature", "classifier", "command_variant"]
+MatchKind = Literal[
+    "test_id", "command_key", "error_signature", "description", "classifier", "command_variant"
+]
 CaptureStatus = Literal["pending", "skipped", "forked", "captured", "declined", "failed"]
 CaptureTrigger = Literal["fork", "off"]
 _PREFERENCE: tuple[MatchKind, ...] = get_args(MatchKind)  # most reliable first
 Check = tuple[MatchKind, str]
 # Each step of matching attempts to the same check, and what counts as a change between them,
-# can be switched off in `capture.matching` (MIT-1033). The stated-intent step (MIT-1031)
-# joins this list.
+# can be switched off in `capture.matching` (MIT-1033); the stated-intent step (MIT-1031) by
+# `capture.match_description`.
 MatchingStep = Literal[
     "test_id",  # the same test id failed and then passed
     "command_key",  # the same normalized command (the next three extend its episodes)
@@ -76,10 +79,12 @@ class TaskEvent:
 class CaptureConfig:
     """The `capture` section of the commons config (INSTALL.md).
 
-    `enabled`, `min_failures` and `window_minutes` tune detection, which a hosted server runs
-    too. The rest is the capture fork (MIT-947), which only a local store starts: `trigger`
-    (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a recovery
-    needs to be forked, and the fork's model (None: the session's own, so its cache is reused).
+    `enabled`, `min_failures`, `window_minutes` and `match_description` (whether a command
+    joins a failing one by the same stated intent, MIT-1031) tune detection, which a hosted
+    server runs too. The rest is the capture fork (MIT-947), which only a local store starts:
+    `trigger` (`fork` or `off`), how many forks a rolling day may start, the fewest attempts a
+    recovery needs to be forked, and the fork's model (None: the session's own, so its cache is
+    reused).
     `variants` (MIT-948) are the `capture.configs` a `capture.randomize` config assigns
     sessions from; `for_session` picks one. `matching` holds the matching steps switched on.
     """
@@ -87,6 +92,7 @@ class CaptureConfig:
     enabled: bool = True
     min_failures: int = 2
     window_minutes: int = 60
+    match_description: bool = True
     trigger: CaptureTrigger = "off"
     max_forks_per_day: int = 5
     min_attempts: int = 2  # `capture_config` defaults it to min_failures
@@ -104,13 +110,16 @@ class CaptureConfig:
     def detection(self) -> dict[str, object]:
         """Return the detection settings, which is all a hosted server is sent.
 
-        Matching goes only when a step is off: servers from before MIT-1033 refuse the key.
+        `match_description` and `matching` go only when a step is off: servers from before
+        MIT-1031 and MIT-1033 refuse the keys.
         """
         settings: dict[str, object] = {
             "enabled": self.enabled,
             "min_failures": self.min_failures,
             "window_minutes": self.window_minutes,
         }
+        if not self.match_description:
+            settings["match_description"] = False
         if self.matching != ALL_STEPS:
             settings["matching"] = self.steps()
         return settings
@@ -118,6 +127,10 @@ class CaptureConfig:
     def steps(self) -> dict[str, bool]:
         """Return every matching step with whether it is on."""
         return {step: step in self.matching for step in MATCHING_STEPS}
+
+    def steps_on(self) -> frozenset[str]:
+        """Return the matching steps switched on, the stated-intent one (MIT-1031) among them."""
+        return self.matching | ({"description"} if self.match_description else frozenset())
 
 
 # What a capture config records (MIT-948): named settings and our own version ids, never paths
@@ -127,6 +140,7 @@ CAPTURE_RECORD_FIELDS = (
     "min_attempts",
     "window_minutes",
     "matching",
+    "match_description",
     "trigger_type",
     "capture_prompt_version",
     "checklist_version",
@@ -136,7 +150,9 @@ CAPTURE_RECORD_FIELDS = (
 )
 # What one of `capture.configs` may set: only settings the record names, so variants differ
 # by hash.
-_VARIANT_KEYS = frozenset({"min_failures", "window_minutes", "trigger", "model", "matching"})
+_VARIANT_KEYS = frozenset(
+    {"min_failures", "window_minutes", "match_description", "trigger", "model", "matching"}
+)
 MAX_VARIANTS = 20
 
 
@@ -163,16 +179,13 @@ def capture_config(raw: object) -> CaptureConfig:
     """Parse a config's `capture` object over the defaults; InvalidInputError if malformed."""
     if raw is None:
         return CaptureConfig()
-    keys = {"enabled", "trigger", "model", "randomize", "configs", "matching", *_LIMITS}
+    keys = {"enabled", "match_description", "trigger", "model", "randomize", "configs"}
+    keys |= {"matching", *_LIMITS}
     if not isinstance(raw, dict) or not set(raw) <= keys:
         msg = (
-            "capture must be an object with enabled, trigger, model, randomize, configs, "
-            f"matching, {', '.join(_LIMITS)}."
+            "capture must be an object with enabled, match_description, trigger, model, "
+            f"randomize, configs, matching, {', '.join(_LIMITS)}."
         )
-        raise InvalidInputError(msg)
-    enabled = raw.get("enabled", True)
-    if not isinstance(enabled, bool):
-        msg = "capture.enabled must be true or false."
         raise InvalidInputError(msg)
     trigger = raw.get("trigger", "off")
     if trigger not in get_args(CaptureTrigger):
@@ -191,9 +204,10 @@ def capture_config(raw: object) -> CaptureConfig:
             raise InvalidInputError(msg)
         counts[key] = value
     return CaptureConfig(
-        enabled,
+        _flag(raw, "enabled"),
         counts["min_failures"],
         counts["window_minutes"],
+        _flag(raw, "match_description"),
         trigger,
         counts["max_forks_per_day"],
         counts["min_attempts"],
@@ -213,6 +227,15 @@ def _matching(raw: object) -> frozenset[MatchingStep]:
         msg = f"capture.matching must map {', '.join(MATCHING_STEPS)} to true or false."
         raise InvalidInputError(msg)
     return frozenset(step for step in MATCHING_STEPS if raw.get(step, True))
+
+
+def _flag(raw: dict[str, object], key: str) -> bool:
+    """Return a true-or-false setting, true when absent."""
+    value = raw.get(key, True)
+    if not isinstance(value, bool):
+        msg = f"capture.{key} must be true or false."
+        raise InvalidInputError(msg)
+    return value
 
 
 def _variants(raw: dict[str, object]) -> tuple[CaptureConfig, ...]:
@@ -497,7 +520,7 @@ def _stream_recoveries(
         for check, episode in list(failing.items()):
             if item.at - episode.first_failed_at > window:
                 dropped.append(failing.pop(check))
-        closed = _apply(item, failing, config.matching)
+        closed = _apply(item, failing, config.steps_on())
         fixed.update(at for episode in closed for at in episode.failed_runs)
         recovery = _recovery(closed, item, config, searches)
         if recovery is not None:
@@ -548,9 +571,7 @@ def _abandoned(
     ]
 
 
-def _apply(
-    run: _Run, failing: dict[Check, _Episode], matching: frozenset[MatchingStep]
-) -> list[_Episode]:
+def _apply(run: _Run, failing: dict[Check, _Episode], matching: frozenset[str]) -> list[_Episode]:
     """Count the run's failures into their episodes; return the episodes its passes close.
 
     A non-test command run differently from its check's last failure (another key, launcher,
@@ -578,7 +599,7 @@ def _apply(
 
 
 def _results(
-    run: _Run, failing: dict[Check, _Episode], matching: frozenset[MatchingStep] = ALL_STEPS
+    run: _Run, failing: dict[Check, _Episode], matching: frozenset[str] = ALL_STEPS
 ) -> list[tuple[Check, bool]]:
     """Each check the run failed (True) or passed (False), by the steps switched on.
 
@@ -606,12 +627,13 @@ def _results(
 
 
 def _command_checks(
-    run: _Run, failing: dict[Check, _Episode], matching: frozenset[MatchingStep]
+    run: _Run, failing: dict[Check, _Episode], matching: frozenset[str]
 ) -> list[Check]:
     """Return the run's command checks: its own key's, or the failing commands' it repeats.
 
     A command whose key no failing check has joins, by the first step that finds one: the
-    narrower failing runs of its test runner it covers; the failing command the learned
+    narrower failing runs of its test runner it covers; a failing command whose latest
+    failure the agent described in the same words (MIT-1031); the failing command the learned
     matcher scores highest, if any clears its threshold; the latest failing non-test command
     with its key but for options (a variant). Later runs of its key join the same episode
     without asking again, and the episode is named by the least reliable step that joined a
@@ -623,8 +645,9 @@ def _command_checks(
         return [own]
     if joined := [check for check, e in commands.items() if run.key in e.keys | set(e.via)]:
         return joined[:1]
-    steps: tuple[tuple[MatchingStep, MatchKind, Callable[..., list[Check]]], ...] = (
+    steps: tuple[tuple[str, MatchKind, Callable[..., list[Check]]], ...] = (
         ("covering_runs", "command_key", _covered),
+        ("description", "description", _described),
         ("learned_matcher", "classifier", _matched),
         ("command_variants", "command_variant", _variant_of),
     )
@@ -638,6 +661,14 @@ def _command_checks(
 
 def _covered(run: _Run, commands: dict[Check, _Episode]) -> list[Check]:
     return [c for c, e in commands.items() if e.last is not None and run.covers(e.last)]
+
+
+def _described(run: _Run, commands: dict[Check, _Episode]) -> list[Check]:
+    return [
+        check
+        for check, e in commands.items()
+        if e.last is not None and same_intent(e.last.attempt(), run.attempt())
+    ][:1]
 
 
 def _matched(run: _Run, commands: dict[Check, _Episode]) -> list[Check]:

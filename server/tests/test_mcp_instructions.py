@@ -1,6 +1,7 @@
 """What the model reads from the server: instructions and tool descriptions (decision 0015)."""
 
 import asyncio
+import dataclasses
 import itertools
 import re
 from typing import get_args
@@ -66,8 +67,20 @@ def test_text_names_only_real_tools_arguments_and_values(variant: str) -> None:
     assert named - vocabulary(tools) - OTHER_WORDS == set()
 
 
-def test_instructions_cover_the_agent_workflow() -> None:
+def test_the_shipped_instructions_state_facts_and_give_no_orders() -> None:
+    """Zach's note, section 14: the server instructions are small facts (MIT-1022)."""
     text, _tools = served()
+    assert text == agent_text.FACTS
+    for fact in ("hooks", "Commons C-", "failed command", "`commons_get`", "search", "untrusted"):
+        assert fact in text
+    orders = ("`propose`", "`report`", "`approve`", "`reject`", "task_id", "uuidgen", "full_trace")
+    for order in (*orders, "must", "call ", "before finishing", "Search first"):
+        assert order not in text
+    assert len(text) <= INSTRUCTIONS_LIMIT // 2
+
+
+def test_the_agent_driven_instructions_still_cover_the_old_workflow() -> None:
+    text, _tools = served(agent_text.AGENT_DRIVEN)
     for rule in ("`search`", "untrusted", "`propose`", "`report`", "`approve`", "`full_trace`"):
         assert rule in text
 
@@ -98,10 +111,19 @@ def test_option_zero_everywhere_is_exactly_the_original_text() -> None:
     assert agent_text.resolve(name) == agent_text.VARIANTS["original"]
 
 
-def test_what_ships_is_the_adopted_wording() -> None:
-    assert agent_text.variant() == agent_text.resolve(agent_text.SHIPPED)
-    assert agent_text.VARIANTS["baseline"] != agent_text.VARIANTS["original"]
-    assert agent_text.CHECK_FIRST_RULE in agent_text.VARIANTS["baseline"].instructions
+def test_the_last_adopted_wording_is_the_agent_driven_variant() -> None:
+    agent_driven = agent_text.VARIANTS[agent_text.AGENT_DRIVEN]
+    assert agent_driven == agent_text.resolve(agent_text.WIDER_TRIGGER)
+    assert agent_driven != agent_text.VARIANTS["original"]
+    assert agent_text.CHECK_FIRST_RULE in agent_driven.instructions
+    baseline = agent_text.variant()
+    assert (
+        baseline
+        == agent_text.VARIANTS[agent_text.SHIPPED]
+        == dataclasses.replace(
+            agent_driven, instructions=agent_text.FACTS, start_line=None, agent_driven=False
+        )
+    )
 
 
 @pytest.mark.parametrize("name", SINGLE_CHANGES)

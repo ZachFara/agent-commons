@@ -2,6 +2,8 @@
 
 `hook_texts.json` holds the hooks' stdout from before the texts moved into `agent_text`
 (ticket `MIT-609`): moving or hashing them must not change one byte of what the agent reads.
+Since MIT-1022 the baseline shows no hook text of its own; the agent-driven variant shows what
+the baseline showed before.
 """
 
 import io
@@ -23,9 +25,16 @@ ENTRIES = [
     uuid.UUID("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"),
     uuid.UUID("1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e"),
 ]
-START_VARIANTS = ("baseline", "previous", "original", "start", "w-a0b0c0d0e0f0g2h0n0")
+START_VARIANTS = (
+    "baseline",
+    "agent-driven",
+    "previous",
+    "original",
+    "start",
+    "w-a0b0c0d0e0f0g2h0n0",
+)
 STOP_CASES = {
-    "unreported": ("baseline", StopResult(TASK_ID, ENTRIES)),
+    "agent-driven": ("agent-driven", StopResult(TASK_ID, ENTRIES)),
     "nudge": ("nudge", StopResult(TASK_ID, [], fixed_failing_tests=True)),
 }
 
@@ -69,7 +78,7 @@ def test_stop_reason_is_unchanged(monkeypatch: pytest.MonkeyPatch, case: str) ->
 def every_hook_text() -> list[agent_text.Variant]:
     """Every named variant, and the shipped wording with each SessionStart line."""
     wordings = (
-        agent_text.resolve(agent_text.SHIPPED.replace("g1", f"g{option}"))
+        agent_text.resolve(agent_text.WIDER_TRIGGER.replace("g1", f"g{option}"))
         for option in range(len(agent_text.START_LINES))
     )
     return [*agent_text.VARIANTS.values(), *wordings]
@@ -83,14 +92,33 @@ def test_a_server_recognizes_every_hook_version_this_code_ships() -> None:
         assert len(version.label) <= 120
 
 
+@pytest.mark.usefixtures("env")
+def test_the_baseline_hooks_never_block_a_stop_for_a_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", "baseline")
+    monkeypatch.setattr(
+        "commons.service.hook_client.on_stop", lambda *_args: StopResult(TASK_ID, ENTRIES)
+    )
+    payload = {"session_id": str(uuid.uuid4()), "stop_hook_active": False}
+    assert hook_stdout(monkeypatch, "stop", payload) == ""
+
+
+def test_the_baseline_and_hooks_only_clients_show_the_same_nothing() -> None:
+    baseline = agent_text.hook_version(agent_text.VARIANTS["baseline"])
+    hooks_only = agent_text.hook_version(agent_text.VARIANTS[agent_text.HOOKS_ONLY])
+    assert baseline == hooks_only
+    assert (baseline.label, baseline.surfaces) == ("facts, baseline, hooks-only", {})
+
+
 def test_only_the_start_line_and_nudge_make_a_new_hook_version() -> None:
     versions = {
-        name: agent_text.hook_version(agent_text.VARIANTS[name]) for name in START_VARIANTS[:4]
+        name: agent_text.hook_version(agent_text.VARIANTS[name]) for name in START_VARIANTS[1:5]
     }
     nudge = agent_text.hook_version(agent_text.VARIANTS["nudge"])
     assert agent_text.hook_version(agent_text.VARIANTS["examples"]) == versions["original"]
-    assert versions["baseline"] == versions["previous"]
-    hashes = {versions["baseline"].hash, versions["original"].hash, versions["start"].hash}
+    assert versions["agent-driven"] == versions["previous"]
+    hashes = {versions["agent-driven"].hash, versions["original"].hash, versions["start"].hash}
     assert len(hashes | {nudge.hash}) == 4
     assert nudge.surfaces == {
         "session_start": agent_text.SESSION_START,
