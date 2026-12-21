@@ -17,6 +17,7 @@ from starlette.testclient import TestClient
 import factories
 from commons.domain.errors import InvalidInputError
 from commons.domain.lifecycle import harmful_enough, retire_harmful_rate
+from commons.service.identity import serving_hosted
 from commons.service.ranking import rank
 from commons.store.connection import Connection
 from commons.web.app import build_app
@@ -98,17 +99,19 @@ def auto_retires(db: psycopg.Connection, entry_id: uuid.UUID) -> list[str]:
     [
         (3, 6, 2, 0.5),  # half is not above half
         (4, 4, 2, 0.5),  # too few verdicts to mean anything
-        (5, 5, 1, 0.5),  # one reporter alone
+        (5, 5, 1, 0.5),  # one reporter alone, in a hosted store
         (4, 5, 2, 0.8),
     ],
 )
 def test_not_harmful_enough(harmful: int, decided: int, reporters: int, threshold: float) -> None:
-    assert not harmful_enough(harmful, decided, reporters, threshold)
+    assert not harmful_enough(harmful, decided, reporters, threshold, hosted=True)
 
 
 def test_harmful_enough() -> None:
-    assert harmful_enough(3, 5, 2, 0.5)
-    assert harmful_enough(5, 5, 2, 0.8)
+    assert harmful_enough(3, 5, 2, 0.5, hosted=True)
+    assert harmful_enough(5, 5, 2, 0.8, hosted=True)
+    assert harmful_enough(5, 5, 1, 0.5, hosted=False)  # a local store is one reporter
+    assert not harmful_enough(4, 4, 1, 0.5, hosted=False)
 
 
 def test_the_threshold_setting() -> None:
@@ -180,10 +183,25 @@ def test_evidence_that_does_not_retire(
         monkeypatch.setenv("COMMONS_RETIRE_HARMFUL_RATE", "0.8")
         outcomes(db, entry_id, others, {"tests_failed": 4, "tests_passed": 1})
 
-    _count, retired = rank(db)
+    with serving_hosted():  # one reporter alone, or the author, retires only in a local store
+        _count, retired = rank(db)
 
     assert entry_id not in retired
     assert auto_retires(db, entry_id) == []
+
+
+def test_a_local_store_retires_its_own_harmful_entry(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    """Locally one reporter is the whole machine: its own hook-observed failures retire."""
+    entry_id = approved(db, reporter)
+    outcomes(db, entry_id, [reporter], {"tests_failed": 5, "tests_passed": 1})
+
+    _count, retired = rank(db)
+
+    assert entry_id in retired
+    (reason,) = auto_retires(db, entry_id)
+    assert "5 of 6 (83%) from 1 reporter in 90 days" in reason
 
 
 def versioned(
@@ -216,7 +234,8 @@ def test_an_entry_that_turns_harmful_after_a_library_version_is_retired(
     versioned(db, entry_id, others, [("2.11", "tests_passed")] * 6)
     versioned(db, entry_id, others[:harmed_by], [("3.1.2", "tests_failed")] * 5)
 
-    _count, retired = rank(db)  # 5 of 11 harmful overall: only the version rule can retire it
+    with serving_hosted():  # 5 of 11 harmful overall: only the version rule can retire it
+        _count, retired = rank(db)
 
     assert (entry_id in retired) is (harmed_by == 2)
     if harmed_by == 2:

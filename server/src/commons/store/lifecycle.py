@@ -14,8 +14,9 @@ from commons.store.decay import asked_versions
 from commons.store.insights import _RETRIEVALS_OF_SEARCH
 
 # Every credited verdict (layered, 0063) that decided helpful or harmful on a live approved
-# entry, since its latest human review or reopen, from reporters other than its author; with
-# the using model and the asker's libraries, as for decay flags, for the version rule (MIT-1029).
+# entry, since its latest human review or reopen, from reporters other than its author unless
+# `own` (a local store, where one reporter is the whole machine); with the using model and the
+# asker's libraries, as for decay flags, for the version rule (MIT-1029).
 _SINCE_REVIEW = """coalesce((SELECT max(rv.created_at) FROM reviews rv
     WHERE rv.entry_id = e.id AND (rv.source = 'human' OR rv.decision = 'reopen')), '-infinity')"""
 _LIVE = "e.status = 'approved' AND e.deleted_at IS NULL AND e.superseded_by IS NULL"
@@ -27,7 +28,8 @@ FROM credited_verdicts v
 JOIN counted_retrievals r ON r.id = v.retrieval_id
 JOIN entries e ON e.id = r.entry_id JOIN models m ON m.id = r.model_id
 LEFT JOIN counted_searches s ON {linked}
-WHERE {live} AND v.result IN ('helpful', 'harmful') AND r.reporter_id <> e.created_by
+WHERE {live} AND v.result IN ('helpful', 'harmful')
+  AND (%(own)s OR r.reporter_id <> e.created_by)
   AND v.created_at > {since}
 """).format(linked=_RETRIEVALS_OF_SEARCH, live=sql.SQL(_LIVE), since=sql.SQL(_SINCE_REVIEW))
 
@@ -134,9 +136,12 @@ def entry_status(conn: Connection, entry_id: UUID) -> str | None:
     return None if row is None else str(row[0])
 
 
-def credited_verdicts(conn: Connection, days: int) -> list[CreditedVerdict]:
-    """Credited verdicts that can retire an entry; `recent` marks those within `days`."""
-    rows = conn.execute(_CREDITED, {"days": days}).fetchall()
+def credited_verdicts(conn: Connection, days: int, *, own: bool) -> list[CreditedVerdict]:
+    """Credited verdicts that can retire an entry; `recent` marks those within `days`.
+
+    With `own`, the author's own retrievals count too (a local store).
+    """
+    rows = conn.execute(_CREDITED, {"days": days, "own": own}).fetchall()
     return [
         CreditedVerdict(
             entry_id,
