@@ -154,6 +154,7 @@ ERASED = {
     "verification",
     "applies_to_versions",
     "author_agent",
+    "docs_say",
     "content_hash",  # generated, NULL once deleted
 }
 # The columns that stay, none holding the entry's text, so counts and figures still add up.
@@ -226,6 +227,7 @@ def test_every_entry_column_is_either_erased_or_kept_on_purpose(
         verification="test: pytest <k>",
         applies_to_versions="acme-internal==7.1",
         author_agent={"harness": "claude-code", "subagent": False},
+        docs_say=f"The {WORD} docs say acme 1.2 works",
     )
     query = sql.SQL("SELECT {} FROM entries WHERE id = %s").format(
         sql.SQL(", ").join(map(sql.Identifier, sorted(ERASED)))

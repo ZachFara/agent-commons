@@ -98,6 +98,7 @@ class ReviewedEntry:
     fix: str
     repro: str | None
     risks: tuple[str, ...]
+    docs_say: str | None = None  # a correction entry's claim about the docs (MIT-1030)
 
 
 def reviewer_prompt_version() -> PromptVersion:
@@ -127,6 +128,7 @@ def render_reviewer_prompt(entry: ReviewedEntry) -> str:
     fields = {
         "symptom": entry.symptom,
         "environment": json.dumps(entry.environment, sort_keys=True),
+        "docs_say": entry.docs_say or "(not a correction)",
         "cause": entry.cause,
         "fix": entry.fix,
         "repro": entry.repro or "(none)",

@@ -42,8 +42,13 @@ def edit_entry(conn: Connection, entry_id: UUID, content: Proposal, reason: str)
     validate_proposal(content)
     with conn.transaction():
         entry = store.locked_entry(conn, entry_id)
-        # The editor leaves failed approaches as they were; the risk report still covers them.
-        kept = replace(content, failed_approaches=tuple(entry["failed_approaches"]))
+        # The editor leaves failed approaches and docs_say as they were; the risk report still
+        # covers them.
+        kept = replace(
+            content,
+            failed_approaches=tuple(entry["failed_approaches"]),
+            docs_say=entry["docs_say"],
+        )
         redacted, report = redact_proposal(kept)
         redacted, risks = scan_proposal(redacted)
         revision = int(entry["revision"]) + 1

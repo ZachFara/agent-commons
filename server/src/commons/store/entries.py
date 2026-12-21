@@ -26,8 +26,8 @@ def insert_entry(
     cursor = conn.execute(
         "INSERT INTO entries (symptom, environment, cause, fix, repro, domains, "
         "failed_approaches, source, trigger_type, task_id, created_by, created_by_model, "
-        "redaction_report, prompt_version_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        "redaction_report, prompt_version_id, docs_say) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (
             proposal.symptom,
             Jsonb(proposal.environment),
@@ -43,6 +43,7 @@ def insert_entry(
             created_by_model,
             Jsonb(redaction_report),
             prompt_version_id,
+            proposal.docs_say,
         ),
     )
     return returned_id(cursor.fetchone())
@@ -130,7 +131,7 @@ def scan_row(conn: Connection, entry_id: UUID) -> dict[str, Any]:
 
 _SCAN_COLUMNS = (
     "SELECT id, status::text AS status, symptom, environment, cause, fix, repro, domains, "
-    "task_id, failed_approaches, risk_report, injection_check, "
+    "task_id, failed_approaches, docs_say, risk_report, injection_check, "
     "provisional AND NOT human_reviewed AS unreviewed "
     "FROM entries e "
 )

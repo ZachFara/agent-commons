@@ -87,6 +87,7 @@ TABLES = {
         "verification",
         "applies_to_versions",
         "author_agent",
+        "docs_say",
         "risk_score",
         "prompt_injection_score",
         "injection_check",

@@ -41,7 +41,7 @@ _HIT_COLUMNS = """
     m.name AS proposed_by_model, e.human_reviewed,
     coalesce(o.used_outcomes, 0) AS used_outcomes, coalesce(o.successes, 0) AS successes,
     o.last_confirmed, e.revision, e.fixed_in, e.status::text AS status, e.risk_report,
-    e.confirmed_at IS NOT NULL AS confirmed, e.imported_from"""
+    e.confirmed_at IS NOT NULL AS confirmed, e.imported_from, e.docs_say"""
 _HIT_JOINS = """
 JOIN models m ON m.id = e.created_by_model
 LEFT JOIN LATERAL (

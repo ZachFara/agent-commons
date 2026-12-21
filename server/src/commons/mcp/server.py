@@ -113,6 +113,7 @@ def build_server(
         failed_approaches: Annotated[
             list[str] | None, Field(description=_PROPOSE["failed_approaches"])
         ] = None,
+        docs_say: Annotated[str | None, Field(description=_PROPOSE["docs_say"])] = None,
     ) -> dict[str, Any]:
         proposal = Proposal(
             symptom=symptom,
@@ -123,6 +124,7 @@ def build_server(
             repro=repro,
             task_id=task_id,
             failed_approaches=tuple(failed_approaches or ()),
+            docs_say=docs_say,
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             result = proposals.propose(conn, proposal, model, prompt=version)

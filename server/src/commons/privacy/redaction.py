@@ -53,6 +53,9 @@ def redact_proposal(proposal: Proposal) -> tuple[Proposal, dict[str, object]]:
             redact_text(a, counts, "failed_approaches") for a in proposal.failed_approaches
         ),
         environment=environment if isinstance(environment, dict) else {},
+        docs_say=None
+        if proposal.docs_say is None
+        else redact_text(proposal.docs_say, counts, "docs_say"),
     )
     return redacted, report(counts)
 
