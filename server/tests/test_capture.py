@@ -22,7 +22,7 @@ from commons.domain.entries import TRIGGER_OF_SOURCE, EntrySource, Proposal
 from commons.domain.errors import InvalidInputError
 from commons.domain.observations import ToolUse
 from commons.domain.recoveries import CaptureConfig, CaptureWindow, CheckKind, capture_config
-from commons.service import agent_text, capture, hook_client
+from commons.service import agent_text, capture, hook_client, injection
 from commons.service.hook_client import HookBackend, LocalBackend
 from commons.service.hook_install import commons_executable
 from commons.store.connection import Connection
@@ -506,6 +506,69 @@ def test_a_forks_outcome_is_read_from_its_proposals_and_its_result(
         assert row[5] == FORK_AUTHOR
     else:
         assert entry_id is None
+
+
+# What a fork wrote in the end-to-end run of MIT-1043: the error line, with context added.
+FORK_SYMPTOM = (
+    "ValueError: refund must be positive, got -3 (raised from billing.refund(Decimal(...)) "
+    "via Ledger.post(...) under pytest's monkeypatched clock)"
+)
+OTHER_FAILURE = "FAILED tests/test_billing.py::test_due - ValueError: invoice must be dated"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [(True, FAILURE, True), (True, OTHER_FAILURE, False), (False, FAILURE, False)],
+    ids=["same-signature", "other-signature", "unapproved"],
+)
+def test_a_captured_entry_is_pushed_when_its_failure_happens_again(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[bool, str, bool],
+) -> None:
+    """The entry keeps the signature the hooks saw, so its wording doesn't matter (MIT-1043)."""
+    approved, failure, pushed = case
+    monkeypatch.setattr("commons.service.injection.held_out", lambda *_: False)
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    recover(local, session)
+    hook_client.on_stop(local, session, None, str(tmp_path))
+    recovery_id = recovery_of(db, task_id)[0]
+
+    def execute(environment: dict[str, str], _cwd: str) -> str:
+        found = re.search(r"Use task_id (\S+) ", environment["COMMONS_FORK_PROMPT"])
+        assert found
+        factories.entry(db, reporter, task_id=found[1], status="pending", symptom=FORK_SYMPTOM)
+        return json.dumps(RESULT)
+
+    claimed = capture.Claimed(recovery_id, session)
+    assert capture.run(local, claimed, str(tmp_path), execute=execute) == "captured"
+    entry_id = recovery_of(db, task_id)[2]
+    if approved:
+        db.execute("UPDATE entries SET status = 'approved' WHERE id = %s", (entry_id,))
+    observed = hook_client.failure_cue(bash(session, 1, FAILURE), failed=True)
+    assert observed is not None
+    stored = db.execute("SELECT error_signature_hash FROM entries WHERE id = %s", (entry_id,))
+    assert stored.fetchone() == (observed.signature,)
+    own = injection.error_cue("failure", FORK_SYMPTOM)
+    assert own is not None
+    assert own.signature != observed.signature  # the fork's wording has a signature of its own
+
+    later = str(uuid.uuid4())
+    later_task = hook_client.on_session_start(local, later, None, HOOK_VERSION)
+    cue = hook_client.failure_cue(bash(later, 1, failure), failed=True)
+    assert cue is not None
+    shown = local.inject(later, cue)
+
+    assert (f'commons_get("{entry_id}")' in (shown or "")) is pushed
+    relevance = db.execute(
+        "SELECT relevance FROM retrievals WHERE task_id = %s AND entry_id = %s",
+        (later_task, entry_id),
+    ).fetchall()
+    assert relevance == ([(1.0,)] if pushed else [])
 
 
 def test_capture_run_on_the_command_line(

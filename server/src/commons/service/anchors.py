@@ -6,7 +6,7 @@ a dry run by default, written only with `apply`.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
@@ -90,4 +90,6 @@ def backfill(conn: Connection, *, apply: bool) -> list[Backfilled]:
 def _backfilled(row: dict[str, Any]) -> Backfilled | None:
     before = Derived(row["anchors"], row["error_signature_hash"], row["applies_to_versions"])
     after = derive(row["symptom"], row["fix"], row["environment"])
+    if row["trigger_type"] == "fork" and before.signature:  # observed, as `set_derived` keeps it
+        after = replace(after, signature=before.signature)
     return None if after == before else Backfilled(row["id"], before, after)

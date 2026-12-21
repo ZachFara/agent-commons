@@ -162,8 +162,8 @@ def test_the_cli_preview_ignores_the_holdout(
 ) -> None:
     # Withhold everything the holdout draws for at any rate above 0.
     monkeypatch.setattr(injection, "held_out", lambda _task, _entry, rate: rate > 0)
-    query = word()
-    entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
+    query = f"ValueError: {word()} broke the build"
+    entry_id = factories.entry(db, reporter, symptom=query)
 
     assert main(["inject", "failure", query]) == 0
 

@@ -204,8 +204,10 @@ def finish_capture(
     """Record a fork's outcome from what it proposed under `capture_task_id`.
 
     Entries it proposed are marked `fork`, with its cost, the recovery's difficulty, its
-    task's capture config (MIT-948), the passing check as their verification and a main
-    session (not a subagent) as their author, and the first is linked: `captured`.
+    task's capture config (MIT-948), the passing check as their verification, a main
+    session (not a subagent) as their author and the error signature of the check's last
+    failure as their own (the failure pushes look entries up by it), and the first is
+    linked: `captured`.
     Otherwise `failed` if the fork errored, else `declined`.
     """
     row = conn.execute(
@@ -217,7 +219,13 @@ def finish_capture(
         " verification = concat_ws(': ', r.check_kind::text, (SELECT p.data->>'key' "
         "  FROM task_events p WHERE p.task_id = r.task_id AND p.kind = 'command_run' "
         "  AND p.created_at = r.passed_at LIMIT 1)), "
-        " author_agent = coalesce(e.author_agent, '{}') || '{\"subagent\": false}' "
+        " author_agent = coalesce(e.author_agent, '{}') || '{\"subagent\": false}', "
+        # the error the hooks saw on the check's last failure, not the fork's wording (MIT-1043)
+        " error_signature_hash = coalesce((SELECT f.data->'error_signature'->>'hash' "
+        "  FROM task_events f WHERE f.task_id = r.task_id AND f.kind = 'test_run' "
+        "  AND f.created_at <= r.passed_at "
+        "  AND f.data->'error_signature'->>'hash' = ANY(r.error_signature_hashes) "
+        "  ORDER BY f.created_at DESC LIMIT 1), e.error_signature_hash) "
         " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
         " WHERE r.id = %(r)s AND e.task_id = %(t)s AND e.created_by = t.reporter_id "
         " RETURNING e.id, e.created_at) "

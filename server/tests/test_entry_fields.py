@@ -228,6 +228,36 @@ def test_an_edit_rederives_and_keeps_failed_approaches(
     )
 
 
+@pytest.mark.usefixtures("cli_on_db")
+def test_a_fork_entry_keeps_its_observed_signature_through_edits_and_backfill(
+    db: psycopg.Connection, reporter: uuid.UUID, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Capture stores the signature the hooks saw (MIT-1043); the text never overwrites it."""
+    observed = uuid.uuid4().hex[:16]
+    symptom = "ModuleNotFoundError: No module named 'yaml' (from the loader's import hook)"
+    entry_id = factories.entry(
+        db, reporter, symptom=symptom, trigger_type="fork", error_signature_hash=observed
+    )
+    edited = Proposal(
+        symptom="ModuleNotFoundError: No module named 'yaml'",
+        environment={"language": "python 3.12"},
+        cause="PyYAML was not installed.",
+        fix="pip install pyyaml",
+        domains=("python",),
+        repro=None,
+        task_id=uuid.uuid4(),
+    )
+
+    lifecycle.edit_entry(db, entry_id, edited, "clearer")
+    db.execute("UPDATE entries SET anchors = '[]' WHERE id = %s", (entry_id,))
+    assert main(["admin", "backfill-anchors", "--apply"]) == 0
+
+    assert (
+        f"{entry_id}  signature {observed} -> {observed}  anchors 0 -> 2" in capsys.readouterr().out
+    )
+    assert derived(db, entry_id)[1] == observed
+
+
 def test_deletion_erases_failed_approaches_and_derived_fields(
     server: FastMCP, db: psycopg.Connection
 ) -> None:

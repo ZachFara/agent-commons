@@ -796,7 +796,14 @@ def _inject_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _inject(args: argparse.Namespace) -> int:
     environment = {"language": args.language} if args.language else None
-    cue = Cue(push_path(args.path), args.query, environment)
+    path = push_path(args.path)
+    cue = Cue(path, args.query, environment)
+    if path in {"failure", "test_output"}:  # the hook's cue: the text's error signature
+        found = injection_service.error_cue(path, args.query)
+        if found is None:
+            sys.stdout.write("nothing to inject (the text shows no error signature)\n")
+            return 0
+        cue = replace(found, environment=environment)
     # The holdout is off here: a preview shows what the path would push, not this task's draw.
     config = replace(configured_injection(), holdout_rate=0.0)
     # A fresh task, rolled back: what a session's first push would show, and nothing logged.

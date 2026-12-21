@@ -466,6 +466,30 @@ def test_the_hosted_api_renders_the_injection(
     assert len(rows(db, task_id)) == 1  # the refused cue was never searched
 
 
+def test_a_hosted_failure_push_finds_entries_by_their_stored_signature(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside full_trace the cue's text is only the error type; the signature finds the entry."""
+    http, task_id, body, _ = hosted_session(db, monkeypatch)
+    holder = db.execute("SELECT reporter_id FROM tasks WHERE id = %s", (task_id,)).fetchone()
+    assert holder is not None
+    signature = uuid.uuid4().hex[:16]
+    symptom = f"TypeError: {word()} raised from copy.copy(...) via __reduce_ex__(4)"
+    entry_id = factories.entry(db, holder[0], symptom=symptom, error_signature_hash=signature)
+    factories.entry(
+        db, holder[0], symptom=symptom, error_signature_hash=signature, status="pending"
+    )
+    cue = {**body, "query": "TypeError", "signature": signature}
+
+    other = http.post("/api/hooks/inject", json={**cue, "signature": uuid.uuid4().hex[:16]})
+    shown = http.post("/api/hooks/inject", json=cue).json()
+
+    assert other.json() == {"context": None, "entry_ids": []}
+    assert shown["entry_ids"] == [str(entry_id)]
+    logged = db.execute("SELECT relevance FROM retrievals WHERE task_id = %s", (task_id,))
+    assert logged.fetchall() == [(1.0,)]
+
+
 def test_a_hosted_client_cannot_loosen_the_servers_limits(
     db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -503,8 +527,8 @@ def test_hosted_injection_counts_against_the_search_limit(
 def test_the_cli_previews_an_injection_without_logging(
     db: psycopg.Connection, reporter: uuid.UUID, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    query = word()
-    entry_id = factories.entry(db, reporter, symptom=f"{query} broke the build")
+    query = f"ValueError: {word()} broke the build"
+    entry_id = factories.entry(db, reporter, symptom=query)
     before = db.execute("SELECT count(*) FROM retrievals").fetchone()
 
     assert main(["inject", "failure", query]) == 0
@@ -514,3 +538,16 @@ def test_the_cli_previews_an_injection_without_logging(
     assert f'commons_get("{entry_id}")' in out
     assert "nothing to inject" in out
     assert db.execute("SELECT count(*) FROM retrievals").fetchone() == before
+
+
+@pytest.mark.usefixtures("cli_on_db")
+def test_the_cli_previews_a_failure_with_the_hooks_cue(
+    db: psycopg.Connection, reporter: uuid.UUID, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The hook matches only the text's error signature, so the preview does too (MIT-1043)."""
+    words = word()
+    factories.entry(db, reporter, symptom=f"{words} broke the build")
+
+    assert main(["inject", "failure", f"{words} broke the build"]) == 0
+
+    assert capsys.readouterr().out == "nothing to inject (the text shows no error signature)\n"

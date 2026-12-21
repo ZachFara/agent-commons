@@ -242,6 +242,32 @@ def anchored_hits(
     return _scored(rows, libraries)
 
 
+# Approved entries with this error signature (the failure paths' cue, MIT-1043), by the
+# indexed column: a captured entry keeps the signature its recovery's hooks observed.
+_SIGNATURE_HITS = (
+    """
+SELECT {columns}
+FROM entries e {joins}
+WHERE {searchable} AND e.status = 'approved' AND e.error_signature_hash = %(signature)s
+ORDER BY coalesce(s.score, 0.5) DESC, e.created_at DESC
+LIMIT %(candidates)s
+""".replace("{columns}", _HIT_COLUMNS)
+    .replace("{joins}", _HIT_JOINS)
+    .replace("{searchable}", _SEARCHABLE)
+)
+
+
+def signature_hits(
+    conn: Connection, signature: str, libraries: dict[str, object]
+) -> list[SearchHit]:
+    """Return approved entries with this error signature, scored by version and outcome."""
+    params = {"signature": signature, "candidates": CANDIDATES, **OUTCOME_STATS_PARAMS}
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(_SIGNATURE_HITS, params)
+        rows = cursor.fetchall()
+    return _scored(rows, libraries)
+
+
 def _scored(rows: list[dict[str, Any]], libraries: dict[str, object]) -> list[SearchHit]:
     """Full matches, scored by the version factor against `libraries` and outcome, best first."""
     hits = [

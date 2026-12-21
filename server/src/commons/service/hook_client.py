@@ -85,7 +85,7 @@ from commons.service.identity import (
     current_reporter,
     read_config,
 )
-from commons.service.injection import inject_for_session
+from commons.service.injection import error_cue, inject_for_session
 from commons.service.local_state import (
     append_spool,
     bind_lower_privacy_mode,
@@ -1105,22 +1105,11 @@ def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
             command, use.exit_code, output, runners
         ):
             return None
-    found = error_signature(output)
-    if found is None:
+    cue = error_cue("failure" if failed else "test_output", output)
+    if cue is None:
         return None
-    template = _PLACEHOLDER.sub(" ", found.message_template)
-    query = " ".join(part for part in (found.error_type, template, found.library) if part)
     named = _named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
-    return Cue(
-        "failure" if failed else "test_output",
-        query,
-        {"libraries": named} if named else None,
-        signature=found.hash,
-        error_type=found.error_type,
-    )
-
-
-_PLACEHOLDER = re.compile(r"<\w+>")  # what message_template put in place of literal values
+    return replace(cue, environment={"libraries": named}) if named else cue
 
 
 def _locked_libraries(session_id: str, project_dir: str | None) -> dict[str, str]:
