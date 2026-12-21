@@ -238,7 +238,7 @@ def test_a_subagents_recovery_over_http(app: Starlette, db: psycopg.Connection) 
         [[b.get("command_run"), b["file_change"]] for b in tool_uses]
     )
     assert [body["capture"] for step, body in sent if step == "stop"] == [
-        {"enabled": True, "min_failures": 2, "window_minutes": 60}
+        {"enabled": True, "min_failures": 2, "window_minutes": 60, "trigger": "fork"}
     ]
     agents = db.execute(
         "SELECT DISTINCT data->>'agent_id' FROM task_events WHERE task_id = %s "

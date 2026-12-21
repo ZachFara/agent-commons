@@ -48,7 +48,7 @@ from commons.domain.observations import (
 )
 from commons.domain.outcomes import Usage
 from commons.domain.prompts import PromptVersion
-from commons.domain.recoveries import capture_config
+from commons.domain.recoveries import CaptureConfig, capture_config
 from commons.domain.survival import SurvivalVerdict
 from commons.domain.usage import UseObservation
 from commons.privacy.error_signatures import (
@@ -60,12 +60,22 @@ from commons.privacy.error_signatures import (
 )
 from commons.privacy.redaction import scrub
 from commons.privacy.test_ids import TEST_ID_KEYS
-from commons.service import agent_text, contributors, deletions, events, fallback, hooks, imports
+from commons.service import (
+    agent_text,
+    capture,
+    contributors,
+    deletions,
+    events,
+    fallback,
+    hooks,
+    imports,
+)
 from commons.service import injection as injection_service
 from commons.service.identity import acting_as, current_reporter
 from commons.service.keys import check_key
 from commons.store.connection import Connection
 from commons.store.environments import public_package_names
+from commons.store.recoveries import finish_capture, recovery_reporter
 from commons.store.searches import privacy_mode
 
 ConnectionFactory = Callable[[], AbstractContextManager[Connection]]
@@ -83,6 +93,7 @@ _SHORT_HASH = re.compile(r"[0-9a-f]{12}")
 _REFUSALS = {400: "invalid_input", 401: "unauthorized", 403: "forbidden", 429: "rate_limited"}
 _USAGES: frozenset[Usage | None] = frozenset({"yes", "partial", "no", None})
 _COST_FIELDS = {"tokens_in", "tokens_out", "wall_clock_seconds"}
+_FORK_COST = frozenset({*capture.USAGE_KEYS, "duration_ms", "num_turns"})
 
 
 def hook_routes(connection: ConnectionFactory) -> list[Route]:
@@ -103,6 +114,9 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
         "import": _import,
+        "capture-claim": _capture_claim,
+        "capture-begin": _capture_begin,
+        "capture-finish": _capture_finish,
     }
     return [
         Route(
@@ -718,7 +732,7 @@ def _stop(conn: Connection, body: Body) -> Body:
             paired=matched_in is not None,
             cost=_cost(body.get("cost")),  # absent from hooks older than MIT-600
             fixed_failing_command=body.get("fixed_failing_command") is True,  # since MIT-652
-            capture=capture_config(body.get("capture")),  # absent from hooks before MIT-945
+            capture=_client_capture(body.get("capture")),
         ),
     )
     if result is None:
@@ -731,6 +745,75 @@ def _stop(conn: Connection, body: Body) -> Body:
         "searched": result.searched,
         "nudge": result.nudge,
     }
+
+
+def _client_capture(value: object) -> CaptureConfig:
+    """Parse the client's capture settings; one that names no trigger never forks.
+
+    Hooks before MIT-945 send none, and before MIT-1021 only detection settings.
+    """
+    if value is None:
+        value = {}
+    return capture_config({"trigger": "off", **value} if isinstance(value, dict) else value)
+
+
+def _capture_claim(conn: Connection, body: Body) -> Body:
+    """Mark the session's new recoveries `forked` for the client's fork (MIT-1021)."""
+    claimed = capture.claim(conn, _session_id(body), capture_config(body.get("capture")))
+    return {"recoveries": [str(recovery_id) for recovery_id in claimed]}
+
+
+def _own_recovery(conn: Connection, body: Body) -> UUID | None:
+    """Return the body's recovery id if it is the key holder's, else None."""
+    recovery_id = UUID(str(body["recovery_id"]))
+    return recovery_id if recovery_reporter(conn, recovery_id) == current_reporter(conn) else None
+
+
+def _capture_begin(conn: Connection, body: Body) -> Body:
+    """Record a fork's start; send its window and prompt, or null for another's recovery.
+
+    The prompt is rendered here, so the version the recovery names is the text the fork gets.
+    """
+    capture_task = UUID(str(body["capture_task_id"]))
+    recovery_id = _own_recovery(conn, body)
+    start = None if recovery_id is None else capture.begin(conn, recovery_id, capture_task)
+    if start is None:
+        return {"window": None}
+    window = start.window
+    return {
+        "prompt": start.prompt,
+        "tools": list(start.tools),
+        "window": {
+            "session_id": window.session_id,
+            "check_kind": window.check_kind,
+            "attempts": window.attempts,
+            "first_failed_at": window.first_failed_at.isoformat(),
+            "passed_at": window.passed_at.isoformat(),
+            "command": window.command,
+            "errors": list(window.errors),
+            "model": window.model,
+        },
+    }
+
+
+def _capture_finish(conn: Connection, body: Body) -> Body:
+    """Record a fork's outcome from what it proposed under its task id, and its cost."""
+    cost, failed = body["cost"], body["failed"]
+    if not isinstance(failed, bool) or not _is_fork_cost(cost):
+        msg = f"failed must be a boolean and cost map {', '.join(_FORK_COST)} to counts."
+        raise InvalidInputError(msg)
+    recovery_id = _own_recovery(conn, body)
+    if recovery_id is None:
+        msg = f"No recovery {body['recovery_id']}."
+        raise InvalidInputError(msg)
+    capture_task = UUID(str(body["capture_task_id"]))
+    return {"status": finish_capture(conn, recovery_id, capture_task, cost, failed=failed)}
+
+
+def _is_fork_cost(value: object) -> bool:
+    if not isinstance(value, dict) or not set(value) <= _FORK_COST:
+        return False
+    return all(_is_int(v) and 0 <= v <= MAX_TOKENS for v in value.values())
 
 
 def _survival(conn: Connection, body: Body) -> Body:

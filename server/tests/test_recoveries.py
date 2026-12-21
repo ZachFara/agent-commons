@@ -265,8 +265,8 @@ def test_capture_config_reads_the_config_section() -> None:
     bad: object
     off = capture_config({"match_description": False})
     assert off == CaptureConfig(match_description=False)
-    assert off.detection()["match_description"] is False  # a hosted server detects the same way
-    assert "match_description" not in CaptureConfig().detection()
+    assert off.shared()["match_description"] is False  # a hosted server detects the same way
+    assert "match_description" not in CaptureConfig().shared()
     for bad in (
         {"min_failures": 0},
         {"window_minutes": True},
@@ -466,9 +466,9 @@ def test_switching_a_matching_step_off_disables_it(step: MatchingStep, task: Tas
 def test_capture_matching_is_validated_and_sent_only_when_a_step_is_off() -> None:
     config = capture_config({"matching": {"learned_matcher": False}})
     assert config.matching == frozenset(MATCHING_STEPS) - {"learned_matcher"}
-    assert config.detection()["matching"] == {s: s != "learned_matcher" for s in MATCHING_STEPS}
-    assert "matching" not in CaptureConfig().detection()  # older servers refuse the key
-    assert capture_config(config.detection()) == config
+    assert config.shared()["matching"] == {s: s != "learned_matcher" for s in MATCHING_STEPS}
+    assert "matching" not in CaptureConfig().shared()  # older servers refuse the key
+    assert capture_config(config.shared()) == config
     bad: object
     for bad in ({"intent": True}, {"test_id": "no"}, ["test_id"]):
         with pytest.raises(InvalidInputError):
