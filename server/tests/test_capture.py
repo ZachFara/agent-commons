@@ -518,6 +518,23 @@ FORK_SYMPTOM = (
 OTHER_FAILURE = "FAILED tests/test_billing.py::test_due - ValueError: invoice must be dated"
 
 
+def report_signature(
+    db: psycopg.Connection, task_id: uuid.UUID, recovery_id: uuid.UUID, reported: dict[str, object]
+) -> None:
+    """Replace fields of the task's recorded failure signature, as a hosted client could."""
+    db.execute(
+        "UPDATE task_events SET data = jsonb_set(data, '{error_signature}', "
+        "data->'error_signature' || %s) "
+        "WHERE task_id = %s AND kind = 'test_run' AND data ? 'error_signature'",
+        (Jsonb(reported), task_id),
+    )
+    if "hash" in reported:
+        db.execute(
+            "UPDATE recoveries SET error_signature_hashes = %s WHERE id = %s",
+            ([reported["hash"]], recovery_id),
+        )
+
+
 def captured(
     local: LocalBackend,
     db: psycopg.Connection,
@@ -537,17 +554,7 @@ def captured(
     hook_client.on_stop(local, session, None, str(tmp_path))
     recovery_id = recovery_of(db, task_id)[0]
     if reported is not None:
-        db.execute(
-            "UPDATE task_events SET data = jsonb_set(data, '{error_signature}', "
-            "data->'error_signature' || %s) "
-            "WHERE task_id = %s AND kind = 'test_run' AND data ? 'error_signature'",
-            (Jsonb(reported), task_id),
-        )
-    if reported is not None and "hash" in reported:
-        db.execute(
-            "UPDATE recoveries SET error_signature_hashes = %s WHERE id = %s",
-            ([reported["hash"]], recovery_id),
-        )
+        report_signature(db, task_id, recovery_id, reported)
     own = injection.error_cue("failure", symptom)  # what `propose` stores
     derived = None if own is None else own.signature
 
@@ -680,6 +687,35 @@ def test_an_untemplated_signature_is_stored_unverified(
     )
 
 
+def test_a_later_capture_never_rekeys_an_approved_entry(
+    local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
+) -> None:
+    """A client can't point a fork of its own at an entry a human approved (MIT-1043)."""
+    _, target = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    db.execute(
+        "UPDATE entries SET status = 'approved', human_reviewed = true WHERE id = %s", (target,)
+    )
+    before = stored_signature(db, target)
+    row = db.execute("SELECT task_id FROM entries WHERE id = %s", (target,)).fetchone()
+    assert row
+    popular = injection.error_cue("failure", OTHER_FAILURE)
+    assert popular is not None
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    recover(local, session)
+    hook_client.on_stop(local, session, None, str(tmp_path))
+    recovery_id = recovery_of(db, task_id)[0]
+    report_signature(db, task_id, recovery_id, {**UNTEMPLATED, "hash": popular.signature})
+
+    assert local.begin_capture(recovery_id, row[0]) is not None
+    assert local.finish_capture(recovery_id, row[0], {}, failed=False) == "captured"
+
+    assert stored_signature(db, target) == before
+    assert local.begin_capture(recovery_id, uuid.uuid4()) is None  # finished: never restarts
+    with pytest.raises(InvalidInputError, match="no fork running"):
+        local.finish_capture(recovery_id, row[0], {}, failed=False)
+
+
 def test_the_migration_gives_existing_fork_entries_their_observed_signature(
     local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
 ) -> None:
@@ -689,13 +725,17 @@ def test_the_migration_gives_existing_fork_entries_their_observed_signature(
     _, forged = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, {"hash": "0" * 16})
     part = {**UNTEMPLATED, "error_type": "Error"}
     _, partial = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, part)
+    _, reviewed = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
     expected = {entry: stored_signature(db, entry) for entry in (fits, other, forged, partial)}
     own = injection.error_cue("failure", FORK_SYMPTOM)
     assert own is not None
     db.execute(
-        "UPDATE entries SET error_signature_hash = %s, observed_signature = NULL WHERE id = %s",
-        (own.signature, fits),
+        "UPDATE entries SET error_signature_hash = %s, observed_signature = NULL "
+        "WHERE id = ANY(%s)",
+        (own.signature, [fits, reviewed]),
     )
+    db.execute("UPDATE entries SET human_reviewed = true WHERE id = %s", (reviewed,))
+    expected[reviewed] = (own.signature, None)  # no reviewer saw the observed key
     migration = (MIGRATIONS_DIR / "0074_observed_signature.sql").read_text(encoding="utf-8")
 
     db.execute(migration[migration.index("UPDATE entries e") :])
@@ -723,6 +763,6 @@ def test_capture_run_on_the_command_line(
     recovery_id = str(recovery_of(db, task_id)[0])
     assert main(["capture", "run", recovery_id, f"--session={session}"]) == 0
     assert capsys.readouterr().out == "capture declined\n"
-    assert main(["capture", "run", recovery_id, "--session=another"]) == 0
-    assert capsys.readouterr().out == "capture failed\n"  # never forked: not its session
+    assert main(["capture", "run", recovery_id, "--session=another"]) == 1
+    assert "waiting for a fork" in capsys.readouterr().err  # declined: a fork never restarts
     assert main(["capture", "run", str(uuid.uuid4()), f"--session={session}"]) == 1

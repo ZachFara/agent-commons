@@ -12,8 +12,16 @@
 ALTER TABLE entries
     ADD COLUMN observed_signature jsonb CHECK (jsonb_typeof(observed_signature) = 'object');
 
--- Existing fork entries, from their linked recovery's last failure (kinds compared as text:
--- a fresh database adds enum values in this same transaction).
+-- recoveries.capture_task_id: the task the fork proposes under, kept from the first
+-- capture-begin. Only entries proposed under it, still pending and not human-reviewed, take
+-- the recovery's signature at capture-finish, which accepts only a `forked` recovery.
+ALTER TABLE recoveries ADD COLUMN capture_task_id uuid;
+-- `SELECT *` views freeze their columns: re-create it so it shows the new one.
+CREATE OR REPLACE VIEW counted_recoveries AS SELECT * FROM recoveries WHERE NOT excluded;
+
+-- Existing fork entries still awaiting review, from their linked recovery's last failure
+-- (kinds compared as text: a fresh database adds enum values in this same transaction).
+-- Approved and human-reviewed entries keep their key: no reviewer saw the new one.
 UPDATE entries e SET error_signature_hash = o.sig->>'hash',
     observed_signature = jsonb_build_object('error_type', o.sig->>'error_type',
         'message_template', coalesce(o.sig->>'message_template', ''))
@@ -25,6 +33,7 @@ CROSS JOIN LATERAL (
     ORDER BY f.created_at DESC LIMIT 1
 ) o
 WHERE r.captured_entry_id = e.id AND e.trigger_type::text = 'fork' AND e.deleted_at IS NULL
+  AND e.status::text = 'pending' AND NOT e.human_reviewed
   AND coalesce(o.sig->>'error_type', '') <> ''
   AND o.sig->>'error_type' ~ '^[A-Za-z_]([A-Za-z0-9_.]*[A-Za-z0-9_])?( [A-Za-z0-9_.]*[A-Za-z0-9_])*$'
   AND e.symptom ~ ('(^|[^[:alnum:]_])' || replace(o.sig->>'error_type', '.', '\.')

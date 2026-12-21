@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx2
 
@@ -237,10 +237,10 @@ class LocalBackend:
         with self._connection() as conn:
             return capture.claim(conn, session_id, config)
 
-    def begin_capture(self, recovery_id: UUID) -> capture.ForkStart | None:
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
         """Record that a fork starts on the recovery; return its window and prompt version."""
         with self._connection() as conn:
-            return capture.begin(conn, recovery_id)
+            return capture.begin(conn, recovery_id, capture_task)
 
     def finish_capture(
         self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
@@ -475,15 +475,15 @@ class RemoteBackend:
             return []
         return [UUID(item) for item in claimed]
 
-    def begin_capture(self, recovery_id: UUID) -> capture.ForkStart | None:
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
         """Fetch the window, prompt version and tool names; the server records the fork's start.
 
         Only data comes back: `capture.render` builds the prompt from this client's own text,
         or refuses. A server that sends no version (one from before MIT-1037 sends its own
-        prompt, which is never used) gets no fork. Such a server requires a capture task id, so
-        a throwaway one is sent; this release ignores it.
+        prompt, which is never used) gets no fork. The server keeps `capture_task`: only what
+        the fork proposes under it can take the recovery's signature (MIT-1043).
         """
-        body = {"recovery_id": str(recovery_id), "capture_task_id": str(uuid4())}
+        body = {"recovery_id": str(recovery_id), "capture_task_id": str(capture_task)}
         result = self._post("capture-begin", body)
         window = result["window"]
         if window is None:
