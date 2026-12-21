@@ -25,6 +25,7 @@ from commons.domain.observations import INSTALL, command_tail, is_test_command
 from commons.domain.retries import (
     PLUMBING,
     command_segments,
+    parse_command,
     past_launchers,
     program_name,
     simple_commands,
@@ -79,22 +80,58 @@ def command_key(
     a guess at it can't be confirmed without the secret. The key is unbounded: scrub it, then
     `cut_words` it.
     """
+    chosen = _main_command(command, extra_patterns)
+    if chosen is None:
+        return UNPARSED
+    root = project_dir.rstrip("/") if project_dir else None
+    if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
+        root = None
+    return " ".join(_normalized(chosen[1], root, secret))
+
+
+def command_setup(command: str, extra_patterns: Sequence[str] = ()) -> str:
+    """Return what a retry can change that its key leaves out (MIT-1033).
+
+    That is the main command's launchers and `VAR=value` words and its program as written
+    (`/opt/pg17/bin/pg_restore`): `BW_SESSION=x bw list items` after `bw list items` is the
+    same check, changed. A `cd` before it is noise (design note section 8). Callers hash it:
+    assignments can hold secrets.
+    """
+    chosen, launched = _main_command(command, extra_patterns) or ([], [])
+    return " ".join(chosen[: len(chosen) - len(launched)] + launched[:1])
+
+
+def command_target(key: str) -> str | None:
+    """Return what a check's changed versions share: its key without options; None if no check.
+
+    `curl -sL <url>` changes `curl -s <url>`; `kubectl get svc` is not `kubectl get pods`.
+    shortcut: an option's value stays (`-n prod` and `-n dev` differ), which errs toward two
+    checks.
+    """
+    if not parse_command(key).programs:
+        return None
+    return " ".join(word for word in key.split() if not word.startswith("-"))
+
+
+def _main_command(
+    command: str, extra_patterns: Sequence[str]
+) -> tuple[list[str], list[str]] | None:
+    """Return the words of the command's main simple command, as written and past its launchers.
+
+    None if the command doesn't parse.
+    """
     segments = command_segments(command_tail(command))
     if not segments:
-        return UNPARSED
-    candidates = [
-        words
+        return None
+    candidates = [  # (as written, past its launchers)
+        (raw, words)
         for separator, raw in segments
         if (words := list(past_launchers(raw)))
         and not (separator == "|" and program_name(words[0]) in _FILTERS)
     ]
-    working = [words for words in candidates if program_name(words[0]) not in PLUMBING]
-    tests = [words for words in working if is_test_command(" ".join(words), extra_patterns)]
-    chosen = (tests or working or candidates or [[]])[-1]
-    root = project_dir.rstrip("/") if project_dir else None
-    if root is not None and root.count("/") < _SHORTEST_ROOT:  # `/`, `/Users`: paths name users
-        root = None
-    return " ".join(_normalized(chosen, root, secret))
+    working = [pair for pair in candidates if program_name(pair[1][0]) not in PLUMBING]
+    tests = [pair for pair in working if is_test_command(" ".join(pair[1]), extra_patterns)]
+    return (tests or working or candidates or [([], [])])[-1]
 
 
 def cut_words(text: str, limit: int) -> str:
@@ -252,3 +289,86 @@ def _package(word: str) -> tuple[str, str] | None:
     if not _PACKAGE_NAME.fullmatch(name):
         return None
     return name.lower(), version
+
+
+MAX_SCOPES = 20  # test targets a run sends scopes for
+MAX_SCOPE_DEPTH = 64  # a target's ancestors, both with and without a test selection
+SHORT_HASH = 16  # hex digits of a keyed hash sent for a scope or a command's setup
+
+
+# Test runners whose next word is a subcommand (`npm test`, `cargo test`, `go test`).
+_RUNNER_SUBCOMMANDS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "dotnet", "deno"})
+# Test runner options that take a value; those in _SELECTING choose which tests run.
+_TEST_VALUED = frozenset(
+    {"-p", "-c", "-o", "-n", "-W", "--rootdir", "--maxfail", "--durations", "--tb", "-timeout"}
+)
+# Options known to run every test the targets name. Any other option may exclude tests or
+# run none (`--deselect`, `-k "not x"`, `cargo test -- --skip x`, `--testPathIgnorePatterns`,
+# `--collect-only`, `--version`), so a run with one covers nothing.
+_KEEPS_COVERAGE = frozenset(
+    {"--", "-x", "--exitfirst", "-s", "--capture", "--verbose", "--quiet", "--no-header"}
+    | {"--no-summary", "-l", "--showlocals", "--color", "--strict-markers", "--disable-warnings"}
+    | {"--import-mode", "--no-cov", "--runInBand", "-i", "--ci", "--bail", "--no-cache"}
+    | {"--forceExit", "--detectOpenHandles", "--watchAll", "--reporter", "--release", "--locked"}
+    | {"--frozen", "--all-features", "--workspace", "--nocapture", "--no-fail-fast", "-race"}
+    | {"-count", "-cover", "-failfast"}
+)
+# Combined flags (`-xvs`), a short option's attached value (`-n0`), pytest's `-rA`, `--cov-report`.
+_KEEPS_COVERAGE_FORMS = re.compile(r"-[xsvql]+|-[pcnoW]\S+|-r[fEsxXpPaAN]+|--cov(?:-\w+)?")
+_SELECTING = frozenset({"-t"})
+_SELECTING_FLAGS = frozenset({"--lf", "--last-failed", "--sw", "--stepwise", "--only-changed"})
+_TARGET_PARTS = re.compile(r"/|::")
+
+
+def target_scopes(key: str) -> list[list[str]]:
+    """Return each target of a test command's key with its ancestors, itself last.
+
+    Each scope names the runner and the options that select tests, so `pytest tests` covers
+    `pytest tests/test_a.py::test_x` but not `jest -t slow tests/a.test.js`. A run with an
+    option not known to keep every test (`_KEEPS_COVERAGE`) has none: it may exclude some.
+    A run with no target has one scope, the runner's whole suite; a run that selects tests by
+    option also lists its targets' scopes without the selection, which a run without one
+    covers (MIT-1033).
+    shortcut: targets are path prefixes; `go test ./...` and `cargo test name` filters cover
+    only themselves until logs show they matter.
+    """
+    words = key.split()
+    head = 1 + (words[:1] != [] and words[0] in _RUNNER_SUBCOMMANDS)
+    head += head > 1 and words[1:2] == ["run"]  # `npm run test`
+    runner, selection, targets = " ".join(words[:head]), [], []
+    rest = iter(words[head:])
+    for word in rest:
+        if word in _SELECTING or word.split("=")[0] in _SELECTING_FLAGS:
+            selection += [word, *([] if word in _SELECTING_FLAGS else [next(rest, "")])]
+        elif word in _TEST_VALUED:
+            next(rest, "")
+        elif not word.startswith("-"):
+            targets.append(word.removeprefix("./").rstrip("/"))
+        elif not _keeps_coverage(word):
+            return []
+    selected = " ".join(selection)
+    return [
+        [
+            *(_ancestors(runner, "", target) if selected else []),
+            *_ancestors(runner, selected, target),
+        ]
+        for target in targets or [""]
+    ]
+
+
+def _keeps_coverage(option: str) -> bool:
+    name = option.split("=", maxsplit=1)[0]
+    return (
+        name in _KEEPS_COVERAGE
+        or name in _TEST_VALUED
+        or bool(_KEEPS_COVERAGE_FORMS.fullmatch(name))
+    )
+
+
+def _ancestors(runner: str, selection: str, target: str) -> list[str]:
+    parts = _TARGET_PARTS.split(target) if target else []
+    seps = _TARGET_PARTS.findall(target)
+    ancestors = [""]
+    for index, part in enumerate(parts):
+        ancestors.append(ancestors[-1] + (seps[index - 1] if index else "") + part)
+    return [f"{runner}\0{selection}\0{ancestor}" for ancestor in ancestors]

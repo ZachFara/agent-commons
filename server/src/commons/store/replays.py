@@ -128,7 +128,7 @@ def start_replay(conn: Connection, retrieval_id: UUID, reasons: tuple[Reason, ..
     """Claim the retrieval for a replay; False if one was already started."""
     cursor = conn.execute(
         "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
-        "result, used_for_credit, evidence) VALUES (%s, 'replay', %s, 'unknown', false, %s) "
+        "result, used_for_credit, evidence) VALUES (%s, 'replay', %s, 'unknown', true, %s) "
         "ON CONFLICT (retrieval_id, attribution_model, model_version) DO NOTHING RETURNING id",
         (retrieval_id, REPLAY_VERSION, Jsonb({"status": "running", "reasons": list(reasons)})),
     )

@@ -25,7 +25,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(Bash|Edit|Write|MultiEdit|mcp__.*__query-docs)$",
+        "matcher": "^(Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|mcp__.*__query-docs)$",
         "hooks": [
           {
             "type": "command",

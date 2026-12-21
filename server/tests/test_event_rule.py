@@ -356,20 +356,20 @@ def test_the_store_refuses_anchor_times_without_a_time_zone(hosted: Hosted) -> N
     assert "time zone" in response.text
 
 
-def test_ranking_still_reads_only_the_diff_check(
+def test_ranking_scores_the_event_rule_where_it_decided(
     db: psycopg.Connection, reporter: uuid.UUID
 ) -> None:
-    """The score moves to the event rule in its own change (MIT-941)."""
+    """A plus B (MIT-1024): the decided event rule, weighted by how much of the fix B found."""
     entry_id = factories.entry(db, reporter)
-    factories.outcome(db, entry_id, reporter)
-    before = outcome_samples(db)[entry_id]
+    factories.outcome(db, entry_id, reporter)  # B: used, tests passed, so helpful
+    assert [s.success for s in outcome_samples(db)[entry_id]] == [True]
     db.execute(
         "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
         "result, used_for_credit) SELECT id, 'event_rule', 'test', 'harmful', true "
         "FROM retrievals WHERE entry_id = %s",
         (entry_id,),
     )
-    assert outcome_samples(db)[entry_id] == before
+    assert [(s.success, s.use) for s in outcome_samples(db)[entry_id]] == [(False, 1.0)]
 
 
 def test_commons_report_shows_where_the_event_rule_and_used_disagree(

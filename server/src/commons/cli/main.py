@@ -30,7 +30,7 @@ from commons.domain.errors import (
     StoreUnavailableError,
 )
 from commons.domain.holdout import Comparison
-from commons.domain.injection import PUSH_PATHS, Cue, push_path
+from commons.domain.injection import HOLDOUT_RATE, PUSH_PATHS, Cue, push_path
 from commons.domain.keys import KEY_SCOPES, KeyInfo, KeyOptions, KeyScope, parse_duration
 from commons.domain.outcomes import DECISIVE_RESULTS
 from commons.domain.reporters import PRIVACY_DEFAULTS, PrivacyDefault, anonymous_id
@@ -77,6 +77,7 @@ from commons.service.identity import (
     configured_capture,
     configured_injection,
     configured_replay,
+    holdout_zero_ignored,
     hosted_server_or_none,
     init_reporter,
     save_server,
@@ -194,6 +195,11 @@ def _status(_args: argparse.Namespace) -> int:
         lines.append(
             f"holdout OFF for {unheld} push{'' if unheld == 1 else 'es'} in the last 30 days "
             "(injection.holdout_rate = 0): they can't show whether entries help"
+        )
+    if holdout_zero_ignored():
+        lines.append(
+            "injection.holdout_rate = 0 in your config is ignored: the holdout is never off, "
+            f"so it runs at {HOLDOUT_RATE:.0%}. Remove the setting to silence this."
         )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0

@@ -10,19 +10,19 @@ from commons.domain.outcomes import (
 )
 from commons.store.connection import Connection
 
-# Credited verdicts that say whether the entry worked (decision
-# 2026-12-19-MIT-957-layered-attribution): the entry was used and the check was decisive.
-# Only the diff check's: the score moves to the event rule in its own change (MIT-959).
+# Each retrieval's credited verdict, layered (credited_verdicts, 0063), where it says whether
+# the entry worked. Its weight is how much of the fix the diff check (B) found in the work,
+# 1 when B found none or didn't judge: the deciding layer saw the entry matter.
 _SAMPLES = """
-SELECT r.entry_id, v.result = 'helpful', v.diff_match,
-       v.evidence->>'outcome_source' = 'hook', rp.reliability,
+SELECT r.entry_id, v.result = 'helpful', coalesce(nullif(b.diff_match, 0), 1),
        extract(epoch FROM now() - v.created_at) / 86400
-FROM counted_attribution_verdicts v
+FROM credited_verdicts v
 JOIN counted_retrievals r ON r.id = v.retrieval_id
-JOIN reporters rp ON rp.id = r.reporter_id
 JOIN entries e ON e.id = r.entry_id
-WHERE e.status = 'approved' AND e.deleted_at IS NULL AND v.used_for_credit
-  AND v.attribution_model = %(use)s AND v.result = ANY(%(decisive)s::verdict_result[])
+LEFT JOIN counted_attribution_verdicts b
+    ON b.retrieval_id = v.retrieval_id AND b.attribution_model = %(use)s
+WHERE e.status = 'approved' AND e.deleted_at IS NULL
+  AND v.result = ANY(%(decisive)s::verdict_result[])
 """
 
 # The used rate is the share of known diff checks that found the fix in the work.
@@ -43,16 +43,8 @@ def outcome_samples(conn: Connection) -> dict[UUID, list[OutcomeSample]]:
     """Scoring evidence per approved entry."""
     samples: dict[UUID, list[OutcomeSample]] = defaultdict(list)
     rows = conn.execute(_SAMPLES, {"decisive": list(DECISIVE_RESULTS), "use": USE_MODEL}).fetchall()
-    for entry_id, success, use, observed, reliability, age_days in rows:
-        samples[entry_id].append(
-            OutcomeSample(
-                success=bool(success),
-                use=use,
-                observed=bool(observed),
-                reporter_reliability=reliability,
-                age_days=float(age_days),
-            )
-        )
+    for entry_id, success, use, age_days in rows:
+        samples[entry_id].append(OutcomeSample(bool(success), use, float(age_days)))
     return samples
 
 

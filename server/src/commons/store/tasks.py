@@ -43,3 +43,11 @@ def latest_task(conn: Connection, reporter_id: UUID) -> UUID | None:
         (reporter_id,),
     ).fetchone()
     return None if row is None else returned_id(row)
+
+
+def drop_to_entry(conn: Connection, task_id: UUID) -> None:
+    """Record a full_trace task as entry mode from now on; any other mode stays (MIT-1026)."""
+    conn.execute(
+        "UPDATE tasks SET privacy_mode = 'entry' WHERE id = %s AND privacy_mode = 'full_trace'",
+        (task_id,),
+    )

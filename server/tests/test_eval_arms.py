@@ -21,6 +21,7 @@ from tools.eval.scenarios import SCENARIOS
 
 import factories
 from commons.service import agent_text
+from commons.service.identity import EVAL_HOLDOUT_OFF
 from commons.store.models import model_id
 
 COMMONS_INIT: dict[str, Any] = {
@@ -100,6 +101,7 @@ def test_the_hooks_arm_has_the_hooks_but_no_server_no_tool_and_the_hooks_only_te
     )
     assert variant == agent_text.HOOKS_ONLY
     assert env[runner.VARIANT_KEY] == agent_text.HOOKS_ONLY  # what the hooks read
+    assert env[EVAL_HOLDOUT_OFF] == "1"  # a variant may turn the holdout off; nothing else may
     assert json.loads(settings.read_text(encoding="utf-8"))["hooks"]
     assert json.loads(mcp.read_text(encoding="utf-8")) == {"mcpServers": {}}
     assert not [tool for tool in runner.allowed_tools(variant, "hooks") if "mcp__" in tool]
