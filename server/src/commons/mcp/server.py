@@ -33,6 +33,7 @@ from commons.mcp.call_log import CallLog, log_calls_to_stdout
 from commons.mcp.errors import StructuredValidationErrors, structured_errors
 from commons.mcp.fork_proxy import run_fork_proxy
 from commons.service import agent_text, proposals, reports, reviews, telemetry
+from commons.service import capture as capture_service
 from commons.service import search as search_service
 from commons.service import status as status_service
 from commons.service.contributors import FEEDBACK_SETTING
@@ -115,6 +116,10 @@ def build_server(
         ] = None,
         docs_say: Annotated[str | None, Field(description=_PROPOSE["docs_say"])] = None,
     ) -> dict[str, Any]:
+        if capture and not hosted:  # a local fork's: what this machine observed wins (MIT-1044)
+            environment = capture_service.with_observed(
+                environment, capture_service.fork_observed()
+            )
         proposal = Proposal(
             symptom=symptom,
             environment=environment,
