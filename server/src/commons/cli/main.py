@@ -1137,7 +1137,9 @@ def _agent_review(args: argparse.Namespace) -> int:
 def _capture_arguments(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="capture_action", required=True)
     run = actions.add_parser(
-        "run", help="Fork a recovery's session here and let the copy decide whether to propose."
+        "run",
+        help="Fork a recovery's session here and let the copy decide whether to propose. "
+        "Only a recovery waiting for a fork runs: one that finished never restarts.",
     )
     run.add_argument("recovery_id", type=UUID)
     run.add_argument(
