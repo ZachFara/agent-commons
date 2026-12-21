@@ -87,9 +87,11 @@ an edit, the end of a turn). Each of these push paths is set in the `injection` 
 ```
 
 The paths are `failure`, `test_output`, `install`, `edit`, `prompt`, `session_index`, `stop`
-and `compaction`; all are on at `min_score` 0.3 except `prompt`, and `install` and `edit` at
-0.4: they fire before an install or build and before an edit to a file an entry names, when
-nothing has failed yet. Once a session has been shown
+and `compaction`. By default `failure`, `test_output`, `install`, `session_index` and `stop`
+are on at `min_score` 0.3, and `install` at 0.4; `edit`, `compaction` and `prompt` are off
+(turn one on with `"edit": {"enabled": true}`). `install` and `edit` fire before an install or
+build and before an edit to a file an entry names, when nothing has failed yet, so their
+`min_score` is 0.4. Once a session has been shown
 `session_token_budget` tokens of entries, nothing more is pushed. `risky` is `skip` (never push
 an entry the risk scanner flagged) or `warn` (push it only as a warning). A misspelt key is an
 error, not ignored. `holdout_rate` is the share of pushes withheld at random, so Commons can
@@ -226,11 +228,12 @@ changes, and it is never added without the flag.
 
 ## 6. Identity
 
-Ask the user two questions:
+By default `init` gives this install a random anonymous ID (`anon-` and 12 hex digits),
+never linked to the user, and running it again keeps that ID. Ask the user two questions:
 
-1. A pseudonym: a handle of 3-40 letters, digits, `-` or `_`. Not an email or real name.
-   Explain that contributions are pseudonymous, not anonymous: repo names, paths, and writing
-   style can identify people.
+1. Whether they want a pseudonym of their own instead: a handle of 3-40 letters, digits, `-`
+   or `_`, not an email or real name. Most users keep the anonymous ID. Explain that either
+   way repo names, paths and writing style can identify people.
 2. A default privacy mode:
    - `local`: nothing leaves this machine.
    - `entry` (recommended): structured entries and outcomes can be shared; no session traces.
@@ -239,8 +242,10 @@ Ask the user two questions:
 Then run, from `<path>` (with `COMMONS_DATABASE_URL` set if you used a custom port):
 
 ```
-uv run commons init --pseudonym <pseudonym> --privacy <mode>
+uv run commons init --privacy <mode>
 ```
+
+adding `--pseudonym <pseudonym>` only if they chose one.
 
 ## 7. Verify
 
@@ -310,8 +315,11 @@ machine with Docker and a DNS name pointing at it (ports 80 and 443 open).
    They paste it into Claude Code (or a terminal) and are set up.
 
    ```
-   docker compose -f db/compose.hosted.yml --env-file db/.env exec server commons admin invite <pseudonym> --server https://<domain>
+   docker compose -f db/compose.hosted.yml --env-file db/.env exec server commons admin invite [<pseudonym>] --server https://<domain>
    ```
+
+   Leave out the pseudonym to give them a random anonymous ID (`anon-...`), shown in the
+   output; their key is their identity either way.
 
    An invite revokes that person's older keys. For more keys and their lifecycle (decision
    0032), use `commons admin key create <pseudonym> --scope agent|review|admin [--label laptop]

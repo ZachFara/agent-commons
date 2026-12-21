@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 
 import factories
 from commons.domain.commands import MAX_KEY_LENGTH, PlannedInstall, planned_install
-from commons.domain.injection import Cue, InjectionConfig
+from commons.domain.injection import Cue, InjectionConfig, injection_config
 from commons.domain.search import SearchHit
 from commons.service import hook_client, injection
 from commons.store.connection import Connection
@@ -165,6 +165,9 @@ class Session:
 def session(database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session:
     env = HookEnv(database_url, tmp_path, monkeypatch)
     env.init()
+    config = json.loads(env.config_path.read_text(encoding="utf-8"))
+    config["injection"]["edit"] = {"enabled": True}  # off by default (note section 14)
+    env.config_path.write_text(json.dumps(config), encoding="utf-8")
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     project = tmp_path / "repo"
     project.mkdir()
@@ -265,7 +268,7 @@ def test_a_very_long_edit_path_sends_a_bounded_number_of_suffixes(
     monkeypatch.setattr(injection, "anchored_hits", spy)
     path = "a/" * 10_000 + f"server/{name}"
 
-    config = InjectionConfig(holdout_rate=0.0)  # the holdout is tested elsewhere
+    config = injection_config({"holdout_rate": 0, "edit": {"enabled": True}})
     shown = injection.decide_injection(db, uuid.uuid4(), Cue("edit", path), config)
 
     assert shown is not None
@@ -313,4 +316,4 @@ def test_install_and_edit_push_less_readily_than_a_failure() -> None:
     assert paths["install"].min_score > paths["failure"].min_score
     assert paths["edit"].min_score > paths["failure"].min_score
     assert paths["install"].enabled
-    assert paths["edit"].enabled
+    assert not paths["edit"].enabled  # on only when the config turns it on

@@ -312,6 +312,7 @@ def command_keys(session: Session) -> list[tuple[str, uuid.UUID]]:
 
 
 def test_compaction_reinjects_only_entries_whose_check_still_fails(session: Session) -> None:
+    session.configure({"compaction": {"enabled": True}})  # off by default (note section 14)
     session.start()
     still, fixed, unchecked = unique("compactcheck"), unique("compactcheck"), unique("compactcheck")
     still_id = session.entry(symptom=still)
