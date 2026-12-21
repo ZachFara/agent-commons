@@ -21,7 +21,12 @@ from commons.domain.search import SearchRequest
 from commons.domain.usage import UseObservation
 from commons.service import holdout, injection, search
 from commons.service.hooks import finish_turn
-from commons.service.identity import EVAL_HOLDOUT_OFF, acting_as, configured_injection
+from commons.service.identity import (
+    EVAL_HOLDOUT_OFF,
+    acting_as,
+    configured_injection,
+    holdout_zero_ignored,
+)
 from commons.store import contributors, decay, insights, trust
 from commons.store.connection import Connection
 from commons.store.models import model_id
@@ -54,9 +59,11 @@ def test_the_holdout_is_on_by_default_and_never_off_outside_eval() -> None:
     assert injection_config(None).holdout_rate == 0.15
     for allowed in (0.1, 0.15, 0.2):
         assert injection_config({"holdout_rate": allowed}).holdout_rate == allowed
-    for refused in (0, 0.0, 0.05, 0.25, 1, -0.1, True, "0.15", None):
+    for refused in (0.05, 0.25, 1, -0.1, True, False, "0.15", None):
         with pytest.raises(InvalidInputError, match="holdout_rate"):
             injection_config({"holdout_rate": refused})
+    for legacy_off in (0, 0.0):  # INSTALL.md once offered 0: it runs at the default instead
+        assert injection_config({"holdout_rate": legacy_off}).holdout_rate == 0.15
     assert injection_config({"holdout_rate": 0}, holdout_off=True).holdout_rate == 0
     with pytest.raises(InvalidInputError, match="holdout_rate"):
         injection_config({"holdout_rate": 0.05}, holdout_off=True)
@@ -69,10 +76,11 @@ def test_only_an_eval_or_test_session_may_turn_the_holdout_off_in_its_config(
     config.write_text(json.dumps({"injection": {"holdout_rate": 0}}), encoding="utf-8")
     monkeypatch.setenv("COMMONS_CONFIG", str(config))
     monkeypatch.delenv(EVAL_HOLDOUT_OFF, raising=False)
-    with pytest.raises(InvalidInputError, match="never off"):
-        configured_injection()
+    assert configured_injection().holdout_rate == 0.15
+    assert holdout_zero_ignored()
     monkeypatch.setenv(EVAL_HOLDOUT_OFF, "1")
     assert configured_injection().holdout_rate == 0
+    assert not holdout_zero_ignored()
 
 
 def test_the_draw_is_deterministic_and_withholds_about_the_rate() -> None:

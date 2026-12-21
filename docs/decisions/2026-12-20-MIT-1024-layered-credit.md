@@ -26,14 +26,17 @@ Decision (migration 0063):
      Replay runs on its sample: disputed, high-impact and possibly poisoned retrievals.
    - H turns a credit: when the result so far is helpful or harmful, a decided survival
      verdict replaces it (landed: helpful; reverted: harmful). It never credits a retrieval
-     the layers below left ignored or unknown.
+     the layers below left ignored or unknown. The hook client posts it, so (security review)
+     it never overrides a decided replay, which the server runs; it never counts on a
+     retrieval by the entry's own author; and a stored survival verdict is write-once.
 4. Ranking scores each retrieval's credited verdict where it is helpful or harmful, weighted by
    the diff check's diff_match (1 when B found none or didn't judge: the deciding layer saw
    the entry matter) and age. No source or reliability weight is left: nothing credited rests
    on a self-report.
-5. `injection.holdout_rate` is 0.10 to 0.20. 0 is accepted only when `COMMONS_EVAL_HOLDOUT_OFF`
-   is `1`, which the eval runner and the test helpers set. A hosted server parses a client's 0
-   and raises it to its own rate (`stricter`), as before.
+5. `injection.holdout_rate` is 0.10 to 0.20. 0 turns it off only when `COMMONS_EVAL_HOLDOUT_OFF`
+   is `1`, which the eval runner and the test helpers set. Elsewhere a 0 (INSTALL.md once
+   offered it) runs at the default 0.15 and `commons status` warns, so an old install keeps its
+   pushes. A hosted server parses a client's 0 and raises it to its own rate (`stricter`).
 
 Consequences:
 - Entries whose only evidence was agent-reported outcomes fall back to the 0.5 prior.

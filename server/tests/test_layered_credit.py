@@ -16,6 +16,7 @@ from commons.service.ranking import rank
 from commons.store import decay
 from commons.store.outcomes import save_survival
 from commons.store.replays import finish_replay, start_replay
+from commons.store.reporters import upsert_reporter
 
 LANDED = SurvivalVerdict(landed=True, reverted=False, survived_days=15)
 REVERTED = SurvivalVerdict(landed=True, reverted=True, survived_days=2)
@@ -23,10 +24,18 @@ NOT_LANDED = SurvivalVerdict(landed=False, reverted=False, survived_days=None)
 
 
 def retrieval(
-    db: psycopg.Connection, reporter: uuid.UUID, outcome: str = "tests_passed"
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    outcome: str = "tests_passed",
+    *,
+    author: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    """A retrieval of a new entry whose hook-observed outcome the diff check judged."""
-    outcome_id = factories.outcome(db, factories.entry(db, reporter), reporter, outcome)
+    """A retrieval by `reporter` of a new entry whose hook-observed outcome the diff check judged.
+
+    The entry is written by `author`, by default someone other than `reporter`.
+    """
+    author = author or upsert_reporter(db, f"author-{uuid.uuid4().hex[:8]}", "entry")
+    outcome_id = factories.outcome(db, factories.entry(db, author), reporter, outcome)
     row = db.execute("SELECT retrieval_id FROM outcomes WHERE id = %s", (outcome_id,)).fetchone()
     assert row
     retrieval_id: uuid.UUID = row[0]
@@ -148,6 +157,35 @@ def test_survival_never_credits_what_the_layers_below_left_without_a_credit(
     assert credited(db, ignored) == ("diff_check", "ignored")
     assert credited(db, unknown) == ("diff_check", "unknown")
     assert credited(db, settled) == ("replay", "ignored")
+
+
+@pytest.mark.parametrize("result", ["helpful", "harmful"])
+@pytest.mark.parametrize("survival", [LANDED, REVERTED])
+def test_survival_never_overrides_a_decided_replay(
+    db: psycopg.Connection, reporter: uuid.UUID, result: VerdictResult, survival: SurvivalVerdict
+) -> None:
+    # The client posts survival; the server runs the replay, so the replay settles it.
+    retrieval_id = retrieval(db, reporter)
+    replay(db, retrieval_id, result)
+    save_survival(db, retrieval_id, survival)
+    assert credited(db, retrieval_id) == ("replay", result)
+
+
+def test_a_stored_survival_verdict_cannot_be_posted_over(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    retrieval_id = retrieval(db, reporter)
+    save_survival(db, retrieval_id, REVERTED)
+    save_survival(db, retrieval_id, LANDED)
+    assert credited(db, retrieval_id) == ("survival", "harmful")
+
+
+def test_survival_on_the_authors_own_retrieval_earns_no_credit(
+    db: psycopg.Connection, reporter: uuid.UUID
+) -> None:
+    own = retrieval(db, reporter, "tests_failed", author=reporter)
+    save_survival(db, own, LANDED)
+    assert credited(db, own) == ("diff_check", "harmful")
 
 
 def test_retirement_never_reads_an_outcome_only_the_agent_reported(

@@ -73,7 +73,9 @@ WHERE attribution_model IN ('survival', 'replay') AND NOT used_for_credit;
 --     high-impact and possibly poisoned retrievals.
 --   H later upgrades or downgrades a credit: when the result so far is helpful or harmful, a
 --     decided survival verdict replaces it (landed: helpful; reverted: harmful). It never
---     credits a retrieval the layers below left ignored or unknown.
+--     credits a retrieval the layers below left ignored or unknown. The client posts it, so it
+--     never overrides a decided replay (D is the server's own), and it never counts on a
+--     retrieval by the entry's own author, who could otherwise post "landed" for credit.
 CREATE OR REPLACE VIEW credited_verdicts AS
     WITH settled AS (
         SELECT DISTINCT ON (v.retrieval_id) v.*
@@ -93,7 +95,10 @@ CREATE OR REPLACE VIEW credited_verdicts AS
         UNION ALL
         SELECT h.* FROM counted_attribution_verdicts h
         JOIN settled s ON s.retrieval_id = h.retrieval_id
+        JOIN retrievals r ON r.id = h.retrieval_id
+        JOIN entries e ON e.id = r.entry_id
         WHERE h.attribution_model = 'survival' AND h.used_for_credit
             AND h.result IN ('helpful', 'harmful') AND s.result IN ('helpful', 'harmful')
+            AND s.attribution_model <> 'replay' AND r.reporter_id <> e.created_by
     ) c
     ORDER BY c.retrieval_id, (c.attribution_model = 'survival') DESC, c.created_at DESC;

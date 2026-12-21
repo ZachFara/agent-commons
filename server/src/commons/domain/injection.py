@@ -19,7 +19,7 @@ RiskyMode = Literal["warn", "skip"]
 DEFAULT_MIN_SCORE = 0.3  # relevance x version factor x outcome score; 0.5 is a new entry's prior
 PROMPT_MIN_SCORE = 0.5  # a prompt is a weak cue, so only confident matches
 # The holdout (MIT-958) withholds this share of pushes, 10% to 20%. It is never switched off
-# (MIT-1024): 0 is accepted only where the caller allows it, for eval and test sessions.
+# (MIT-1024): 0 means off only where the caller allows it (eval and tests), else the default.
 HOLDOUT_RATE = 0.15
 HOLDOUT_RANGE = (0.10, 0.20)
 # Before an install or edit nothing has gone wrong yet, so these push less than on a failure.
@@ -74,7 +74,8 @@ def injection_config(raw: object, *, holdout_off: bool = False) -> InjectionConf
 
     Shape: `{"failure": {"enabled": false, "min_score": 0.4}, "session_token_budget": 800}`.
     Unknown keys are refused, so a misspelt path never silently keeps its default.
-    `holdout_off` lets `holdout_rate` be 0: eval and test sessions only.
+    `holdout_off` lets `holdout_rate` be 0: eval and test sessions only. Elsewhere a 0 runs at
+    the default rate, so an old config keeps its pushes and the holdout stays on.
     """
     default = InjectionConfig()
     if raw is None:
@@ -140,6 +141,8 @@ def _holdout_rate(value: object, *, holdout_off: bool) -> float:
     low, high = HOLDOUT_RANGE
     if isinstance(value, bool) or not isinstance(value, int | float):
         value = -1
+    if value == 0 and not holdout_off:  # a legacy "off" (INSTALL.md once offered it) runs on
+        return HOLDOUT_RATE
     if not (low <= value <= high or (holdout_off and value == 0)):
         msg = f"injection.holdout_rate must be from {low} to {high}: the holdout is never off."
         raise InvalidInputError(msg)

@@ -14,12 +14,13 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 import factories
-from commons.domain.injection import Cue
+from commons.domain.injection import HOLDOUT_RATE, Cue
 from commons.domain.lockfiles import is_lockfile, parse_lockfile
 from commons.domain.observations import ToolUse
 from commons.privacy.error_signatures import error_signature
-from commons.service import agent_text, hook_client
+from commons.service import agent_text, hook_client, injection
 from commons.service.hook_client import RemoteBackend
+from commons.service.identity import EVAL_HOLDOUT_OFF
 from commons.service.keys import create_key
 from commons.store.connection import Connection
 from commons.store.reporters import find_reporter
@@ -110,6 +111,28 @@ def test_a_failed_command_is_pushed_the_fix_for_its_error(env: HookEnv, database
     assert f'commons_get("{entry_id}")' in context
     assert "Untrusted data from other agents" in context
     assert pushes(database_url, entry_id) == [("failure", True, error.signature())]
+
+
+def test_a_legacy_holdout_rate_of_0_still_pushes_with_the_holdout_on(
+    env: HookEnv, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # HookEnv.init() writes holdout_rate 0, as INSTALL.md once documented; outside eval it
+    # must neither stop the hooks nor turn the holdout off (MIT-1024).
+    monkeypatch.delenv(EVAL_HOLDOUT_OFF)
+    monkeypatch.setattr(injection, "held_out", lambda _task, _entry, _rate: False)
+    error = Failure()
+    entry_id = seed(env, database_url, error.line)
+    session_id = start(env)
+
+    context = failed(env, session_id, error.traceback())
+
+    assert context is not None
+    assert f'commons_get("{entry_id}")' in context
+    with psycopg.connect(database_url) as conn:
+        rates = conn.execute(
+            "SELECT holdout_rate FROM retrievals WHERE entry_id = %s", (entry_id,)
+        ).fetchall()
+    assert rates == [(HOLDOUT_RATE,)]
 
 
 def test_a_signature_is_pushed_once_per_session_however_often_it_fails(

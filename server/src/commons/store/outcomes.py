@@ -100,14 +100,15 @@ def set_used(conn: Connection, retrieval_id: UUID, used: Usage | None) -> None:
 
 
 def save_survival(conn: Connection, retrieval_id: UUID, verdict: SurvivalVerdict) -> None:
-    """Write the retrieval's survival verdict (model H): credited, it can turn a credit (0063)."""
+    """Write the retrieval's survival verdict (model H): credited, it can turn a credit (0063).
+
+    Write-once: the client posts it, so a stored, credited verdict is never re-posted over.
+    """
     conn.execute(
         "INSERT INTO attribution_verdicts (retrieval_id, attribution_model, model_version, "
         "result, survived_days, used_for_credit, evidence) "
         "VALUES (%s, 'survival', %s, %s, %s, true, %s) "
-        "ON CONFLICT (retrieval_id, attribution_model, model_version) DO UPDATE SET "
-        "result = EXCLUDED.result, survived_days = EXCLUDED.survived_days, "
-        "evidence = EXCLUDED.evidence",
+        "ON CONFLICT (retrieval_id, attribution_model, model_version) DO NOTHING",
         (
             retrieval_id,
             SURVIVAL_VERSION,
