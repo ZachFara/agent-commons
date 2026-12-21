@@ -16,6 +16,7 @@
     <dt>cause</dt><dd>{{ e.cause }}</dd>
     <dt>fix</dt><dd>{{ e.fix }}</dd>
     {% if e.repro %}<dt>repro</dt><dd class="mono">{{ e.repro }}</dd>{% endif %}
+    {% if e.docs_say %}<dt>docs say</dt><dd>{{ e.docs_say }} <span class="badge warn">correction</span></dd>{% endif %}
     <dt>environment</dt><dd class="mono">{{ e.environment | tojson }}</dd>
     <dt>domains</dt><dd>{{ e.domains | join(", ") }}</dd>
     <dt>redacted</dt><dd>{% for f in e.redaction_report.findings %}<span class="badge warn">{{ f.count }} {{ f.kind | replace("_", " ") }} in {{ f.field }}</span> {% else %}{{ "nothing" if e.redaction_report.scanned else "not scanned (proposed before secret scanning)" }}{% endfor %}</dd>

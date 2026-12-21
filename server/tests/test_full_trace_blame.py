@@ -126,6 +126,20 @@ def test_a_tracked_file_whose_blame_fails_is_others_code(
     assert not others_code(repo / "new.py")
 
 
+def test_a_wrongly_cased_name_of_a_tracked_file_is_others_code(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a case-insensitive disk `MINE.py` opens the tracked `mine.py`: never "untracked"."""
+
+    def failing(file: Path, _env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+        return subprocess.CompletedProcess(["git", "blame", file.name], 128, "", "fatal")
+
+    monkeypatch.setattr(hook_client, "_blame", failing)
+    assert others_code(repo / "MINE.py")
+    (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
+    assert not others_code(repo / "new.py")
+
+
 def test_a_repo_whose_top_level_another_user_owns_is_others_code(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

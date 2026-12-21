@@ -865,7 +865,10 @@ def _blamed_on_others(file: Path, top: Path) -> bool:
     except subprocess.TimeoutExpired:
         return True
     if blame is None:  # not in HEAD, git failed, or git declined: only "untracked" clears it
-        return survival.run_git(top, lambda env: _list_file(file, env)) != ""
+        named = _as_listed(file)
+        return (
+            survival.run_git(top, lambda env: _list_file(named, env)) or ""
+        ).strip() != named.name
     user = survival.run_git(
         top,
         lambda env: subprocess.run(
@@ -904,13 +907,37 @@ def _blame(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]
     )
 
 
+def _as_listed(file: Path) -> Path:
+    """Name the file the way its folder lists it: on a case-insensitive disk `A.py` is `a.py`.
+
+    Git matches the name it is given, so a wrongly cased name of a tracked file would look
+    untracked; the folder's own spelling of the same file closes that gap.
+    """
+    try:
+        entries = list(file.parent.iterdir())
+    except OSError:
+        return file
+    folded = file.name.casefold()
+    for entry in entries:
+        try:
+            if entry.name.casefold() == folded and entry.samefile(file):
+                return entry
+        except OSError:  # gone, or the asked-for name doesn't exist (a case-sensitive disk)
+            continue
+    return file
+
+
 def _list_file(file: Path, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
-    """Run `git ls-files` on the file alone: empty output means untracked (MIT-1038)."""
+    """List the file only if git calls it untracked (MIT-1038): naming it is the only pass.
+
+    `--others` names it only when it is not tracked; any other answer (tracked, an error, a
+    name git doesn't match) fails closed.
+    """
     return subprocess.run(
         [
             "/bin/sh",
             "-c",
-            'exec git --literal-pathspecs ls-files -- "$COMMONS_BLAME_FILE"',
+            'exec git --literal-pathspecs ls-files --others -- "$COMMONS_BLAME_FILE"',
         ],
         cwd=file.parent,
         env={**env, "COMMONS_BLAME_FILE": file.name},
