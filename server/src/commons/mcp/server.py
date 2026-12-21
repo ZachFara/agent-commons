@@ -3,7 +3,7 @@
 A working agent gets `commons_search` and `commons_get` only (the note's section 14, MIT-1023):
 hooks push entries and the capture fork writes them. The fork's server (`--capture`, or
 `/capture/mcp` hosted) adds `propose` and `report`. Review and statistics are the owner's, on
-the dashboard and the CLI, never an agent's tools.
+the dashboard and the CLI; only agent-driven eval variants still serve the old tool set.
 """
 
 import argparse
@@ -22,14 +22,18 @@ from fastmcp.utilities.json_schema import dereference_refs
 from pydantic import BaseModel, Field
 
 from commons.domain.entries import Proposal
+from commons.domain.models import model_name
 from commons.domain.outcomes import Applied, OutcomeKind, Report
 from commons.domain.prompts import PromptVersion, prompt_version
+from commons.domain.reviews import PendingEntry, ReviewRequest
 from commons.domain.search import MAX_LIMIT, SearchRequest
-from commons.mcp.auth import ApiKeyVerifier, calling_reporter
+from commons.domain.status import StoreStatus
+from commons.mcp.auth import ApiKeyVerifier, calling_reporter, require_review_scope
 from commons.mcp.call_log import CallLog, log_calls_to_stdout
 from commons.mcp.errors import StructuredValidationErrors, structured_errors
-from commons.service import agent_text, proposals, reports, telemetry
+from commons.service import agent_text, proposals, reports, reviews, telemetry
 from commons.service import search as search_service
+from commons.service import status as status_service
 from commons.service.contributors import FEEDBACK_SETTING
 from commons.service.identity import serving_hosted
 from commons.store.connection import Connection, connect
@@ -212,7 +216,9 @@ def build_server(
 
     get = _commons_get(connection, lambda: version)
     names = agent_text.tool_names(shown, capture=capture)
-    tools = _tools(shown, names, propose, capture_search if capture else search, report, get)
+    searcher = capture_search if capture else search
+    others = (*_owner_tools(connection), get)
+    tools = _tools(shown, names, propose, searcher, report, *others)
     # `/commons:record` asks for propose and report, so only agent-driven variants offer it.
     prompts = _prompts() if shown.agent_driven and not capture else []
     version = _prompt_version(
@@ -255,13 +261,57 @@ def _commons_get(
     return commons_get
 
 
+def _owner_tools(connection: ConnectionFactory) -> tuple[Callable[..., dict[str, Any]], ...]:
+    """Build `approve`, `reject`, `pending` and `status`: served to agent-driven variants only."""
+
+    def approve(
+        *,
+        entry_id: EntryIdArg,
+        reason: Annotated[str | None, Field(description="Optional note on why.")] = None,
+    ) -> dict[str, Any]:
+        """Provisionally approve an entry. Recorded as an agent review; a human confirms later."""
+        request = ReviewRequest(
+            entry_id=entry_id, decision="approve", reason=reason, source="agent"
+        )
+        with structured_errors(), calling_reporter(), connection() as conn:
+            require_review_scope()
+            result = reviews.review(conn, request)
+        return _review_json(entry_id, result)
+
+    def reject(
+        *,
+        entry_id: EntryIdArg,
+        reason: Annotated[str, Field(description="Why the entry is wrong or not useful.")],
+    ) -> dict[str, Any]:
+        """Provisionally reject an entry. Recorded as an agent review; a human confirms later."""
+        request = ReviewRequest(entry_id=entry_id, decision="reject", reason=reason, source="agent")
+        with structured_errors(), calling_reporter(), connection() as conn:
+            require_review_scope()
+            result = reviews.review(conn, request)
+        return _review_json(entry_id, result)
+
+    def pending() -> dict[str, Any]:
+        """List entries no human has reviewed yet, oldest first."""
+        with structured_errors(), calling_reporter(), connection() as conn:
+            entries = reviews.pending(conn)
+        return {"note": UNTRUSTED_NOTE, "data": [_pending_json(entry) for entry in entries]}
+
+    def status() -> dict[str, Any]:
+        """Store statistics: entries by status, 30-day activity, top entries by success rate."""
+        with structured_errors(), calling_reporter(), connection() as conn:
+            result = status_service.status(conn)
+        return _status_json(result)
+
+    return approve, reject, pending, status
+
+
 def _tools(
     shown: agent_text.Variant,
     names: tuple[str, ...],
     propose: Callable[..., Any],
     search: Callable[..., Any],
     report: Callable[..., Any],
-    get: Callable[..., Any],
+    *others: Callable[..., Any],
 ) -> list[Tool]:
     """Return the tools named in `names`, in serving order, as the variant names them."""
     tools = [
@@ -276,7 +326,7 @@ def _tools(
             shown,
         ),
         Tool.from_function(report, description=shown.report),
-        Tool.from_function(get),
+        *(Tool.from_function(tool) for tool in others),
     ]
     return [tool for tool in tools if tool.name in names]
 
@@ -365,6 +415,66 @@ def _described(tool: Tool, role: str, shown: agent_text.Variant) -> Tool:
         for name, schema in tool.parameters["properties"].items()
     }
     return tool.model_copy(update={"parameters": {**tool.parameters, "properties": properties}})
+
+
+DECAYING_LISTED = 20
+
+
+def _status_json(result: StoreStatus) -> dict[str, Any]:
+    return {
+        "entries_by_status": result.entries_by_status,
+        "awaiting_human_review": result.awaiting_human_review,
+        "last_30_days": {
+            "retrievals": result.retrievals_30d,
+            "tasks": result.tasks_30d,
+            "outcomes": result.outcomes_30d,
+        },
+        "top_entries": [
+            {
+                "entry_id": str(top.entry_id),
+                "symptom": top.symptom,
+                "success_rate": top.success_rate(),
+                "used_outcomes": top.used_outcomes,
+            }
+            for top in result.top_entries
+        ],
+        "decaying": result.decay_counts(),
+        # Stale first; the counts above cover the rest, `commons report` lists every one.
+        # Model names are reporter text outside `data`: re-checked for rows stored before MIT-987.
+        "decaying_entries": [
+            {
+                "entry_id": str(flag.entry_id),
+                "kind": flag.kind,
+                "model": flag.model and model_name(flag.model),
+            }
+            for flag in result.decaying[:DECAYING_LISTED]
+        ],
+    }
+
+
+def _review_json(entry_id: uuid.UUID, result: reviews.ReviewResult) -> dict[str, Any]:
+    return {
+        "entry_id": str(entry_id),
+        "status": result.status,
+        "human_reviewed": result.human_reviewed,
+    }
+
+
+def _pending_json(entry: PendingEntry) -> dict[str, Any]:
+    return {
+        "entry_id": str(entry.entry_id),
+        "created_at": entry.created_at.isoformat(),
+        "status": entry.status,
+        "symptom": entry.symptom,
+        "environment": entry.environment,
+        "cause": entry.cause,
+        "fix": entry.fix,
+        "repro": entry.repro,
+        "domains": entry.domains,
+        "proposed_by_model": entry.proposed_by_model,
+        "agent_reviews": entry.agent_reviews,
+        "redaction_report": entry.redaction_report,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> None:

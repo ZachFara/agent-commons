@@ -48,6 +48,13 @@ def test_a_baseline_session_is_allowed_only_the_two_agent_tools() -> None:
     assert commons == ["mcp__commons__commons_search", "mcp__commons__commons_get"]
 
 
+def test_an_agent_driven_session_is_allowed_what_it_was_before() -> None:
+    """MIT-1023 left agent-driven runs as they were, so their eval results reproduce."""
+    commons = [tool for tool in allowed_tools("agent-driven") if tool.startswith("mcp__")]
+    old = ["search", "propose", "report", "approve", "reject", "pending", "status"]
+    assert commons == [f"mcp__commons__{name}" for name in old]
+
+
 def test_named_configs_are_repeated_as_given_and_checked_first() -> None:
     named = ["w-a0b2c2d1e0f1g1h0n0", "w-a0b0c2d0e0f0g0h0n0"]
     assert plan_configs(named, 16, seed=1) == named

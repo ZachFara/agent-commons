@@ -26,9 +26,6 @@ INSTRUCTIONS_LIMIT = 1500
 # (code.claude.com/docs/en/hooks.md); ours stay far below.
 HOOK_LIMIT = 1000
 OTHER_WORDS = {"uuidgen"}
-# `approve` and `reject` left every server (MIT-1023); only the agent-driven instructions, kept
-# as they were for the eval, still say not to call them.
-GONE_TOOLS = {"approve", "reject"}
 
 
 def served(variant: str = "baseline", *, capture: bool = False) -> tuple[str, list[mt.Tool]]:
@@ -69,8 +66,7 @@ def test_text_names_only_real_tools_arguments_and_values(variant: str, *, captur
     for tool in tools:
         named |= set(re.findall(r"`([a-z_]+)`", tool.description or ""))
     assert named
-    gone = GONE_TOOLS if agent_text.resolve(variant).agent_driven else set()
-    assert named - vocabulary(tools) - OTHER_WORDS - gone == set()
+    assert named - vocabulary(tools) - OTHER_WORDS == set()
 
 
 def test_the_shipped_instructions_state_facts_and_give_no_orders() -> None:
@@ -245,8 +241,10 @@ def test_a_working_agent_gets_commons_search_and_commons_get_and_needs_no_task_i
 
 
 def test_propose_and_report_are_the_capture_forks_and_agent_driven_variants() -> None:
+    """Agent-driven variants keep every tool they had before MIT-1023, so evals reproduce."""
     _text, driven = served(agent_text.AGENT_DRIVEN)
-    assert [tool.name for tool in driven] == ["propose", "search", "report", "commons_get"]
+    old = ["propose", "search", "report", "approve", "reject", "pending", "status", "commons_get"]
+    assert [tool.name for tool in driven] == old
 
     async def capture_tools() -> list[str]:
         async with Client(build_server(capture=True)) as client:

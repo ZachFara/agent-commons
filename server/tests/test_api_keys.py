@@ -20,7 +20,7 @@ from commons.cli.main import main
 from commons.domain.errors import InvalidInputError, NotFoundError
 from commons.domain.keys import KeyOptions, KeyScope, parse_duration
 from commons.hosted.app import build_hosted_app
-from commons.service import keys, purges, trust
+from commons.service import agent_text, keys, purges, trust
 from commons.service.identity import acting_as
 from commons.store.connection import Connection
 from commons.store.reporters import find_reporter
@@ -29,13 +29,19 @@ ORIGIN = "https://commons.example"
 MCP_LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
 
-@pytest.fixture
-def app(db: psycopg.Connection) -> Starlette:
+def hosted(db: psycopg.Connection) -> Starlette:
+    """Build the hosted app on `db`, under the variant the environment names now."""
+
     @contextmanager
     def test_connection() -> Iterator[Connection]:
         yield db
 
     return build_hosted_app(test_connection)
+
+
+@pytest.fixture
+def app(db: psycopg.Connection) -> Starlette:
+    return hosted(db)
 
 
 def mcp(app: Starlette, key: str) -> tuple[int, str]:
@@ -144,6 +150,42 @@ def test_no_key_reviews_over_mcp(
 
     assert f"Unknown tool: '{tool}'" in text
     assert entry_status(db, held) == "pending"
+
+
+@pytest.mark.parametrize("tool", ["approve", "reject"])
+def test_agent_driven_agent_keys_cannot_review_entries(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """0032 still holds where review tools are served: an agent key can't approve its own entry."""
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+    key = new_key(db, f"scope-noreview-driven-{tool}", "agent")
+    owner = db.execute(
+        "INSERT INTO reporters (pseudonym) VALUES (%s) RETURNING id", (uuid.uuid4().hex[:10],)
+    ).fetchone()
+    assert owner
+    held = factories.entry(db, owner[0], status="pending")
+
+    text = call_tool(hosted(db), key, tool, {"entry_id": str(held), "reason": "looks fine"})
+
+    assert "forbidden" in text
+    assert "review" in text
+    assert entry_status(db, held) == "pending"
+
+
+def test_agent_driven_admin_keys_can_still_review_over_mcp(
+    db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COMMONS_INSTRUCTIONS_VARIANT", agent_text.AGENT_DRIVEN)
+    key = new_key(db, "scope-admin-review-driven", "admin")
+    owner = db.execute(
+        "INSERT INTO reporters (pseudonym) VALUES (%s) RETURNING id", (uuid.uuid4().hex[:10],)
+    ).fetchone()
+    assert owner
+    held = factories.entry(db, owner[0], status="pending")
+
+    call_tool(hosted(db), key, "approve", {"entry_id": str(held)})
+
+    assert entry_status(db, held) == "approved"
 
 
 def test_admin_keys_do_everything(app: Starlette, db: psycopg.Connection) -> None:

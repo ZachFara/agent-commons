@@ -665,12 +665,15 @@ VARIANTS[HOOKS_ONLY] = replace(VARIANTS[AGENT_DRIVEN], start_line=None, tools=Fa
 def tool_names(shown: Variant, *, capture: bool = False) -> tuple[str, ...]:
     """Name the MCP tools served under `shown` (MIT-1023, the note's section 14).
 
-    A working agent gets search and `commons_get` only: hooks push, the capture fork writes.
-    `propose` and `report` go to the capture fork's server, and to agent-driven variants, which
-    keep the design before the note for the eval, less `approve`, `reject`, `pending`, `status`.
+    A working agent gets search and `commons_get` only: hooks push, the capture fork writes, so
+    the fork's server adds `propose` and `report`. Agent-driven variants keep the full tool set
+    from before the note, so their eval results stay reproducible.
     """
+    if shown.agent_driven:
+        old = ("approve", "reject", "pending", "status")
+        return (shown.search_name, shown.propose_name, "report", *old, GET_NAME)
     tools = (shown.search_name, GET_NAME)
-    return (*tools, shown.propose_name, "report") if capture or shown.agent_driven else tools
+    return (*tools, shown.propose_name, "report") if capture else tools
 
 
 def _variant_name() -> str:
