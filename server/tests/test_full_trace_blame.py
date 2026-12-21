@@ -68,6 +68,14 @@ def test_untracked_files_and_files_outside_a_repo_are_not_others_code(
     assert not others_code(tmp_path / "gone" / "missing.py")
 
 
+def test_a_file_in_a_partial_clone_is_others_code(repo: Path) -> None:
+    """Git won't blame in a partial clone, so nothing clears the file: a colleague's may hide."""
+    repos.run(["git", "config", "remote.origin.promisor", "true"], repo)
+    (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
+    assert others_code(repo / "mine.py")
+    assert others_code(repo / "new.py")
+
+
 def test_a_blame_that_runs_out_of_time_counts_as_others_code(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -136,6 +144,34 @@ def test_reading_others_code_drops_a_full_trace_session_to_entry(env: HookEnv, r
 def test_editing_others_code_drops_a_full_trace_session_to_entry(env: HookEnv, repo: Path) -> None:
     session_id, task_id = started(env)
     env.run("post-tool-use", edit(session_id, repo / "shared.py"))
+    assert task_mode(env.database_url, task_id) == "entry"
+
+
+def test_a_grep_of_others_code_drops_a_full_trace_session_to_entry(
+    env: HookEnv, repo: Path
+) -> None:
+    """Grep shows lines of the file it searches; a folder's paths are not checked."""
+    session_id, task_id = started(env)
+    grep = {**read(session_id, repo), "tool_name": "Grep"}
+    grep["tool_input"] = {"pattern": "b", "path": str(repo)}
+    env.run("post-tool-use", grep)
+    assert task_mode(env.database_url, task_id) == "full_trace"
+
+    grep["tool_input"] = {"pattern": "b", "path": str(repo / "shared.py")}
+    env.run("post-tool-use", grep)
+    assert task_mode(env.database_url, task_id) == "entry"
+
+
+def test_a_notebook_edit_of_others_code_drops_a_full_trace_session_to_entry(
+    env: HookEnv, repo: Path
+) -> None:
+    session_id, task_id = started(env)
+    notebook = {
+        **read(session_id, repo),
+        "tool_name": "NotebookEdit",
+        "tool_input": {"notebook_path": str(repo / "shared.py"), "new_source": "x = 1"},
+    }
+    env.run("post-tool-use", notebook)
     assert task_mode(env.database_url, task_id) == "entry"
 
 

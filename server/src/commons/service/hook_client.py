@@ -14,7 +14,6 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
@@ -665,7 +664,9 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
     not spooled: its library and redacted query go to the backend, which keeps the query only
     in full_trace mode. A hosted backend sends the query only when the session's task is
     full_trace. A full_trace session that reads or edits code git blame gives to someone else
-    is entry mode from that call on (MIT-1026).
+    is entry mode from that call on (MIT-1026): Read, Edit, Write, MultiEdit, NotebookEdit,
+    and Grep when its path is one file. A read through Bash (`cat`, `sed -n`, `grep`) or a Grep
+    over a folder is not checked: its paths are in free text, so the session stays full_trace.
     """
     full_trace = bound_privacy_mode(use.session_id) == "full_trace"
     if use.file_path and full_trace and others_code(Path(use.file_path)):
@@ -690,20 +691,26 @@ def on_tool_use(backend: HookBackend, use: ToolUse) -> None:
 def others_code(file: Path) -> bool:
     """Say whether git blame gives any line of `file` to someone other than the user.
 
-    The user is the repo's `user.email`; uncommitted lines are theirs. A file outside a repo,
-    untracked, or in a repo git won't read safely (`survival.run_git`: another user's, or a
-    partial clone) is not others' code. A blame that runs out of time is, so a session never
-    stays full_trace because git was slow.
+    The user is the repo's `user.email`; uncommitted lines are theirs. A file outside a repo or
+    untracked is not others' code. A file in a repo git won't read safely (`survival.run_git`:
+    another user's, or a partial clone) is, as is one whose blame runs out of time: a session
+    never stays full_trace because blame could not clear the file.
     """
     folder = file.parent
     if not folder.is_dir():
         return False
+    ran: list[Path] = []
+
+    def blame_file(env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+        ran.append(file)
+        return _blame(file, env)
+
     try:
-        blame = survival.run_git(
-            folder, partial(_blame, file), raise_timeout=True, timeout=BLAME_TIMEOUT
-        )
+        blame = survival.run_git(folder, blame_file, raise_timeout=True, timeout=BLAME_TIMEOUT)
     except subprocess.TimeoutExpired:
         return True
+    if not ran:  # git declined; a filesystem walk, so git never runs in an unsafe repo
+        return any((parent / ".git").exists() for parent in (folder, *folder.parents))
     user = survival.run_git(
         folder,
         lambda env: subprocess.run(
