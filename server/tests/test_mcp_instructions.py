@@ -25,9 +25,10 @@ INSTRUCTIONS_LIMIT = 1500
 # Hook strings (SessionStart additionalContext, Stop reason) are cut at 10,000 characters
 # (code.claude.com/docs/en/hooks.md); ours stay far below.
 HOOK_LIMIT = 1000
-# `approve` and `reject` left the server (MIT-1023); the agent-driven text, kept byte-identical
-# for the eval, still says not to call them.
-OTHER_WORDS = {"uuidgen", "approve", "reject"}
+OTHER_WORDS = {"uuidgen"}
+# `approve` and `reject` left every server (MIT-1023); only the agent-driven instructions, kept
+# as they were for the eval, still say not to call them.
+GONE_TOOLS = {"approve", "reject"}
 
 
 def served(variant: str = "baseline", *, capture: bool = False) -> tuple[str, list[mt.Tool]]:
@@ -68,7 +69,8 @@ def test_text_names_only_real_tools_arguments_and_values(variant: str, *, captur
     for tool in tools:
         named |= set(re.findall(r"`([a-z_]+)`", tool.description or ""))
     assert named
-    assert named - vocabulary(tools) - OTHER_WORDS == set()
+    gone = GONE_TOOLS if agent_text.resolve(variant).agent_driven else set()
+    assert named - vocabulary(tools) - OTHER_WORDS - gone == set()
 
 
 def test_the_shipped_instructions_state_facts_and_give_no_orders() -> None:

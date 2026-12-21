@@ -667,7 +667,7 @@ def tool_names(shown: Variant, *, capture: bool = False) -> tuple[str, ...]:
 
     A working agent gets search and `commons_get` only: hooks push, the capture fork writes.
     `propose` and `report` go to the capture fork's server, and to agent-driven variants, which
-    reproduce the design before the note for the eval.
+    keep the design before the note for the eval, less `approve`, `reject`, `pending`, `status`.
     """
     tools = (shown.search_name, GET_NAME)
     return (*tools, shown.propose_name, "report") if capture or shown.agent_driven else tools
