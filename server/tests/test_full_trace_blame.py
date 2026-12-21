@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import psycopg
 import pytest
 from starlette.applications import Starlette
@@ -18,7 +19,14 @@ from tools.eval import repos
 from commons.domain.observations import ToolUse
 from commons.service import hook_client, survival
 from commons.service.hook_client import RemoteBackend, others_code
-from commons.service.local_state import bind_store, bound_privacy_mode
+from commons.service.local_state import (
+    bind_lower_privacy_mode,
+    bind_privacy_mode,
+    bind_store,
+    bound_privacy_mode,
+    drop_to_entry_owed,
+    owe_drop_to_entry,
+)
 from hook_env import HookEnv
 from test_hosted_hooks import HOOK_VERSION, app, client, key_in_mode, post, state
 
@@ -98,6 +106,56 @@ def test_a_blame_that_runs_out_of_time_counts_as_others_code(
 
     monkeypatch.setattr(survival, "run_git", slow)
     assert others_code(repo / "mine.py")
+
+
+def test_a_tracked_file_whose_blame_fails_is_others_code(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A blame that fails clears nothing (MIT-1038): only git listing the file untracked does."""
+    (repo / "staged.py").write_text("x = 1\n", encoding="utf-8")
+    repos.run(["git", "add", "staged.py"], repo)  # in the index, not in HEAD: blame fails
+    (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
+    assert others_code(repo / "staged.py")
+    assert not others_code(repo / "new.py")
+
+    def failing(file: Path, _env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+        return subprocess.CompletedProcess(["git", "blame", file.name], 128, "", "fatal")
+
+    monkeypatch.setattr(hook_client, "_blame", failing)
+    assert others_code(repo / "mine.py")
+    assert not others_code(repo / "new.py")
+
+
+def test_a_repo_whose_top_level_another_user_owns_is_others_code(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ownership is the repo's top level, not the file's folder (MIT-1038)."""
+    (repo / "sub").mkdir()
+    (repo / "sub" / "mine.py").write_text("a = 1\n", encoding="utf-8")
+    repos.run(["git", "add", "--all"], repo)
+    commit(repo, ME, "--message", "sub")
+    assert not others_code(repo / "sub" / "mine.py")
+
+    monkeypatch.setattr(survival, "_owned", lambda path: Path(path) != repo.resolve())
+    assert others_code(repo / "sub" / "mine.py")
+
+
+def test_a_symlink_is_judged_by_its_target_in_the_targets_repo(repo: Path, tmp_path: Path) -> None:
+    """An untracked link in the user's repo to a colleague's file is the colleague's (MIT-1038)."""
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    repos.run(["git", "init", "--quiet"], mine)
+    repos.run(["git", "config", "user.email", ME], mine)
+    (mine / "theirs.py").symlink_to(repo / "shared.py")
+    (mine / "folder").symlink_to(repo)
+    (mine / "own.py").symlink_to(repo / "mine.py")
+    (tmp_path / "loose.py").write_text("x = 1\n", encoding="utf-8")
+    (mine / "loose.py").symlink_to(tmp_path / "loose.py")
+
+    assert others_code(mine / "theirs.py")
+    assert others_code(mine / "folder" / "shared.py")
+    assert not others_code(mine / "own.py")
+    assert not others_code(mine / "loose.py")
 
 
 @pytest.fixture
@@ -233,3 +291,87 @@ def test_the_server_only_ever_lowers_full_trace(
 
     row = db.execute("SELECT privacy_mode::text FROM tasks WHERE id = %s", (task_id,)).fetchone()
     assert row == (mode,)
+
+
+@pytest.mark.usefixtures("state")
+def test_the_drop_to_entry_is_owed_until_the_server_takes_it_and_survives_a_resume(
+    app: Starlette, db: psycopg.Connection, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost drop POST never leaves the session full_trace, here or on the server (MIT-1038)."""
+    key = key_in_mode(db, "blamed-offline", "full_trace")
+    backend = RemoteBackend(client(app, key))
+    session = str(uuid.uuid4())
+    bind_store(session, ("https://commons.example", key))
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+
+    def unreachable(_self: RemoteBackend, _session_id: str) -> None:
+        msg = "down"
+        raise httpx2.ConnectError(msg)
+
+    with monkeypatch.context() as offline:
+        offline.setattr(RemoteBackend, "drop_to_entry", unreachable)
+        with pytest.raises(httpx2.ConnectError):
+            hook_client.on_tool_use(
+                backend, ToolUse(session, "Read", None, str(repo / "shared.py"), None, None)
+            )
+        assert bound_privacy_mode(session) == "entry"
+        assert drop_to_entry_owed(session)
+        # a resume binds the store afresh; the server still says full_trace
+        bind_store(session, ("https://commons.example", key))
+        with pytest.raises(httpx2.ConnectError):
+            hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+        assert bound_privacy_mode(session) == "entry"
+
+    row = db.execute("SELECT privacy_mode::text FROM tasks WHERE id = %s", (task_id,)).fetchone()
+    assert row == ("full_trace",)
+    hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    row = db.execute("SELECT privacy_mode::text FROM tasks WHERE id = %s", (task_id,)).fetchone()
+    assert row == ("entry",)
+    assert not drop_to_entry_owed(session)
+    assert bound_privacy_mode(session) == "entry"
+
+
+@pytest.mark.usefixtures("state")
+def test_an_owed_drop_goes_with_the_next_tool_call(
+    app: Starlette, db: psycopg.Connection, repo: Path
+) -> None:
+    key = key_in_mode(db, "blamed-retry", "full_trace")
+    backend = RemoteBackend(client(app, key))
+    session = str(uuid.uuid4())
+    bind_store(session, ("https://commons.example", key))
+    task_id = hook_client.on_session_start(backend, session, None, HOOK_VERSION)
+    bind_privacy_mode(session, "entry")
+    owe_drop_to_entry(session, owed=True)
+
+    hook_client.on_tool_use(
+        backend, ToolUse(session, "Read", None, str(repo / "mine.py"), None, None)
+    )
+
+    row = db.execute("SELECT privacy_mode::text FROM tasks WHERE id = %s", (task_id,)).fetchone()
+    assert row == ("entry",)
+    assert not drop_to_entry_owed(session)
+
+
+@pytest.mark.parametrize(
+    ("stored", "started", "bound"),
+    [
+        (None, "full_trace", "full_trace"),
+        ("entry", "full_trace", "entry"),
+        ("local", None, "local"),
+        ("full_trace", "entry", "entry"),
+        ("full_trace", None, "entry"),
+    ],
+)
+def test_a_session_start_never_binds_above_the_stored_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str | None,
+    started: str | None,
+    bound: str,
+) -> None:
+    monkeypatch.setenv("COMMONS_STATE_DIR", str(tmp_path))
+    session = str(uuid.uuid4())
+    if stored is not None:
+        bind_privacy_mode(session, stored)
+    bind_lower_privacy_mode(session, started)
+    assert bound_privacy_mode(session) == bound

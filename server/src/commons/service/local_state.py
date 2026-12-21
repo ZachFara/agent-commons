@@ -245,6 +245,10 @@ def _store_path(session_id: str) -> Path:
     return state_dir() / "sessions" / f"{name}.store.json"
 
 
+_DROP_OWED = "drop_to_entry"
+_STICKY = ("privacy_mode", _DROP_OWED)
+
+
 def bind_store(session_id: str, server: tuple[str, str] | None) -> None:
     """Record which store this session uses, at its start (decision 0031).
 
@@ -252,7 +256,9 @@ def bind_store(session_id: str, server: tuple[str, str] | None) -> None:
     session's hooks and its MCP server never point at different stores.
     """
     data = {"store": "local"} if server is None else {"store": server[0], "key": server[1]}
-    _write_binding(session_id, data)
+    # A resume binds afresh, but a drop to entry stays, and so does its unsent POST (MIT-1038).
+    kept = {key: value for key, value in _binding(session_id).items() if key in _STICKY}
+    _write_binding(session_id, {**data, **kept})
 
 
 def bind_privacy_mode(session_id: str, mode: str | None) -> None:
@@ -265,6 +271,37 @@ def bind_privacy_mode(session_id: str, mode: str | None) -> None:
     if mode is not None:
         data["privacy_mode"] = mode
     _write_binding(session_id, data)
+
+
+def bind_lower_privacy_mode(session_id: str, mode: str | None) -> None:
+    """Bind a session start's privacy mode, never above the one the session is bound to.
+
+    A session that dropped to entry stays entry on resume, whatever the store says (MIT-1038).
+    """
+    stored = _binding(session_id).get("privacy_mode")
+    if stored is not None:
+        mode = min(stored, mode, key=_privacy_rank)
+    bind_privacy_mode(session_id, mode)
+
+
+def _privacy_rank(mode: str | None) -> int:
+    """Rank a mode by how much it sends; an unknown one ranks as entry, as it is read."""
+    known = next((known for known in PRIVACY_DEFAULTS if known == mode), "entry")
+    return PRIVACY_DEFAULTS.index(known)
+
+
+def owe_drop_to_entry(session_id: str, *, owed: bool) -> None:
+    """Note whether the store has yet to acknowledge the session's drop to entry (MIT-1038)."""
+    data = _binding(session_id)
+    data.pop(_DROP_OWED, None)
+    if owed:
+        data[_DROP_OWED] = "owed"
+    _write_binding(session_id, data)
+
+
+def drop_to_entry_owed(session_id: str) -> bool:
+    """Say whether the session's drop to entry still has to reach the store."""
+    return _DROP_OWED in _binding(session_id)
 
 
 def bound_privacy_mode(session_id: str) -> PrivacyDefault:

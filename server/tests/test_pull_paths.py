@@ -32,7 +32,7 @@ def get(server: FastMCP, entry_id: uuid.UUID, task_id: uuid.UUID, **more: str) -
 def retrievals(db: psycopg.Connection, task_id: uuid.UUID) -> list[tuple[Any, ...]]:
     return db.execute(
         "SELECT id, entry_id, path, injected, query, tokens_injected, pointed_by, "
-        "prompt_version_id IS NOT NULL FROM retrievals WHERE task_id = %s ORDER BY path",
+        "prompt_version_id IS NOT NULL FROM retrievals WHERE task_id = %s ORDER BY path, query",
         (task_id,),
     ).fetchall()
 
