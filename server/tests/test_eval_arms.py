@@ -70,7 +70,13 @@ BLIND_INIT: dict[str, Any] = {
     "tools": CONTEXT7_INIT["tools"][:-2],
     "mcp_servers": [],
 }
-INITS = {"both": BOTH_INIT, "context7": CONTEXT7_INIT, "commons": COMMONS_INIT, "none": BLIND_INIT}
+INITS = {
+    "both": BOTH_INIT,
+    "context7": CONTEXT7_INIT,
+    "commons": COMMONS_INIT,
+    "none": BLIND_INIT,
+    "hooks": BLIND_INIT,  # the hooks add no server and no tool
+}
 
 
 def written(tmp_path: Path, arm: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -87,7 +93,24 @@ def test_each_arm_gets_its_servers_and_the_commons_hooks_only_with_the_commons(
 ) -> None:
     mcp, settings = written(tmp_path, arm)
     assert set(mcp["mcpServers"]) == runner.ARM_SERVERS[arm]
-    assert bool(settings["hooks"]) == ("commons" in runner.ARM_SERVERS[arm])
+    assert bool(settings["hooks"]) == ("commons" in runner.ARM_SERVERS[arm] or arm == "hooks")
+
+
+def test_the_hooks_arm_has_the_hooks_but_no_server_no_tool_and_the_hooks_only_text(
+    tmp_path: Path,
+) -> None:
+    variant = tools.agent_eval.arm_variant("hooks")
+    env, settings, mcp = runner.session_files(
+        tmp_path, "postgresql://unused", variant, hooks=True, arm="hooks"
+    )
+    assert variant == agent_text.HOOKS_ONLY
+    assert env[runner.VARIANT_KEY] == agent_text.HOOKS_ONLY  # what the hooks read
+    assert json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+    assert json.loads(mcp.read_text(encoding="utf-8")) == {"mcpServers": {}}
+    assert not [tool for tool in runner.allowed_tools(variant, "hooks") if "mcp__" in tool]
+    assert problem([COMMONS_INIT], "hooks")  # a commons server leaked in
+    # no commons expectation (search, propose, report) is held against an arm without tools
+    assert result("hooks", None).failures(SCENARIOS["known-silent-rename"]) == []
 
 
 @pytest.mark.parametrize("arm", runner.ARMS)
@@ -227,12 +250,12 @@ def test_a_session_in_the_wrong_arm_never_reaches_the_ledger_and_is_retried(
 
 def test_two_tasks_four_arms_two_runs_plan_sixteen_distinct_jobs() -> None:
     jobs = tools.agent_eval.plan_arms(
-        ["control-typo", "known-silent-rename"], list(runner.ARMS), 2, ["sonnet"]
+        ["control-typo", "known-silent-rename"], list(runner.DEFAULT_ARMS), 2, ["sonnet"]
     )
     assert len(jobs) == 16
     assert len({job.index for job in jobs}) == 16
     assert len({runner.database_name("arms", job) for job in jobs}) == 16
-    assert {job.arm for job in jobs[:8]} == set(runner.ARMS)  # each task runs under every arm
+    assert {job.arm for job in jobs[:8]} == set(runner.DEFAULT_ARMS)  # every arm, but `hooks`
     for job in jobs:
         commons = "commons" in runner.ARM_SERVERS[job.arm]
         assert job.variant == (agent_text.SHIPPED if commons else runner.NO_COMMONS_VARIANT)

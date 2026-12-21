@@ -50,7 +50,8 @@ def _session_start(payload: Payload) -> HookOutput:
     shown = agent_text.variant()
     version = agent_text.hook_version(shown)  # recorded on the task (MIT-609)
     task_id = hook_client.on_session_start(backend, session_id, model, version)
-    context = agent_text.SESSION_START.format(task_id=task_id)
+    # without the commons tools (the `hooks` eval arm) the agent has no use for the task id
+    context = agent_text.SESSION_START.format(task_id=task_id) if shown.tools else ""
     start_line = shown.start_line
     if start_line:
         context = f"{context} {start_line.format(store=_session_store(session_id))}"
@@ -58,6 +59,7 @@ def _session_start(payload: Payload) -> HookOutput:
         context = f"{context} {feedback}"
     if (cue := _start_cue(payload)) and (pushed := _inject(backend, session_id, cue)):
         context = f"{context}\n{pushed}"
+    context = context.lstrip()  # no task id line: nothing comes before the first text
     try:
         survival.check_daily(send_survival)  # model H, for earlier sessions
     except Exception:
@@ -295,6 +297,8 @@ def _stop(payload: Payload) -> HookOutput:
         cwd if isinstance(cwd, str) else None,
     )
     if result is None or payload.get("stop_hook_active"):  # never block twice in a row
+        return None
+    if not agent_text.variant().tools:  # every Stop text asks for a commons tool it lacks
         return None
     pointer = _inject(backend, session_id, Cue("stop", ""))  # the store finds what still fails
     reason = "\n".join(text for text in (_stop_reason(result), pointer) if text)

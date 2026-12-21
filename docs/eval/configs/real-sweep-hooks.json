@@ -1,0 +1,28 @@
+{
+  "condition": "real-sweep-hooks",
+  "scenarios": [
+    "known-real-sqlmodel-utc",
+    "known-real-polars-explode-empty",
+    "known-real-py314-sqlite-params",
+    "known-real-py314-itertools-copy",
+    "known-hard-pandas-cow-subset",
+    "known-hard-sqlalchemy-autoflush",
+    "known-hard-sqlmodel-legacy-rows",
+    "known-hard-py314-lazy-annotations",
+    "known-gh-pytest-bdd-fixturedefs",
+    "known-gh-tekore-enum-missing",
+    "known-gh-pydantic-settings-signature",
+    "known-gh-pydantic-settings-validate-by-name",
+    "known-gh-mloda-join-order",
+    "known-gh-pip-tools-flag-default",
+    "known-gh-marklassian-link-labels",
+    "known-gh-mloda-duckdb-join-alias",
+    "known-gh-table-extraction-bool-form",
+    "known-gh-ultraplot-colormap-contains"
+  ],
+  "models": ["sonnet"],
+  "runs": 3,
+  "variants": {
+    "push": {"arms": ["hooks"], "injection": {"holdout_rate": 0}}
+  }
+}

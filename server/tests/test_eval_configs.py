@@ -111,6 +111,30 @@ def test_a_variant_with_arms_the_harness_lacks_is_refused(arms: object) -> None:
         tools.agent_eval.variant_run({"arms": arms}, ["commons"])
 
 
+def test_a_variant_carries_its_features_to_the_hooks_arm_and_refuses_an_arm_without_hooks() -> None:
+    features = {"injection": {"holdout_rate": 0}}
+    arms, carried = tools.agent_eval.variant_run({"arms": ["hooks"], **features}, ["commons"])
+    assert (arms, json.loads(carried)) == (["hooks"], features)
+    for arms in (["none"], ["hooks", "context7"]):  # no hooks would read them: refused, not lost
+        with pytest.raises(ValueError, match="no commons hooks"):
+            tools.agent_eval.variant_run({"arms": arms, **features}, ["commons"])
+    with pytest.raises(ValueError, match="no commons hooks"):
+        tools.agent_eval.variant_run(features, ["none"])  # the config's arms, the same
+
+
+def test_the_hooks_sweep_runs_the_real_sweeps_scenarios_models_and_runs() -> None:
+    sweep, hooks = (
+        json.loads((CONFIGS / f"{name}.json").read_text(encoding="utf-8"))
+        for name in ("real-sweep", "real-sweep-hooks")
+    )
+    assert [hooks[key] for key in ("scenarios", "models", "runs")] == [
+        sweep[key] for key in ("scenarios", "models", "runs")
+    ]
+    assert hooks["variants"] == {
+        "push": {"arms": ["hooks"], **sweep["variants"]["push"]},
+    }
+
+
 def test_a_config_with_an_unknown_key_runs_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

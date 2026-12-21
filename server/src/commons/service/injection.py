@@ -242,10 +242,11 @@ def _piece(path: PushPath, hit: SearchHit) -> str:
 
 def _compose(path: PushPath, pieces: list[str]) -> str:
     """Return the text shown for these entries: a pointer line, an index line, or one each."""
+    templates = agent_text.injection_templates(agent_text.variant())
     if path == "stop":
-        return agent_text.STOP_POINTER.format(count=len(pieces), ids=", ".join(pieces))
+        return templates["stop"].format(count=len(pieces), ids=", ".join(pieces))
     if path == "session_index":
-        return agent_text.SESSION_INDEX.format(titles="; ".join(pieces))
+        return templates["session_index"].format(titles="; ".join(pieces))
     return "\n".join(pieces)
 
 
@@ -306,12 +307,13 @@ def render(hit: SearchHit) -> str:
     short_id = str(hit.entry_id)[:8]
     # The templates end each field with a full stop.
     texts = {name: " ".join(text.split()).rstrip(".") for name, text in _texts(hit).items()}
+    templates = agent_text.injection_templates(agent_text.variant())
     if hit.risks:
         risks = clip(", ".join(hit.risks), _RECORD_CHARS * 2)
-        template, fields = agent_text.INJECTION_WARNING, {"risks": risks}
+        template, fields = templates["warning"], {"risks": risks}
         texts = {"fix": texts["fix"]}
     else:
-        template, fields = agent_text.INJECTION_ENTRY, {"record": _record(hit)}
+        template, fields = templates["entry"], {"record": _record(hit)}
     frame = template.format(
         short_id=short_id, entry_id=hit.entry_id, **fields, **dict.fromkeys(texts, "")
     )
