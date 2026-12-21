@@ -20,6 +20,7 @@ from commons.domain.lifecycle import harmful_enough, retire_harmful_rate
 from commons.service.ranking import rank
 from commons.store.connection import Connection
 from commons.store.lifecycle import auto_retired
+from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
 from commons.web.app import build_app
 
@@ -294,6 +295,52 @@ def test_harm_after_a_library_version_sends_the_entry_back_to_the_queue(
         )
 
 
+def on_model(
+    db: psycopg.Connection,
+    entry_id: uuid.UUID,
+    by: list[uuid.UUID],
+    model: uuid.UUID,
+    runs: list[str],
+) -> None:
+    """Hook-observed used outcomes from askers on `model`, naming no library, taking turns."""
+    for index, result in enumerate(runs):
+        outcome: dict[str, object] = {"used": "yes", "outcome": result}
+        factories.retrieval(
+            db, entry_id, by[index % len(by)], uuid.uuid4(), outcome, model_id=model
+        )
+
+
+# (reporters before the cut, reporters harmed after it): each side needs two of its own.
+@pytest.mark.parametrize(("before", "harmed"), [(2, 2), (2, 1), (1, 2)])
+def test_harm_after_a_model_version_sends_the_entry_back_to_the_queue(
+    db: psycopg.Connection, reporter: uuid.UUID, before: int, harmed: int
+) -> None:
+    tag = uuid.uuid4().hex[:8]
+    old, new = (model_id(db, f"test-{tag}-{n}") for n in ("old", "new"))
+    # Models are ordered by when each was first seen: both rows are new in this transaction.
+    db.execute(
+        "UPDATE models SET created_at = now() - CASE id WHEN %s THEN interval '2 days' "
+        "ELSE interval '1 day' END WHERE id IN (%s, %s)",
+        (old, old, new),
+    )
+    entry_id = live(db, reporter)
+    observers = new_reporters(db, 4, vouched=True)
+    on_model(db, entry_id, observers[:before], old, ["tests_passed"] * 6)
+    on_model(db, entry_id, observers[2 : 2 + harmed], new, ["tests_failed"] * 5)
+
+    _count, retired, flagged = rank(db)  # 5 of 11 harmful overall: only the version rule
+
+    assert entry_id not in retired
+    assert (entry_id in flagged) is (before == harmed == 2)
+    if entry_id in flagged:
+        assert state(db, entry_id) == ("pending", False)
+        (reason,) = auto_retires(db, entry_id, "reopen")
+        assert reason.startswith(
+            "auto-retired: harmful rate: credited 5 of 5 (100%) from 2 reporters "
+            f"from test-{tag}-new on"
+        )
+
+
 def test_the_version_rule_counts_only_verdicts_in_the_window(
     db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
@@ -314,18 +361,20 @@ def test_the_version_rule_counts_only_verdicts_in_the_window(
 def test_an_entry_that_has_not_helped_in_a_long_time_is_retired(
     db: psycopg.Connection, reporter: uuid.UUID, others: list[uuid.UUID]
 ) -> None:
-    idle, helped, restored, self_helped = (
-        factories.entry(db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}") for _ in range(4)
+    idle, helped, restored, self_helped, puppet_helped = (
+        factories.entry(db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}") for _ in range(5)
     )
     human = factories.entry(
         db, reporter, symptom=f"idle{uuid.uuid4().hex[:8]}", human_reviewed=True
     )
     db.execute(
         "UPDATE entries SET created_at = now() - interval '200 days' WHERE id = ANY(%s)",
-        ([idle, helped, restored, self_helped, human],),
+        ([idle, helped, restored, self_helped, puppet_helped, human],),
     )
     outcomes(db, helped, others, {"tests_passed": 1})
     outcomes(db, self_helped, [reporter], {"tests_passed": 1})  # the author's own never counts
+    # A TL0 pseudonym is cheap to make: its helpful verdict doesn't reset the clock.
+    outcomes(db, puppet_helped, new_reporters(db, 1, vouched=False), {"tests_passed": 1})
     db.execute(
         "INSERT INTO reviews (entry_id, reviewed_by, decision, source) "
         "VALUES (%s, %s, 'restore', 'human')",
@@ -334,7 +383,7 @@ def test_an_entry_that_has_not_helped_in_a_long_time_is_retired(
 
     _count, retired, flagged = rank(db)
 
-    assert {idle, self_helped} <= set(retired)
+    assert {idle, self_helped, puppet_helped} <= set(retired)
     assert helped not in retired + flagged
     assert restored not in retired + flagged
     assert human in flagged  # a human approved it: back to the queue, not retired

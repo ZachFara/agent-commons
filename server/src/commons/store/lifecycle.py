@@ -45,15 +45,18 @@ WHERE {live} AND v.result IN ('helpful', 'harmful') AND {recent}
 
 # Live approved entries with no credited helpful verdict in the last `days` days, that are
 # older than that and had no human review or reopen in them (a restore starts over). In a
-# shared store the author's own retrievals don't count, as in `_CREDITED`.
+# shared store only the verdicts `_CREDITED` counts keep an entry alive: not the author's own,
+# and not a TL0 pseudonym's unless replay made it.
 _UNHELPFUL = (
     """
 SELECT e.id, e.created_by, e.human_reviewed FROM entries e
 WHERE {live} AND greatest(e.created_at, {since}) < now() - make_interval(days => %(days)s)
   AND NOT EXISTS (SELECT 1 FROM credited_verdicts v
       JOIN counted_retrievals r ON r.id = v.retrieval_id
+      JOIN reporters p ON p.id = r.reporter_id
       WHERE r.entry_id = e.id AND v.result = 'helpful' AND {recent}
-        AND (NOT %(shared)s OR r.reporter_id <> e.created_by))
+        AND (NOT %(shared)s OR (r.reporter_id <> e.created_by
+             AND (v.attribution_model = 'replay' OR p.trust_level >= 1))))
 """.replace("{live}", _LIVE)
     .replace("{since}", _SINCE_REVIEW)
     .replace("{recent}", _RECENT)
