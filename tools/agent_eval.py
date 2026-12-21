@@ -215,7 +215,7 @@ def arms(args: argparse.Namespace) -> int:
             return 2
         args = argparse.Namespace(**{**vars(args), "condition": SMOKE_CONDITION})
     names = (github_tasks.SMOKE_TASKS if args.smoke else args.scenario) or sorted(SCENARIOS)
-    chosen = args.arm or list(runner.ARMS)
+    chosen = args.arm or list(runner.DEFAULT_ARMS)
     models = args.model or ["sonnet"]
     jobs = plan_arms(names, chosen, args.runs, models)
     if args.seed_wave and not args.store:
@@ -273,7 +273,8 @@ def variant_run(raw: object, arms: list[str]) -> tuple[list[str], str]:
     """Return a variant's arms (its own `arms`, else the config's) and its features.
 
     A variant's own arms let one config hold a baseline: `{"arms": ["none"]}` runs its
-    sessions with no commons at all, next to the commons variants.
+    sessions with no commons at all, next to the commons variants. Features are read by the
+    commons hooks, so a variant with features refuses an arm without them.
     """
     if isinstance(raw, dict) and "arms" in raw:
         raw = dict(raw)
@@ -282,7 +283,11 @@ def variant_run(raw: object, arms: list[str]) -> tuple[list[str], str]:
             msg = f"a variant's arms must be a list of {', '.join(runner.ARMS)}"
             raise ValueError(msg)
         arms = [str(arm) for arm in own]
-    return arms, features_json(raw)
+    features = features_json(raw)
+    if json.loads(features) and (hookless := [arm for arm in arms if not runner.has_hooks(arm)]):
+        msg = f"arms {', '.join(hookless)} have no commons hooks to read the variant's features"
+        raise ValueError(msg)
+    return arms, features
 
 
 def scenario_config(args: argparse.Namespace) -> int:
@@ -329,8 +334,8 @@ def plan_arms(names: list[str], arms: list[str], runs: int, models: list[str]) -
     """Return task x arm x run x model jobs, interleaved, each with its own index.
 
     Each job also carries its repeat (1 to `runs`), which pairs it with the same repeat of its
-    task and model in another arm. An arm with the commons shows the shipped text; the others
-    show none.
+    task and model in another arm. An arm with the commons shows the shipped text, the `hooks`
+    arm the hooks' text alone, the others none.
     """
     plan = [
         (name, arm, repeat, model)
@@ -346,8 +351,10 @@ def plan_arms(names: list[str], arms: list[str], runs: int, models: list[str]) -
 
 
 def arm_variant(arm: str) -> str:
-    """Return the text an arm's agent sees: the shipped wording, or none without the commons."""
-    return ALIASES["shipped"] if runner.has_commons(arm) else runner.NO_COMMONS_VARIANT
+    """Return the text an arm's agent sees: the shipped wording, the hooks' alone, or none."""
+    if runner.has_commons(arm):
+        return ALIASES["shipped"]
+    return agent_text.HOOKS_ONLY if runner.has_hooks(arm) else runner.NO_COMMONS_VARIANT
 
 
 # Stable names for `--config`, so a re-run keeps meaning the same thing after the text changes.
@@ -1150,7 +1157,7 @@ def arm_line(arm: str, model: str, rows: list[Row]) -> str:
         f"{arm:<9} {model[:16]:<16} {len(rows):>4} {_with_interval(passes, len(rows)):<18} "
         f"{per_success:>12,.0f} {median_tokens:>11,.0f} {median_seconds:>9.0f}"
     )
-    if not runner.has_commons(arm):
+    if not runner.has_hooks(arm):
         return line
     used = sum(_used(row) for row in rows)
     return (
@@ -1236,7 +1243,7 @@ def herding_lines(rows: list[Row]) -> list[str]:
         used = f"; used a retrieved entry {failed_but_used(mine)}/{failed}"
         share = herded(mine) / failed if failed else 0.0
         lines.append(
-            f"  {arm:<9} {failed} failed{used if runner.has_commons(arm) else ''}; "
+            f"  {arm:<9} {failed} failed{used if runner.has_hooks(arm) else ''}; "
             f"share their task's top wrong patch {herded(mine)}/{failed} ({share:.0%})"
         )
     return lines
@@ -1321,7 +1328,10 @@ def arms_options(parser: argparse.ArgumentParser) -> None:
     """Add the `arms` command's options."""
     parser.add_argument("--scenario", action="append", choices=sorted(SCENARIOS))
     parser.add_argument(
-        "--arm", action="append", choices=runner.ARMS, help="Run these arms (default: all four)."
+        "--arm",
+        action="append",
+        choices=runner.ARMS,
+        help="Run these arms (default: all but hooks).",
     )
     parser.add_argument("--runs", type=int, default=2, help="Repeats per task and arm.")
     parser.add_argument("--model", action="append", help="Run every arm on each (default: sonnet).")

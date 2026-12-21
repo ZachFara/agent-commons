@@ -93,8 +93,10 @@ ARM_SERVERS: dict[str, frozenset[str]] = {
     "context7": frozenset({"context7"}),
     "commons": frozenset({"commons"}),
     "none": frozenset(),
+    "hooks": frozenset(),  # the commons hooks alone: pushes, no tools (MIT-1019)
 }
 ARMS = tuple(ARM_SERVERS)
+DEFAULT_ARMS = ARMS[:4]  # what `arms` runs when no arm is named; `hooks` only when named
 # Where a session's vendored libraries live, on PYTHONPATH. Named like an installed site, so a
 # traceback from inside a library names it the way a real one does (MIT-1013).
 SITE_DIR = "site-packages"
@@ -152,8 +154,13 @@ _CLONING = threading.Lock()  # one clone of the store at a time
 
 
 def has_commons(arm: str) -> bool:
-    """Whether an arm's sessions get the commons server, its hooks, and its text."""
+    """Whether an arm's sessions get the commons server, its tools, and its text."""
     return "commons" in ARM_SERVERS[arm]
+
+
+def has_hooks(arm: str) -> bool:
+    """Whether an arm's sessions get the commons hooks: every commons arm, and `hooks`."""
+    return has_commons(arm) or arm == "hooks"
 
 
 @dataclass(frozen=True)
@@ -507,7 +514,7 @@ def session_files(
 ) -> tuple[dict[str, str], Path, Path]:
     """Write the eval identity, hooks, and the arm's MCP config; return (env, settings, mcp).
 
-    The commons hooks are installed only in an arm that has the commons. `commons` is the
+    The commons hooks are installed only in an arm that has them (`has_hooks`). `commons` is the
     session's commons config (`commons_config`), the bare eval identity if None.
     """
     config = workdir / "commons-config.json"
@@ -526,7 +533,7 @@ def session_files(
     if "context7" not in ARM_SERVERS[arm]:
         env.pop(CONTEXT7_KEY, None)  # a session without Context7 has no use for its key
     settings = workdir / "settings.json"
-    hook_groups = commons_hooks(commons_executable()) if hooks and has_commons(arm) else {}
+    hook_groups = commons_hooks(commons_executable()) if hooks and has_hooks(arm) else {}
     settings.write_text(json.dumps({"hooks": hook_groups}), encoding="utf-8")
     servers: dict[str, dict[str, Any]] = {}
     if has_commons(arm):
@@ -1131,7 +1138,7 @@ def grade(session: Session, events: list[dict[str, Any]]) -> Result:
     results = tool_results(events)
     names = [str(call.get("name")) for call in calls]
     commands = " ".join(str(call.get("input", {}).get("command", "")) for call in calls)
-    shown = agent_text.resolve(session.variant) if has_commons(session.arm) else None
+    shown = agent_text.resolve(session.variant) if has_hooks(session.arm) else None
     search_name = f"mcp__commons__{shown.search_name}" if shown is not None else None
     searches = [call for call in calls if call.get("name") == search_name]
     search_found = any('"data":[{' in results.get(str(call.get("id")), "") for call in searches)
