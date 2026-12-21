@@ -1,4 +1,4 @@
-"""What code derives from an entry's text: its anchors and error signature (MIT-949).
+"""What code derives from an entry's text: anchors, error signature (MIT-949), versions.
 
 Both are stored on write (propose, seeds, admin edits). `backfill` computes them for entries
 written before they existed, or under older rules, the way `rescan` reruns the risk scanner:
@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from commons.domain.anchors import Anchor, entry_anchors
+from commons.privacy.environment import fix_library
 from commons.privacy.error_signatures import error_signature
 from commons.service import events
 from commons.service.identity import current_key
@@ -20,16 +21,28 @@ from commons.store.entries import derivable_entries, set_derived
 
 @dataclass(frozen=True)
 class Derived:
-    """An entry's anchors and the hash of its symptom's error signature, if it shows one."""
+    """An entry's anchors, its symptom's error signature hash and the versions it applies to."""
 
     anchors: list[Anchor]
     signature: str | None
+    applies_to: str | None  # `name==version` of the fix's library, as verified (note §17)
 
 
 def derive(symptom: str, fix: str, environment: Mapping[str, object]) -> Derived:
     """Derive the stored fields from an entry's (already redacted) text."""
     found = error_signature(symptom)
-    return Derived(entry_anchors(fix, environment), None if found is None else found.hash)
+    signature = None if found is None else found.hash
+    return Derived(entry_anchors(fix, environment), signature, applies_to(fix, environment))
+
+
+def applies_to(fix: str, environment: Mapping[str, object]) -> str | None:
+    """Return the fix's library at the version the entry was verified on, if it has one."""
+    libraries = environment.get("libraries")
+    if not isinstance(libraries, dict):
+        return None
+    library = fix_library(fix, [name for name in libraries if isinstance(name, str)])
+    version = libraries.get(library)
+    return f"{library}=={version}" if library and isinstance(version, str) and version else None
 
 
 def store_derived(
@@ -37,7 +50,7 @@ def store_derived(
 ) -> None:
     """Derive and store the entry's anchors and signature."""
     derived = derive(symptom, fix, environment)
-    set_derived(conn, entry_id, derived.anchors, derived.signature)
+    set_derived(conn, entry_id, derived.anchors, derived.signature, derived.applies_to)
 
 
 @dataclass(frozen=True)
@@ -59,7 +72,8 @@ def backfill(conn: Connection, *, apply: bool) -> list[Backfilled]:
                 continue
             changed.append(found)
             if apply:
-                set_derived(conn, found.entry_id, found.after.anchors, found.after.signature)
+                after = found.after
+                set_derived(conn, found.entry_id, after.anchors, after.signature, after.applies_to)
     if apply:
         actor = current_key()
         events.event(
@@ -74,6 +88,6 @@ def backfill(conn: Connection, *, apply: bool) -> list[Backfilled]:
 
 
 def _backfilled(row: dict[str, Any]) -> Backfilled | None:
-    before = Derived(row["anchors"], row["error_signature_hash"])
+    before = Derived(row["anchors"], row["error_signature_hash"], row["applies_to_versions"])
     after = derive(row["symptom"], row["fix"], row["environment"])
     return None if after == before else Backfilled(row["id"], before, after)

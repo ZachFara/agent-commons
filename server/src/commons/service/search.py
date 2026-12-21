@@ -3,12 +3,13 @@ from uuid import UUID, uuid4
 
 from commons.domain.errors import NotFoundError
 from commons.domain.injection import PullPath
+from commons.domain.models import Agent
 from commons.domain.prompts import PromptVersion
 from commons.domain.search import SearchHit, SearchRequest, validate_search
 from commons.privacy.redaction import scrub
 from commons.privacy.search_log import search_record
 from commons.service.environments import find_shared, shared_hits
-from commons.service.identity import current_model, current_reporter, test_traffic
+from commons.service.identity import current_agent, current_model, current_reporter, test_traffic
 from commons.service.rates import limit
 from commons.store.connection import Connection
 from commons.store.prompt_versions import prompt_version_id
@@ -62,6 +63,7 @@ def search(
             model_id=current_model(conn, model),
             prompt_version_id=prompt_version_id(conn, prompt),
             excluded=test_traffic(),  # a test key's searches never count (decision 0030)
+            agent=_agent(path),
         )
         hits = find_shared(conn, request)  # the k rule before logging: log what is shown
         mode = privacy_mode(conn, reporter, request.task_id)
@@ -98,10 +100,16 @@ def get(
             model_id=current_model(conn, model),
             prompt_version_id=prompt_version_id(conn, prompt),
             excluded=test_traffic(),
+            agent=_agent(path),
         )
         pointed_by = pointing_push(conn, task_id, entry_id, reporter)
         record_get(conn, Get(task_id, hit, path, pointed_by), searcher)
     return hit
+
+
+def _agent(path: PullPath) -> Agent:
+    """Return the calling agent; the commons-researcher subagent marks its calls (MIT-954)."""
+    return replace(current_agent(), subagent=True) if path == "subagent" else current_agent()
 
 
 def preview(conn: Connection, request: SearchRequest) -> list[SearchHit]:

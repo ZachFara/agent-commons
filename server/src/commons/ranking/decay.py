@@ -76,6 +76,17 @@ def version_drop(outcomes: Sequence[UsedOutcome]) -> tuple[str, str, float, floa
     return best
 
 
+def at_or_after(outcome: UsedOutcome, library: str, version: str) -> bool:
+    """Whether the asker ran `library` at `version` or later, as version_drop names them."""
+    cut = major_minor(version)
+    return cut is not None and any(
+        name.lower() == library
+        and (asked_version := major_minor(asked)) is not None
+        and (asked_version[0], asked_version[1] or 0) >= (cut[0], cut[1] or 0)
+        for name, asked in outcome.libraries.items()
+    )
+
+
 def model_drop(outcomes: Sequence[UsedOutcome]) -> tuple[str, float, float] | None:
     """(first model, rate before, rate after) where the helpful rate fell most across models.
 

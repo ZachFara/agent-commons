@@ -217,7 +217,7 @@ def build_server(
     get = _commons_get(connection, lambda: version)
     names = agent_text.tool_names(shown, capture=capture)
     searcher = capture_search if capture else search
-    others = (*_owner_tools(connection), get)
+    others = (*_owner_tools(connection, lambda: version), get)
     tools = _tools(shown, names, propose, searcher, report, *others)
     # `/commons:record` asks for propose and report, so only agent-driven variants offer it.
     prompts = _prompts() if shown.agent_driven and not capture else []
@@ -261,13 +261,19 @@ def _commons_get(
     return commons_get
 
 
-def _owner_tools(connection: ConnectionFactory) -> tuple[Callable[..., dict[str, Any]], ...]:
-    """Build `approve`, `reject`, `pending` and `status`: served to agent-driven variants only."""
+def _owner_tools(
+    connection: ConnectionFactory, served: Callable[[], PromptVersion]
+) -> tuple[Callable[..., dict[str, Any]], ...]:
+    """Build `approve`, `reject`, `pending` and `status`: served to agent-driven variants only.
+
+    `served` returns the server's prompt version, hashed after the tools.
+    """
 
     def approve(
         *,
         entry_id: EntryIdArg,
         reason: Annotated[str | None, Field(description="Optional note on why.")] = None,
+        model: ModelArg = None,
     ) -> dict[str, Any]:
         """Provisionally approve an entry. Recorded as an agent review; a human confirms later."""
         request = ReviewRequest(
@@ -275,19 +281,20 @@ def _owner_tools(connection: ConnectionFactory) -> tuple[Callable[..., dict[str,
         )
         with structured_errors(), calling_reporter(), connection() as conn:
             require_review_scope()
-            result = reviews.review(conn, request)
+            result = reviews.review(conn, request, prompt=served(), model=model)
         return _review_json(entry_id, result)
 
     def reject(
         *,
         entry_id: EntryIdArg,
         reason: Annotated[str, Field(description="Why the entry is wrong or not useful.")],
+        model: ModelArg = None,
     ) -> dict[str, Any]:
         """Provisionally reject an entry. Recorded as an agent review; a human confirms later."""
         request = ReviewRequest(entry_id=entry_id, decision="reject", reason=reason, source="agent")
         with structured_errors(), calling_reporter(), connection() as conn:
             require_review_scope()
-            result = reviews.review(conn, request)
+            result = reviews.review(conn, request, prompt=served(), model=model)
         return _review_json(entry_id, result)
 
     def pending() -> dict[str, Any]:

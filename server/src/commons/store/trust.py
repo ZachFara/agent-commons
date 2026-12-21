@@ -89,8 +89,9 @@ def reopen(conn: Connection, entry_ids: list[UUID], reason: str) -> None:
 # amended): its used outcomes with a known result (the split of `_SAMPLES` in
 # store/ranking.py), observed by hooks and from reporters other than its author (the
 # evidence `provisional_evidence` trusts), in the last `days` days and since its latest
-# reopen, so the failures that reopened it once don't reopen it again after a human approves
-# it. Held-out pushes are skipped: the agent never saw the entry (MIT-958).
+# reopen or restore, so the failures that reopened or retired it once don't reopen it again
+# after a human approves or restores it (MIT-1029). Held-out pushes are skipped: the agent
+# never saw the entry (MIT-958).
 # `failing_reporters` counts the distinct reporters behind the failures.
 FAILURE_EVIDENCE = sql.SQL("""
 JOIN LATERAL (
@@ -106,7 +107,7 @@ JOIN LATERAL (
       AND o.evidence->>'outcome_source' = 'hook' AND r.reporter_id <> e.created_by
       AND o.created_at > now() - make_interval(days => %(days)s)
       AND o.created_at > coalesce((SELECT max(v.created_at) FROM reviews v
-          WHERE v.entry_id = e.id AND v.decision = 'reopen'), '-infinity')
+          WHERE v.entry_id = e.id AND v.decision IN ('reopen', 'restore')), '-infinity')
 ) evidence ON evidence.failures > 0
 """)
 FAILURE_PARAMS: dict[str, object] = {
