@@ -94,6 +94,22 @@ def test_report_without_model_records_unknown(
     assert reported_model(db, retrieved[0]) == "unknown"
 
 
+def test_a_later_report_without_model_keeps_the_known_one(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    report(server, *retrieved, model="claude-sonnet-5-5")
+    report(server, *retrieved, agent_assessment="Still fine.")
+    assert reported_model(db, retrieved[0]) == "claude-sonnet-5-5"
+
+
+def test_a_later_known_model_replaces_unknown(
+    server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
+) -> None:
+    report(server, *retrieved)
+    report(server, *retrieved, model="claude-sonnet-5-5")
+    assert reported_model(db, retrieved[0]) == "claude-sonnet-5-5"
+
+
 def test_hook_writes_keep_the_reported_model(
     server: FastMCP, db: psycopg.Connection, retrieved: tuple[str, str]
 ) -> None:
