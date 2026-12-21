@@ -50,6 +50,7 @@ class Task:
         tests: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
         signature: str | None = None,
         agent: str | None = None,
+        description: str | None = None,
     ) -> "Task":
         at = self._at()
         failed, passed = tests
@@ -64,6 +65,8 @@ class Task:
         }
         if agent:
             command["agent_id"] = agent
+        if description:
+            command["description_words"] = matcher.description_words(description, b"k")
         if is_test and exit_code is not None:
             test: dict[str, object] = {"command": key, "exit_code": exit_code, "at": stamp}
             if failed or passed:
@@ -291,5 +294,38 @@ def test_a_rewritten_failure_makes_the_original_pass_a_classifier_match(
     task.run(SUITE, 0)
     found = detect_recoveries(task.events)
     assert [(r.matched_by, r.matcher_version) for r in found] == [
+        ("classifier", matcher.MATCHER_VERSION)
+    ]
+
+
+def test_the_same_stated_intent_is_its_own_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Design note section 8 step 4 (MIT-1031): the same Bash description, classifier off."""
+    monkeypatch.setattr(matcher, "THRESHOLD", None)
+    said = "Run the billing tests"
+    task = (
+        Task().run(SUITE, 1, description=said).edit().run("npm test billing", 1, description=said)
+    )
+    task.edit().run("npm test billing", 0, description=said)
+    [found] = detect_recoveries(task.events)
+    assert (found.check_key, found.matched_by, found.attempts) == (SUITE, "description", 2)
+    assert found.matcher_version is None
+
+    other = Task().run(SUITE, 1, description=said).edit()
+    other.run("npm test billing", 1, description="Run the refund tests").edit()
+    other.run("npm test billing", 0, description="Run the refund tests")
+    assert detect_recoveries(other.events) == []
+
+
+def test_an_episode_is_named_by_its_least_reliable_join(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(matcher, "THRESHOLD", 0.0)  # the classifier would match anything
+    said = "Run the billing tests"
+    task = Task().run(SUITE, 1, description=said).edit().run(REWRITTEN, 1, description=said)
+    task.edit().run(SUITE, 0)  # the original key passes: the description supplied an attempt
+    assert [(r.matched_by, r.matcher_version) for r in detect_recoveries(task.events)] == [
+        ("description", None)
+    ]
+    task = Task().run(SUITE, 1, description=said).edit().run(REWRITTEN, 1, description=said)
+    task.edit().run("npm test billing", 0, description="Check billing")
+    assert [(r.matched_by, r.matcher_version) for r in detect_recoveries(task.events)] == [
         ("classifier", matcher.MATCHER_VERSION)
     ]

@@ -3,10 +3,11 @@
 A recovery is the hooks' own evidence that the agent solved something non-trivial, so it can
 trigger capture without the agent deciding to propose. Over a task's events, in order:
 
-- A *check* is what failed and later passed, matched four ways (design note section 8):
+- A *check* is what failed and later passed, matched five ways (design note section 8):
   the same test id; the same command key (`domain/commands.py`); the same error signature,
   across commands with different keys; and, for a command whose key no failing check has,
-  the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats a failing command. A
+  the agent's stated intent (the same Bash description as a failing command's, MIT-1031),
+  then the learned matcher (`domain/matcher.py`, MIT-946) saying it repeats one. A
   command is a check only if it runs a program that doesn't fail with nothing wrong (`grep`,
   `ls` and plumbing are not checks).
 - A failure is a new *attempt* only if a file changed since the check's previous failure:
@@ -30,13 +31,13 @@ from datetime import datetime, timedelta
 from typing import Literal, get_args
 
 from commons.domain.errors import InvalidInputError
-from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check
+from commons.domain.matcher import MATCHER_VERSION, Attempt, same_check, same_intent
 from commons.domain.models import model_name
 from commons.domain.retries import parse_command
 
 CheckKind = Literal["test", "command"]  # mirrors recovery_check_kind
 # mirrors recovery_match
-MatchKind = Literal["test_id", "command_key", "error_signature", "classifier"]
+MatchKind = Literal["test_id", "command_key", "error_signature", "description", "classifier"]
 CaptureStatus = Literal["pending", "skipped", "forked", "captured", "declined", "failed"]
 CaptureTrigger = Literal["fork", "off"]
 _PREFERENCE: tuple[MatchKind, ...] = get_args(MatchKind)  # most reliable first
@@ -292,6 +293,7 @@ class _Episode:
     files: set[str] = field(default_factory=set)
     signatures: set[str] = field(default_factory=set)
     keys: set[str] = field(default_factory=set)  # command keys that failed in it
+    joined: dict[str, MatchKind] = field(default_factory=dict)  # other keys: how each matched
     failed_runs: set[datetime] = field(default_factory=set)
     last: _Run | None = None  # its latest failure, which the matcher compares a new run with
 
@@ -465,7 +467,7 @@ def _apply(run: _Run, failing: dict[Check, _Episode]) -> list[_Episode]:
         elif check in failing:
             episode = failing.pop(check)
             if check[0] == "command_key" and check[1] != run.key:
-                episode.matched_by = "classifier"  # the learned matcher matched the pass
+                _weaken(episode, run.key)  # the pass's key joined by description or matcher
             closed.append(episode)
     # A signature's or command's episode passes when a check that failed in the same runs
     # passes: the same failures were fixed (a narrower test command before the full one).
@@ -492,10 +494,11 @@ def _results(run: _Run, failing: dict[Check, _Episode]) -> list[tuple[Check, boo
 def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
     """Return the run's command check: its own key's, or a failing command's it repeats.
 
-    A command whose key no failing check has goes to the failing command the learned matcher
-    scores highest, if any clears its threshold, and later runs of its key join that episode
-    without asking again. An episode any such run fails or passes in is matched by the
-    classifier, whichever key its pass has.
+    A command whose key no failing check has goes to a failing command whose latest failure
+    the agent described in the same words, else to the one the learned matcher scores
+    highest, if any clears its threshold. Later runs of its key join that episode without
+    asking again. An episode any such run fails or passes in is matched by the least reliable
+    of those steps, whichever key its pass has.
     """
     own: Check = ("command_key", run.key)
     commands = {check: e for check, e in failing.items() if check[0] == "command_key"}
@@ -503,6 +506,19 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
         return own
     if joined := [check for check, episode in commands.items() if run.key in episode.keys]:
         return joined[0]
+    repeated = _repeated(run, commands)
+    if repeated is None:
+        return own
+    check, kind = repeated
+    commands[check].joined[run.key] = kind
+    return check
+
+
+def _repeated(run: _Run, commands: dict[Check, _Episode]) -> tuple[Check, MatchKind] | None:
+    """Return the failing command the run repeats: the same stated intent, then the matcher."""
+    for check, episode in commands.items():
+        if episode.last is not None and same_intent(episode.last.attempt(), run.attempt()):
+            return check, "description"
     scored = [
         (found, check)
         for check, episode in commands.items()
@@ -512,7 +528,14 @@ def _command_check(run: _Run, failing: dict[Check, _Episode]) -> Check:
         )
         is not None
     ]
-    return max(scored)[1] if scored else own
+    return (max(scored)[1], "classifier") if scored else None
+
+
+def _weaken(episode: _Episode, key: str) -> None:
+    """Name the episode by the least reliable step that joined a run of `key` to it."""
+    kind = episode.joined[key]
+    if _PREFERENCE.index(kind) > _PREFERENCE.index(episode.matched_by):
+        episode.matched_by = kind
 
 
 def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
@@ -524,7 +547,7 @@ def _fail(failing: dict[Check, _Episode], check: Check, run: _Run) -> None:
         episode.attempts += 1
         episode.changed = False
     if check[0] == "command_key" and check[1] != run.key:
-        episode.matched_by = "classifier"  # the learned matcher sent this failure here
+        _weaken(episode, run.key)  # the description or the matcher sent this failure here
     episode.keys.add(run.key)
     episode.failed_runs.add(run.at)
     episode.last = run

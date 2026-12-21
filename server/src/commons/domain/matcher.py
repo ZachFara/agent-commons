@@ -85,6 +85,14 @@ def description_words(description: str, key: bytes) -> list[str]:
     return [hmac.new(key, word.encode(), hashlib.sha256).hexdigest()[:12] for word in words]
 
 
+def same_intent(earlier: Attempt, later: Attempt) -> bool:
+    """Whether the agent described both commands in the same words (design note §8, step 4).
+
+    The detector takes this before the classifier, as its own step: `matched_by = description`.
+    """
+    return bool(earlier.description_words) and earlier.description_words == later.description_words
+
+
 def features(earlier: Attempt, later: Attempt, *, code_changed: bool) -> tuple[float, ...]:
     """Return the pair's features, in `FEATURES` order."""
     first, second = earlier.key.split(), later.key.split()
