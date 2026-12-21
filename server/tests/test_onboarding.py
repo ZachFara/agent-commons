@@ -100,6 +100,8 @@ def test_join_saves_the_server_and_installs_hooks(
     out = capsys.readouterr().out
     assert f"joined {SERVER}" in out
     assert onboarding.mcp_add_command(SERVER, key) in out
+    assert "Capture is on" in out
+    assert f'"capture": {{"trigger": "off"}} in {machine / "config.json"}' in out
 
 
 def test_join_refuses_an_admin_key(

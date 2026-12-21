@@ -198,15 +198,21 @@ can be switched off in `matching` (all are on by default):
 A Bash change repeated as it was (`sed -i ... && pytest` run again) is not a new change. Only
 keyed hashes of targets, commands and paths leave the machine, in every privacy mode.
 
-A recovery is then captured by a fork (on by default, with a local or a hosted store): at
-Stop, a copy of the session is resumed in the background on this machine (`claude -p --resume
-<session> --fork-session`), answers a yes/no checklist on whether the fix belongs in Commons,
-and proposes it if so. It can call only Commons' search, propose and report on your store (no
-other tool, MCP server, or rule from your settings files), and it goes through review like any
-proposal. With a hosted store it proposes through the server's `/capture/mcp` with your key,
-which it reads from a file only you can read. Only the fork gets `propose` and `report`: an
-agent's own `commons` server offers `commons_search` and `commons_get` alone. It costs a session turn per fork, about the session's size
-in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same object:
+**Capture is on by default**, with a local or a hosted store: a recovery is captured by a
+fork. At Stop, a copy of the session that just stopped is resumed in the background on this
+machine (`claude -p --resume <session> --fork-session`), answers a yes/no checklist on whether
+the fix belongs in Commons, and proposes it if so. It can call only Commons' search, propose
+and report on your store (no other tool, MCP server, or rule from your settings files), and it
+goes through review like any proposal. Only the fork gets `propose` and `report`: an agent's
+own `commons` server offers `commons_search` and `commons_get` alone. The fork's prompt is
+this client's own text: the store names only which version to use and sends the recovery's
+data, and the client refuses a version it doesn't ship or a recovery from any session but the
+one that stopped. With a hosted store the fork talks to a local proxy (`commons-mcp
+--fork-proxy`), which scrubs what it sends and keeps only public library names outside
+`full_trace` (including a session the git-blame rule dropped to `entry`) before it goes to the
+server's `/capture/mcp` with your key; the key stays in your config. It costs a session turn
+per fork, about the session's size in input tokens. `commons init` and `commons join` say so
+when they run. Tune it, or turn it off with `"trigger": "off"`, in the same object:
 
 ```json
 "capture": {"trigger": "fork", "max_forks_per_day": 5, "min_attempts": 2}
@@ -214,8 +220,8 @@ in input tokens. Tune it, or turn it off with `"trigger": "off"`, in the same ob
 
 `max_forks_per_day` (1 to 100) caps your forks in any 24 hours, `min_attempts` (1 to 20) is the
 fewest failed attempts worth a fork (default: `min_failures`), and `model` sets the fork's
-model (default: the session's own). `commons capture run <recovery id>` runs one fork by hand
-from the session's directory.
+model (default: the session's own). `commons capture run <recovery id> --session <session id>`
+runs one fork by hand from the session's directory.
 
 Counterfactual replay (attribution model D) checks, on a sample, whether an entry changed what
 happened: it resumes a copy of the session twice from the moment the entry was shown, once with
