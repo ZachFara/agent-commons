@@ -63,7 +63,7 @@ from commons.store.task_events import (
     task_retrievals,
     test_runs,
 )
-from commons.store.tasks import start_task
+from commons.store.tasks import drop_to_entry, start_task
 
 
 def session_start(
@@ -133,6 +133,17 @@ def record_env_change(conn: Connection, session_id: str, change: dict[str, objec
         task_id = task_for_session(conn, session_id, current_reporter(conn))
         if task_id is not None:
             add_task_event(conn, task_id, "env_change", change)
+
+
+def session_drops_to_entry(conn: Connection, session_id: str) -> None:
+    """Record the caller's full_trace session as entry mode: it touched others' code (MIT-1026).
+
+    Only ever lowers the mode, so a client can't raise a task to full_trace this way.
+    """
+    with conn.transaction():
+        task_id = task_for_session(conn, session_id, current_reporter(conn))
+        if task_id is not None:
+            drop_to_entry(conn, task_id)
 
 
 def record_prompt(conn: Connection, session_id: str, prompt: dict[str, object]) -> None:
