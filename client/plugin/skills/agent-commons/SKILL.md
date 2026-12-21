@@ -92,5 +92,6 @@ its version flag or about page):
 
 ```json
 {"task_id": "<task id>", "entry_id": "<entry id from search>",
- "agent_assessment": "Dropped the decode call; the tests pass.", "outcome": "tests_passed"}
+ "agent_assessment": "Dropped the decode call; the tests pass.", "outcome": "tests_passed",
+ "model": "<model id>"}
 ```
