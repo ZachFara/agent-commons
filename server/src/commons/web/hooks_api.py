@@ -98,6 +98,7 @@ def hook_routes(connection: ConnectionFactory) -> list[Route]:
         "similar": _similar,
         "inject": _inject,
         "prompt": _prompt,
+        "drop-to-entry": _drop_to_entry,
         "mine": _mine,
         "delete-mine": _delete_mine,
         "feedback": lambda conn, _body: {"line": contributors.session_feedback(conn)},
@@ -532,6 +533,12 @@ def _prompt(conn: Connection, body: Body) -> Body:
         raise InvalidInputError(msg)
     at = _aware_time(body.get("at"), "at").isoformat()
     hooks.record_prompt(conn, _session_id(body), {"prompt_sha256": body["prompt_sha256"], "at": at})
+    return {}
+
+
+def _drop_to_entry(conn: Connection, body: Body) -> Body:
+    """Record a full_trace session as entry mode: the client saw it touch others' code."""
+    hooks.session_drops_to_entry(conn, _session_id(body))
     return {}
 
 

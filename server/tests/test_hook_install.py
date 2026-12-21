@@ -50,7 +50,7 @@ def test_hooks_run_this_installs_commons_executable() -> None:
         ("mcp__claude_ai_Context7__resolve-library-id", False),
         ("NotebookEdit", False),
         ("TodoWrite", False),
-        ("Read", False),
+        ("Read", True),
     ],
 )
 def test_the_post_tool_use_matcher_covers_query_docs(tool: str, *, matched: bool) -> None:
