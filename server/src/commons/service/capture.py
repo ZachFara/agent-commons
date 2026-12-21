@@ -91,8 +91,11 @@ class CaptureStore(Protocol):
         """Mark the session's new recoveries `forked`, as the day's budget allows."""
         ...
 
-    def begin_capture(self, recovery_id: UUID) -> "ForkStart | None":
-        """Record that a fork starts on the recovery; return what it starts with (None: no such)."""
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> "ForkStart | None":
+        """Record that a fork starts under `capture_task`; return what it starts with.
+
+        None: no such recovery, or it isn't waiting for a fork.
+        """
         ...
 
     def finish_capture(
@@ -129,13 +132,14 @@ class ForkStart:
     tools: tuple[str, str]
 
 
-def begin(conn: Connection, recovery_id: UUID) -> ForkStart | None:
+def begin(conn: Connection, recovery_id: UUID, capture_task: UUID | None) -> ForkStart | None:
     """Mark a fork started under this release's capture text, and name it (`begin_capture`)."""
     window = capture_window(conn, recovery_id)
     if window is None:
         return None
     version = agent_text.capture_version()
-    start_capture(conn, recovery_id, prompt_version_id(conn, version))
+    if not start_capture(conn, recovery_id, prompt_version_id(conn, version), capture_task):
+        return None
     shown = agent_text.variant()
     return ForkStart(window, version.hash, (shown.search_name, shown.propose_name))
 
@@ -398,9 +402,9 @@ def run(
     """
     capture_task = capture_task or uuid4()
     recovery_id = claimed.recovery_id
-    start = store.begin_capture(recovery_id)
+    start = store.begin_capture(recovery_id, capture_task)
     if start is None:
-        msg = f"No recovery {recovery_id}."
+        msg = f"No recovery {recovery_id} waiting for a fork."
         raise NotFoundError(msg)
     window = start.window
     mine = window.session_id == claimed.session_id

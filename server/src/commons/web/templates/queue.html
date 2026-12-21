@@ -13,6 +13,7 @@
     <div class="muted">{{ e.created_at.strftime("%b %d, %Y %H:%M") }} · {{ e.proposed_by_model }} · {{ e.agent_reviews }} agent review{{ "" if e.agent_reviews == 1 else "s" }}</div></div>
     <span style="white-space: nowrap">{{ status(e.status, false) }}</span></div>
   <dl class="facts">
+    {% if e.observed_signature %}<dt>pushed on</dt><dd><span class="mono">{{ e.observed_signature.error_type }}{% if e.observed_signature.message_template %}: {{ e.observed_signature.message_template }}{% endif %}</span> <span class="badge soft">observed at capture</span></dd>{% endif %}
     <dt>cause</dt><dd>{{ e.cause }}</dd>
     <dt>fix</dt><dd>{{ e.fix }}</dd>
     {% if e.repro %}<dt>repro</dt><dd class="mono">{{ e.repro }}</dd>{% endif %}

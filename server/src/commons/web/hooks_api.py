@@ -776,7 +776,9 @@ def _capture_begin(conn: Connection, body: Body) -> Body:
     own text for that version, or refuses to fork (MIT-1037).
     """
     recovery_id = _own_recovery(conn, body)
-    start = None if recovery_id is None else capture.begin(conn, recovery_id)
+    task = body.get("capture_task_id")  # every client sends one; older ones a throwaway
+    capture_task = None if task is None else UUID(str(task))
+    start = None if recovery_id is None else capture.begin(conn, recovery_id, capture_task)
     if start is None:
         return {"window": None}
     window = start.window
@@ -797,7 +799,10 @@ def _capture_begin(conn: Connection, body: Body) -> Body:
 
 
 def _capture_finish(conn: Connection, body: Body) -> Body:
-    """Record a fork's outcome from what it proposed under its task id, and its cost."""
+    """Record a fork's outcome from what it proposed under its task id, and its cost.
+
+    Only for a recovery whose fork is running (`forked`): `finish_capture` refuses any other.
+    """
     cost, failed = body["cost"], body["failed"]
     if not isinstance(failed, bool) or not _is_fork_cost(cost):
         msg = f"failed must be a boolean and cost map {', '.join(_FORK_COST)} to counts."

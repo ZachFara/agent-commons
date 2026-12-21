@@ -91,6 +91,12 @@ def test_a_hosted_sessions_recovery_is_forked_here_and_scored_there(
     assert version is not None
     entry = db.execute("SELECT trigger_type::text FROM entries WHERE id = %s", (entry_id,))
     assert entry.fetchone() == ("fork",)
+    again = {"recovery_id": str(recovery_id), "capture_task_id": str(uuid.uuid4())}
+    refused = TestClient(app).post(
+        "/api/hooks/capture-finish", json=again | {"cost": {}, "failed": False}, headers=headers
+    )
+    assert refused.status_code == 400  # finished: no fork is running on it (MIT-1043)
+    assert recovery_of(db, task_id)[1] == "captured"
 
 
 def test_another_key_can_neither_read_nor_score_the_recovery(
@@ -104,7 +110,7 @@ def test_another_key_can_neither_read_nor_score_the_recovery(
     hook_client.on_stop(owner, session, None, str(tmp_path))
     [recovery_id] = launched
 
-    assert other.begin_capture(recovery_id) is None
+    assert other.begin_capture(recovery_id, uuid.uuid4()) is None
     assert other.claim_forks(session, CaptureConfig()) == []
     finish = {
         "recovery_id": str(recovery_id),

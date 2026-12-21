@@ -4,6 +4,7 @@ from typing import Any, cast
 
 import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 import factories
 from commons.cli.main import main
@@ -157,6 +158,18 @@ class TestHumanReviewCli:
             conn.execute("UPDATE entries SET docs_say = %s WHERE id = %s", (claim, committed_entry))
         assert main(["pending"]) == 0
         assert f"docs say: {claim} (correction)" in capsys.readouterr().out
+
+    def test_pending_cli_shows_the_observed_signature(
+        self, committed_entry: uuid.UUID, database_url: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        observed = {"error_type": "TypeError", "message_template": ""}  # outside full_trace
+        with psycopg.connect(database_url) as conn:
+            conn.execute(
+                "UPDATE entries SET observed_signature = %s WHERE id = %s",
+                (Jsonb(observed), committed_entry),
+            )
+        assert main(["pending"]) == 0
+        assert "pushed on: TypeError (observed at capture)" in capsys.readouterr().out
 
     def test_cli_errors_exit_1(
         self, committed_entry: uuid.UUID, capsys: pytest.CaptureFixture[str]

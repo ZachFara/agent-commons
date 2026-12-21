@@ -6,7 +6,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from commons.domain.errors import NotFoundError
+from commons.domain.errors import InvalidInputError, NotFoundError
 from commons.domain.recoveries import (
     Abandoned,
     CaptureConfig,
@@ -184,13 +184,60 @@ def claim_forks(conn: Connection, task_id: UUID, config: CaptureConfig) -> list[
     return [found for (found,) in rows]
 
 
-def start_capture(conn: Connection, recovery_id: UUID, prompt_version_id: UUID | None) -> None:
-    """Record that a fork was sent the capture prompt of this version."""
-    conn.execute(
-        "UPDATE recoveries SET capture_status = 'forked', capture_prompt_version_id = %s "
-        "WHERE id = %s",
-        (prompt_version_id, recovery_id),
-    )
+def start_capture(
+    conn: Connection, recovery_id: UUID, prompt_version_id: UUID | None, capture_task: UUID | None
+) -> bool:
+    """Record that a fork was sent the capture prompt of this version, under `capture_task`.
+
+    Only a recovery waiting for a fork (`pending`, or `forked` by a claim) starts one; one
+    that was captured, declined or failed never restarts. The first task named is kept: only
+    entries proposed under it, from then on, can take the recovery's signature (MIT-1043).
+    """
+    started = conn.execute(
+        "UPDATE recoveries SET capture_status = 'forked', capture_prompt_version_id = %(v)s, "
+        "capture_started_at = CASE WHEN capture_task_id IS NULL AND %(t)s::uuid IS NOT NULL "
+        " THEN now() ELSE capture_started_at END, "
+        "capture_task_id = coalesce(capture_task_id, %(t)s) "
+        "WHERE id = %(r)s AND capture_status IN ('pending', 'forked') RETURNING id",
+        {"v": prompt_version_id, "t": capture_task, "r": recovery_id},
+    ).fetchone()
+    return started is not None
+
+
+# Whether the observed signature `o.sig` (a test_run event's) fits the entry `e` (MIT-1043).
+# A hosted client reports the hash, and the failure pushes take it as a full match, so it is
+# taken only if the entry is about that error: its type appears in the symptom as a whole
+# token (`Error` is not in `TypeError`; only names, codes and labels such as `go test`, never
+# a bare `.` or space, count) and, when the
+# event kept a message template (local and full_trace), every word of the template is a word
+# of the symptom and the hash is the one those fields give (privacy/error_signatures.py).
+# With no template (hosted outside full_trace) the hash can't be checked; it is still stored,
+# the only key that mode has, and pushes only once a human reviewed the entry (store/search.py).
+# The key is written only while the fork is live and no human has reviewed the entry: the
+# recovery is `forked`, the entry was proposed under the task its fork started with, after
+# that start, and it is pending or provisionally approved (a trusted contributor's, still
+# in the review queue's sample) and not human-reviewed. A reviewed entry never changes key.
+_CONSISTENT = """(
+    coalesce(o.sig->>'error_type', '') <> ''
+    AND o.sig->>'error_type'
+        ~ '^[A-Za-z_]([A-Za-z0-9_.]*[A-Za-z0-9_])?( [A-Za-z0-9_.]*[A-Za-z0-9_])*$'
+    AND e.symptom ~ ('(^|[^[:alnum:]_])' || replace(o.sig->>'error_type', '.', '\\.')
+        || '($|[^[:alnum:]_])')
+    AND (coalesce(o.sig->>'message_template', '') = '' OR (
+        tsvector_to_array(to_tsvector('english',
+            regexp_replace(o.sig->>'message_template', '<\\w+>', ' ', 'g')))
+          <@ tsvector_to_array(to_tsvector('english', e.symptom))
+        AND left(encode(sha256(convert_to(concat_ws(E'\\n', o.sig->>'error_type',
+            o.sig->>'message_template', coalesce(o.sig->>'library', '')), 'UTF8')), 'hex'), 16)
+          = o.sig->>'hash'
+    ))
+)"""
+
+_REKEY = (
+    "({consistent} AND NOT e.human_reviewed "
+    "AND (e.status = 'pending' OR (e.status = 'approved' AND e.provisional)) "
+    "AND r.capture_task_id = %(t)s AND e.created_at >= r.capture_started_at)"
+).replace("{consistent}", _CONSISTENT)
 
 
 def finish_capture(
@@ -204,8 +251,10 @@ def finish_capture(
     """Record a fork's outcome from what it proposed under `capture_task_id`.
 
     Entries it proposed are marked `fork`, with its cost, the recovery's difficulty, its
-    task's capture config (MIT-948), the passing check as their verification and a main
-    session (not a subagent) as their author, and the first is linked: `captured`.
+    task's capture config (MIT-948), the passing check as their verification, a main
+    session (not a subagent) as their author and the error signature of the check's last
+    failure as their own (the failure pushes look entries up by it), and the first is
+    linked: `captured`.
     Otherwise `failed` if the fork errored, else `declined`.
     """
     row = conn.execute(
@@ -217,19 +266,37 @@ def finish_capture(
         " verification = concat_ws(': ', r.check_kind::text, (SELECT p.data->>'key' "
         "  FROM task_events p WHERE p.task_id = r.task_id AND p.kind = 'command_run' "
         "  AND p.created_at = r.passed_at LIMIT 1)), "
-        " author_agent = coalesce(e.author_agent, '{}') || '{\"subagent\": false}' "
+        " author_agent = coalesce(e.author_agent, '{}') || '{\"subagent\": false}', "
+        # the error the hooks saw on the check's last failure, if the entry is about it
+        " error_signature_hash = CASE WHEN {rekey} THEN o.sig->>'hash' "
+        "  ELSE e.error_signature_hash END, "
+        " observed_signature = CASE WHEN {rekey} THEN jsonb_build_object("
+        "  'error_type', o.sig->>'error_type', "
+        "  'message_template', coalesce(o.sig->>'message_template', '')) "
+        "  ELSE e.observed_signature END "
         " FROM recoveries r JOIN tasks t ON t.id = r.task_id "
-        " WHERE r.id = %(r)s AND e.task_id = %(t)s AND e.created_by = t.reporter_id "
+        " LEFT JOIN LATERAL (SELECT f.data->'error_signature' AS sig FROM task_events f "
+        "  WHERE f.task_id = r.task_id AND f.kind = 'test_run' AND f.created_at <= r.passed_at "
+        "  AND f.data->'error_signature'->>'hash' = ANY(r.error_signature_hashes) "
+        "  ORDER BY f.created_at DESC LIMIT 1) o ON true "
+        " WHERE r.id = %(r)s AND r.capture_status = 'forked' "
+        " AND e.task_id = %(t)s AND e.created_by = t.reporter_id "
         " RETURNING e.id, e.created_at) "
         "UPDATE recoveries SET capture_cost = %(cost)s, "
         " captured_entry_id = (SELECT id FROM proposed ORDER BY created_at, id LIMIT 1), "
         " capture_status = CASE WHEN EXISTS (SELECT 1 FROM proposed) THEN 'captured' "
         "  WHEN %(failed)s THEN 'failed' ELSE 'declined' END::capture_status "
-        "WHERE id = %(r)s RETURNING capture_status::text",
+        "WHERE id = %(r)s AND capture_status = 'forked' RETURNING capture_status::text".replace(
+            "{rekey}", _REKEY
+        ),
         {"r": recovery_id, "t": capture_task_id, "cost": Jsonb(cost), "failed": failed},
     ).fetchone()
     if row is None:
-        msg = f"No recovery {recovery_id}."
-        raise NotFoundError(msg)
+        exists = conn.execute("SELECT 1 FROM recoveries WHERE id = %s", (recovery_id,)).fetchone()
+        if exists is None:
+            msg = f"No recovery {recovery_id}."
+            raise NotFoundError(msg)
+        msg = f"Recovery {recovery_id} has no fork running: it was never started or has finished."
+        raise InvalidInputError(msg)
     status: CaptureStatus = row[0]
     return status

@@ -62,12 +62,23 @@ def set_derived(
     signature: str | None,
     applies_to: str | None,
 ) -> None:
-    """Store what code derives from the entry's text: anchors, error signature, versions."""
+    """Store what code derives from the entry's text: anchors, error signature, versions.
+
+    An entry with an observed signature (capture, MIT-1043) keeps that hash; `drop_observed`
+    first gives it the symptom's.
+    """
     conn.execute(
-        "UPDATE entries SET anchors = %s, error_signature_hash = %s, applies_to_versions = %s "
-        "WHERE id = %s",
-        (Jsonb(anchors), signature, applies_to, entry_id),
+        "UPDATE entries SET anchors = %(anchors)s, applies_to_versions = %(applies)s, "
+        "error_signature_hash = CASE WHEN observed_signature IS NOT NULL "
+        " THEN error_signature_hash ELSE %(signature)s END "
+        "WHERE id = %(id)s",
+        {"anchors": Jsonb(anchors), "applies": applies_to, "signature": signature, "id": entry_id},
     )
+
+
+def drop_observed(conn: Connection, entry_id: UUID) -> None:
+    """Forget the entry's observed signature, so the next `set_derived` stores the symptom's."""
+    conn.execute("UPDATE entries SET observed_signature = NULL WHERE id = %s", (entry_id,))
 
 
 def derivable_entries(conn: Connection) -> list[dict[str, Any]]:
@@ -75,7 +86,7 @@ def derivable_entries(conn: Connection) -> list[dict[str, Any]]:
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
             "SELECT id, symptom, fix, environment, anchors, error_signature_hash, "
-            "applies_to_versions FROM entries "
+            "applies_to_versions, observed_signature IS NOT NULL AS observed FROM entries "
             "WHERE deleted_at IS NULL ORDER BY created_at, id FOR UPDATE"
         )
         return cursor.fetchall()

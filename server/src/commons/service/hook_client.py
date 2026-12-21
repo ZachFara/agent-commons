@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx2
 
@@ -91,7 +91,7 @@ from commons.service.identity import (
     current_reporter,
     read_config,
 )
-from commons.service.injection import inject_for_session
+from commons.service.injection import error_cue, inject_for_session
 from commons.service.local_state import (
     append_spool,
     bind_lower_privacy_mode,
@@ -243,10 +243,10 @@ class LocalBackend:
         with self._connection() as conn:
             return capture.claim(conn, session_id, config)
 
-    def begin_capture(self, recovery_id: UUID) -> capture.ForkStart | None:
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
         """Record that a fork starts on the recovery; return its window and prompt version."""
         with self._connection() as conn:
-            return capture.begin(conn, recovery_id)
+            return capture.begin(conn, recovery_id, capture_task)
 
     def finish_capture(
         self, recovery_id: UUID, capture_task: UUID, cost: dict[str, object], *, failed: bool
@@ -481,15 +481,15 @@ class RemoteBackend:
             return []
         return [UUID(item) for item in claimed]
 
-    def begin_capture(self, recovery_id: UUID) -> capture.ForkStart | None:
+    def begin_capture(self, recovery_id: UUID, capture_task: UUID) -> capture.ForkStart | None:
         """Fetch the window, prompt version and tool names; the server records the fork's start.
 
         Only data comes back: `capture.render` builds the prompt from this client's own text,
         or refuses. A server that sends no version (one from before MIT-1037 sends its own
-        prompt, which is never used) gets no fork. Such a server requires a capture task id, so
-        a throwaway one is sent; this release ignores it.
+        prompt, which is never used) gets no fork. The server keeps `capture_task`: only what
+        the fork proposes under it can take the recovery's signature (MIT-1043).
         """
-        body = {"recovery_id": str(recovery_id), "capture_task_id": str(uuid4())}
+        body = {"recovery_id": str(recovery_id), "capture_task_id": str(capture_task)}
         result = self._post("capture-begin", body)
         window = result["window"]
         if window is None:
@@ -1111,22 +1111,11 @@ def failure_cue(use: ToolUse, *, failed: bool) -> Cue | None:
             command, use.exit_code, output, runners
         ):
             return None
-    found = error_signature(output)
-    if found is None:
+    cue = error_cue("failure" if failed else "test_output", output)
+    if cue is None:
         return None
-    template = _PLACEHOLDER.sub(" ", found.message_template)
-    query = " ".join(part for part in (found.error_type, template, found.library) if part)
     named = named_libraries(_locked_libraries(use.session_id, use.project_dir), output)
-    return Cue(
-        "failure" if failed else "test_output",
-        query,
-        {"libraries": named} if named else None,
-        signature=found.hash,
-        error_type=found.error_type,
-    )
-
-
-_PLACEHOLDER = re.compile(r"<\w+>")  # what message_template put in place of literal values
+    return replace(cue, environment={"libraries": named}) if named else cue
 
 
 def observed_environment(session_id: str, project_dir: str) -> capture.Observed:

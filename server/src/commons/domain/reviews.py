@@ -81,6 +81,9 @@ class PendingEntry:
     agent_reviews: int
     redaction_report: dict[str, object]
     risk_report: dict[str, object]
+    # The error the entry is pushed on, when capture took it from the recovery, not the symptom
+    # (MIT-1043): {error_type, message_template}; the template is empty outside full_trace.
+    observed_signature: dict[str, str] | None = None
 
 
 # The agent reviewer (the note's section 15, MIT-1028): yes/no rubric items, approved only when

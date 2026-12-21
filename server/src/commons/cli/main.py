@@ -162,10 +162,21 @@ def _pending(_args: argparse.Namespace) -> int:
             f"  symptom: {entry.symptom}\n  cause:   {entry.cause}\n"
             f"  fix:     {entry.fix}\n"
             + (f"  docs say: {entry.docs_say} (correction)\n" if entry.docs_say else "")
+            + _pushed_on(entry.observed_signature)
             + "\n"
         )
     sys.stdout.write(f"{len(entries)} entries awaiting human review\n")
     return 0
+
+
+def _pushed_on(observed: dict[str, str] | None) -> str:
+    """Return the error a captured entry is pushed on, as the hooks saw it (MIT-1043)."""
+    if observed is None:
+        return ""
+    error = ": ".join(
+        part for part in (observed["error_type"], observed["message_template"]) if part
+    )
+    return f"  pushed on: {error} (observed at capture)\n"
 
 
 def _status(_args: argparse.Namespace) -> int:
@@ -801,7 +812,14 @@ def _inject_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _inject(args: argparse.Namespace) -> int:
     environment = {"language": args.language} if args.language else None
-    cue = Cue(push_path(args.path), args.query, environment)
+    path = push_path(args.path)
+    cue = Cue(path, args.query, environment)
+    if path in {"failure", "test_output"}:  # the hook's cue: the text's error signature
+        found = injection_service.error_cue(path, args.query)
+        if found is None:
+            sys.stdout.write("nothing to inject (the text shows no error signature)\n")
+            return 0
+        cue = replace(found, environment=environment)
     # The holdout is off here: a preview shows what the path would push, not this task's draw.
     config = replace(configured_injection(), holdout_rate=0.0)
     # A fresh task, rolled back: what a session's first push would show, and nothing logged.
@@ -1119,7 +1137,9 @@ def _agent_review(args: argparse.Namespace) -> int:
 def _capture_arguments(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="capture_action", required=True)
     run = actions.add_parser(
-        "run", help="Fork a recovery's session here and let the copy decide whether to propose."
+        "run",
+        help="Fork a recovery's session here and let the copy decide whether to propose. "
+        "Only a recovery waiting for a fork runs: one that finished never restarts.",
     )
     run.add_argument("recovery_id", type=UUID)
     run.add_argument(

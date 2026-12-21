@@ -70,6 +70,7 @@ TABLES = {
         "prompt_version_id",
         "deleted_at",
         "error_signature_hash",
+        "observed_signature",
         "anchors",
         "failed_approaches",
         "attempts",

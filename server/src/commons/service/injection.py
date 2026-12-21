@@ -6,7 +6,8 @@ left, and logs a retrieval for each entry it chose, including ones the holdout w
 """
 
 import hashlib
-from dataclasses import dataclass, replace
+import re
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Literal
 from uuid import UUID
@@ -39,7 +40,7 @@ from commons.store.retrievals import (
     record_pushes,
     still_failing_pushes,
 )
-from commons.store.search import anchored_hits, entry_hits, library_hits
+from commons.store.search import anchored_hits, entry_hits, library_hits, signature_hits
 from commons.store.searches import Searcher, privacy_mode
 from commons.store.task_events import (
     last_command_run,
@@ -116,6 +117,23 @@ def held_out(task_id: UUID, entry_id: UUID, rate: float) -> bool:
     """Whether the holdout withholds this entry, by a draw replays of the session repeat."""
     seed = hashlib.sha256(f"{task_id}:{entry_id}".encode()).digest()
     return int.from_bytes(seed[:8]) / 2**64 < rate
+
+
+_PLACEHOLDER = re.compile(r"<\w+>")  # what message_template put in place of literal values
+
+
+def error_cue(path: PushPath, output: str) -> Cue | None:
+    """Return a failure path's cue for an output, or None if it shows no error.
+
+    The output's error signature: its hash, and its type, template and library as the text to
+    match. The hooks and `commons inject` both build it here, so a preview matches as they do.
+    """
+    found = error_signature(output)
+    if found is None:
+        return None
+    template = _PLACEHOLDER.sub(" ", found.message_template)
+    query = " ".join(part for part in (found.error_type, template, found.library) if part)
+    return Cue(path, query, signature=found.hash, error_type=found.error_type)
 
 
 def inject_for_session(
@@ -201,7 +219,7 @@ def _candidates(conn: Connection, request: SearchRequest, cue: Cue) -> list[Cand
         found = shared_hits(conn, _anchored(conn, cue))  # MIT-970 k rule, as in search
     else:
         found = find_shared(conn, request)  # MIT-970 k rule, ranked before the cut (MIT-984)
-        found = _signature_first(found, cue.signature)
+        found = _signature_first(conn, request, found, cue.signature)
     check = None if cue.check is None else last_command_run(conn, request.task_id, cue.check)
     return [(hit, check) for hit in found]
 
@@ -269,23 +287,21 @@ def _fit(
     return fitted
 
 
-def _signature_first(hits: list[SearchHit], signature: str | None) -> list[SearchHit]:
-    """Put hits whose symptom has the failure's error signature first, as full matches.
+def _signature_first(
+    conn: Connection, request: SearchRequest, hits: list[SearchHit], signature: str | None
+) -> list[SearchHit]:
+    """Put entries with the failure's error signature first, as full matches; then text hits.
 
-    shortcut: the signature is computed from each text candidate's symptom, so an entry the
-    text match misses is missed; look it up by an indexed entry column once entries keep one.
+    The failure cue is the top fixes for the error signature (the note's Querying section), so
+    they are found by the stored signature, whatever the entry's wording (MIT-1043), among the
+    entries search would match the cue's language and text to at all.
     """
     if signature is None:
         return hits
-    exact = [
-        replace(hit, relevance=1.0)
-        for hit in hits
-        if (found := error_signature(hit.symptom)) is not None and found.hash == signature
-    ]
+    # MIT-970 k rule, as in search
+    exact = shared_hits(conn, signature_hits(conn, request, signature))
     ids = {hit.entry_id for hit in exact}
-    return sorted(exact, key=lambda hit: hit.score, reverse=True) + [
-        hit for hit in hits if hit.entry_id not in ids
-    ]
+    return exact + [hit for hit in hits if hit.entry_id not in ids]
 
 
 def _piece(path: PushPath, hit: SearchHit) -> str:

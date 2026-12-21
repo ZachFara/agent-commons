@@ -14,21 +14,25 @@ from typing import Any, cast
 
 import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 import factories
 from commons.cli import hooks as cli_hooks
 from commons.cli.main import main
 from commons.domain.entries import TRIGGER_OF_SOURCE, EntrySource, Proposal
 from commons.domain.errors import InvalidInputError
+from commons.domain.injection import Cue
 from commons.domain.observations import ToolUse
 from commons.domain.recoveries import CaptureConfig, CaptureWindow, CheckKind, capture_config
-from commons.service import agent_text, capture, hook_client
+from commons.service import agent_text, capture, hook_client, injection, trust
 from commons.service.hook_client import HookBackend, LocalBackend
 from commons.service.hook_install import commons_executable
 from commons.store.connection import Connection
 from commons.store.entries import insert_entry
+from commons.store.migrate import MIGRATIONS_DIR
 from commons.store.models import model_id
 from commons.store.reporters import upsert_reporter
+from commons.store.trust import set_trust_levels
 
 TESTS = Path(__file__).parent
 RESULT = json.loads((TESTS / "fixtures" / "capture_fork_result.json").read_text(encoding="utf-8"))
@@ -508,6 +512,307 @@ def test_a_forks_outcome_is_read_from_its_proposals_and_its_result(
         assert entry_id is None
 
 
+# What a fork wrote in the end-to-end run of MIT-1043: the error line, with context added.
+FORK_SYMPTOM = (
+    "ValueError: refund must be positive, got -3 (raised from billing.refund(Decimal(...)) "
+    "via Ledger.post(...) under pytest's monkeypatched clock)"
+)
+OTHER_FAILURE = "FAILED tests/test_billing.py::test_due - ValueError: invoice must be dated"
+
+
+def report_signature(
+    db: psycopg.Connection, task_id: uuid.UUID, recovery_id: uuid.UUID, reported: dict[str, object]
+) -> None:
+    """Replace fields of the task's recorded failure signature, as a hosted client could."""
+    db.execute(
+        "UPDATE task_events SET data = jsonb_set(data, '{error_signature}', "
+        "data->'error_signature' || %s) "
+        "WHERE task_id = %s AND kind = 'test_run' AND data ? 'error_signature'",
+        (Jsonb(reported), task_id),
+    )
+    if "hash" in reported:
+        db.execute(
+            "UPDATE recoveries SET error_signature_hashes = %s WHERE id = %s",
+            ([reported["hash"]], recovery_id),
+        )
+
+
+def captured(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    symptom: str,
+    reported: dict[str, object] | None = None,
+) -> tuple[str, uuid.UUID]:
+    """Recover from FAILURE, then a fork proposes `symptom`; return the session and the entry.
+
+    `reported` replaces fields of the failures' recorded signature first, as a hosted client
+    could report them.
+    """
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    recover(local, session)
+    hook_client.on_stop(local, session, None, str(tmp_path))
+    recovery_id = recovery_of(db, task_id)[0]
+    if reported is not None:
+        report_signature(db, task_id, recovery_id, reported)
+    own = injection.error_cue("failure", symptom)  # what `propose` stores
+    derived = None if own is None else own.signature
+
+    def execute(environment: dict[str, str], _cwd: str) -> str:
+        found = re.search(r"Use task_id (\S+) ", environment["COMMONS_FORK_PROMPT"])
+        assert found
+        factories.entry(
+            db,
+            reporter,
+            task_id=found[1],
+            status="pending",
+            symptom=symptom,
+            error_signature_hash=derived,
+        )
+        return json.dumps(RESULT)
+
+    claimed = capture.Claimed(recovery_id, session)
+    assert capture.run(local, claimed, str(tmp_path), execute=execute) == "captured"
+    return session, recovery_of(db, task_id)[2]
+
+
+def stored_signature(db: psycopg.Connection, entry_id: uuid.UUID) -> tuple[Any, ...]:
+    row = db.execute(
+        "SELECT error_signature_hash, observed_signature FROM entries WHERE id = %s", (entry_id,)
+    ).fetchone()
+    assert row
+    return tuple(row)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [(True, FAILURE, True), (True, OTHER_FAILURE, False), (False, FAILURE, False)],
+    ids=["same-signature", "other-signature", "unapproved"],
+)
+def test_a_captured_entry_is_pushed_when_its_failure_happens_again(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[bool, str, bool],
+) -> None:
+    """The entry keeps the signature the hooks saw, so its wording doesn't matter (MIT-1043)."""
+    approved, failure, pushed = case
+    monkeypatch.setattr("commons.service.injection.held_out", lambda *_: False)
+    session, entry_id = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    if approved:
+        db.execute("UPDATE entries SET status = 'approved' WHERE id = %s", (entry_id,))
+    observed = hook_client.failure_cue(bash(session, 1, FAILURE), failed=True)
+    assert observed is not None
+    assert stored_signature(db, entry_id) == (
+        observed.signature,
+        {"error_type": "ValueError", "message_template": "refund must be positive, got <n>"},
+    )
+    own = injection.error_cue("failure", FORK_SYMPTOM)
+    assert own is not None
+    assert own.signature != observed.signature  # the fork's wording has a signature of its own
+
+    later = str(uuid.uuid4())
+    later_task = hook_client.on_session_start(local, later, None, HOOK_VERSION)
+    cue = hook_client.failure_cue(bash(later, 1, failure), failed=True)
+    assert cue is not None
+    shown = local.inject(later, cue)
+
+    assert (f'commons_get("{entry_id}")' in (shown or "")) is pushed
+    relevance = db.execute(
+        "SELECT relevance FROM retrievals WHERE task_id = %s AND entry_id = %s",
+        (later_task, entry_id),
+    ).fetchall()
+    assert relevance == ([(1.0,)] if pushed else [])
+
+
+# Holds a lone space, dot and `a.` between non-word characters, so only the type's shape
+# keeps them out.
+LOOSE_SYMPTOM = f"{FORK_SYMPTOM} (notes: a. b . - -)"
+# What a hosted client outside full_trace reports: the type and hash, no template or library.
+UNTEMPLATED: dict[str, object] = {"message_template": "", "library": None}
+
+
+@pytest.mark.parametrize(
+    ("symptom", "reported"),
+    [
+        ("KeyError: 'refund' (the ledger row was gone before the retry)", None),
+        ("ValueError: invoice must be dated (from billing.issue)", None),
+        (FORK_SYMPTOM, {"hash": "0123456789abcdef"}),
+        (FORK_SYMPTOM, {**UNTEMPLATED, "error_type": "Error"}),  # a substring of ValueError
+        (FORK_SYMPTOM, {**UNTEMPLATED, "error_type": "ValueError|KeyError"}),
+        (LOOSE_SYMPTOM, {**UNTEMPLATED, "error_type": " "}),
+        (LOOSE_SYMPTOM, {**UNTEMPLATED, "error_type": "."}),
+        (LOOSE_SYMPTOM, {**UNTEMPLATED, "error_type": "a."}),
+    ],
+    ids=[
+        "other-error-type",
+        "other-message",
+        "forged-hash",
+        "part-of-a-type",
+        "a-pattern",
+        "a-space",
+        "a-dot",
+        "a-trailing-dot",
+    ],
+)
+def test_an_observed_signature_is_stored_only_if_it_fits_the_entry(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    symptom: str,
+    reported: dict[str, object] | None,
+) -> None:
+    """A hash the entry isn't about stays out: the entry keeps its symptom's own (MIT-1043)."""
+    _, entry_id = captured(local, db, reporter, tmp_path, symptom, reported)
+
+    own = injection.error_cue("failure", symptom)
+    assert own is not None
+    assert stored_signature(db, entry_id) == (own.signature, None)
+
+
+def test_an_untemplated_signature_is_stored_unverified(
+    local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
+) -> None:
+    """Hosted entry mode's only key: kept, with no template (pushes then need a human)."""
+    session, entry_id = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, UNTEMPLATED)
+
+    observed = hook_client.failure_cue(bash(session, 1, FAILURE), failed=True)
+    assert observed is not None
+    assert stored_signature(db, entry_id) == (
+        observed.signature,
+        {"error_type": "ValueError", "message_template": ""},
+    )
+
+
+@pytest.mark.parametrize(
+    "state",  # human_reviewed, provisional, hours before this fork began
+    [(True, False, 0), (True, True, 0), (False, True, 1)],
+    ids=["human-approved", "provisional-then-reviewed", "provisional-before-the-fork"],
+)
+def test_a_later_capture_never_rekeys_an_entry_it_did_not_write(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    state: tuple[bool, bool, int],
+) -> None:
+    """A client can't point a fork of its own at an earlier entry of its own (MIT-1043)."""
+    _, target = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    db.execute(
+        "UPDATE entries SET status = 'approved', human_reviewed = %s, provisional = %s, "
+        "created_at = created_at - make_interval(hours => %s) WHERE id = %s",
+        (*state, target),
+    )
+    before = stored_signature(db, target)
+    row = db.execute("SELECT task_id FROM entries WHERE id = %s", (target,)).fetchone()
+    assert row
+    popular = injection.error_cue("failure", OTHER_FAILURE)
+    assert popular is not None
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    recover(local, session)
+    hook_client.on_stop(local, session, None, str(tmp_path))
+    recovery_id = recovery_of(db, task_id)[0]
+    report_signature(db, task_id, recovery_id, {**UNTEMPLATED, "hash": popular.signature})
+
+    assert local.begin_capture(recovery_id, row[0]) is not None
+    assert local.finish_capture(recovery_id, row[0], {}, failed=False) == "captured"
+
+    assert stored_signature(db, target) == before
+    assert local.begin_capture(recovery_id, uuid.uuid4()) is None  # finished: never restarts
+    with pytest.raises(InvalidInputError, match="no fork running"):
+        local.finish_capture(recovery_id, row[0], {}, failed=False)
+
+
+def test_a_trusted_reporters_fork_entry_takes_the_observed_signature(
+    local: LocalBackend,
+    db: psycopg.Connection,
+    reporter: uuid.UUID,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TL2: approved provisionally at propose, keyed all the same; unverified, it waits for a
+    human before it pushes (MIT-1043).
+    """
+    monkeypatch.setattr("commons.service.injection.held_out", lambda *_: False)
+    session = str(uuid.uuid4())
+    task_id = hook_client.on_session_start(local, session, None, HOOK_VERSION)
+    recover(local, session)
+    hook_client.on_stop(local, session, None, str(tmp_path))
+    recovery_id = recovery_of(db, task_id)[0]
+    report_signature(db, task_id, recovery_id, UNTEMPLATED)  # hosted entry mode: unverified
+
+    def execute(environment: dict[str, str], _cwd: str) -> str:
+        found = re.search(r"Use task_id (\S+) ", environment["COMMONS_FORK_PROMPT"])
+        assert found
+        entry = factories.entry(
+            db, reporter, task_id=found[1], status="pending", symptom=FORK_SYMPTOM
+        )
+        set_trust_levels(db, {reporter: 2})  # vouched: approved provisionally (decision 0028)
+        assert trust.after_propose(db, entry, reporter, risky=False, duplicate=False)
+        return json.dumps(RESULT)
+
+    claimed = capture.Claimed(recovery_id, session)
+    assert capture.run(local, claimed, str(tmp_path), execute=execute) == "captured"
+    entry_id = recovery_of(db, task_id)[2]
+    observed = hook_client.failure_cue(bash(session, 1, FAILURE), failed=True)
+    assert observed is not None
+    state = db.execute("SELECT status::text, provisional FROM entries WHERE id = %s", (entry_id,))
+    assert state.fetchone() == ("approved", True)
+    assert stored_signature(db, entry_id) == (
+        observed.signature,
+        {"error_type": "ValueError", "message_template": ""},
+    )
+
+    def pushed() -> bool:
+        later = str(uuid.uuid4())
+        hook_client.on_session_start(local, later, None, HOOK_VERSION)
+        cue = Cue("failure", "ValueError", signature=observed.signature, error_type="ValueError")
+        return f'commons_get("{entry_id}")' in (local.inject(later, cue) or "")
+
+    assert not pushed()
+    db.execute("UPDATE entries SET human_reviewed = true WHERE id = %s", (entry_id,))
+    assert pushed()
+
+
+def test_the_migration_gives_existing_fork_entries_their_observed_signature(
+    local: LocalBackend, db: psycopg.Connection, reporter: uuid.UUID, tmp_path: Path
+) -> None:
+    """0074 applies finish_capture's rule to entries captured before it (MIT-1043)."""
+    _, fits = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    _, other = captured(local, db, reporter, tmp_path, "KeyError: 'refund' (row gone)")
+    _, forged = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, {"hash": "0" * 16})
+    part = {**UNTEMPLATED, "error_type": "Error"}
+    _, partial = captured(local, db, reporter, tmp_path, FORK_SYMPTOM, part)
+    _, reviewed = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    _, provisional = captured(local, db, reporter, tmp_path, FORK_SYMPTOM)
+    keyed = (fits, other, forged, partial, provisional)
+    expected = {entry: stored_signature(db, entry) for entry in keyed}
+    own = injection.error_cue("failure", FORK_SYMPTOM)
+    assert own is not None
+    db.execute(
+        "UPDATE entries SET error_signature_hash = %s, observed_signature = NULL "
+        "WHERE id = ANY(%s)",
+        (own.signature, [fits, reviewed, provisional]),
+    )
+    db.execute(
+        "UPDATE entries SET status = 'approved', provisional = true WHERE id = %s", (provisional,)
+    )
+    db.execute("UPDATE entries SET human_reviewed = true WHERE id = %s", (reviewed,))
+    expected[reviewed] = (own.signature, None)  # no reviewer saw the observed key
+    migration = (MIGRATIONS_DIR / "0074_observed_signature.sql").read_text(encoding="utf-8")
+
+    db.execute(migration[migration.index("UPDATE entries e") :])
+
+    assert {entry: stored_signature(db, entry) for entry in expected} == expected
+    assert expected[fits][1] is not None
+
+
 def test_capture_run_on_the_command_line(
     local: LocalBackend,
     db: psycopg.Connection,
@@ -527,6 +832,6 @@ def test_capture_run_on_the_command_line(
     recovery_id = str(recovery_of(db, task_id)[0])
     assert main(["capture", "run", recovery_id, f"--session={session}"]) == 0
     assert capsys.readouterr().out == "capture declined\n"
-    assert main(["capture", "run", recovery_id, "--session=another"]) == 0
-    assert capsys.readouterr().out == "capture failed\n"  # never forked: not its session
+    assert main(["capture", "run", recovery_id, "--session=another"]) == 1
+    assert "waiting for a fork" in capsys.readouterr().err  # declined: a fork never restarts
     assert main(["capture", "run", str(uuid.uuid4()), f"--session={session}"]) == 1

@@ -31,7 +31,7 @@ from commons.service.anchors import store_derived
 from commons.service.identity import current_pseudonym, current_reporter
 from commons.store import lifecycle as store
 from commons.store.connection import Connection
-from commons.store.entries import set_risk_report
+from commons.store.entries import drop_observed, set_risk_report
 from commons.store.reviews import add_review, entry_reviews, set_review_state
 from commons.store.trust import reopen
 
@@ -55,6 +55,8 @@ def edit_entry(conn: Connection, entry_id: UUID, content: Proposal, reason: str)
         edit = ("human", current_pseudonym(conn), why)
         store.add_revision(conn, entry_id, revision, (redacted, report), edit)
         set_risk_report(conn, entry_id, risks)
+        if redacted.symptom != entry["symptom"]:  # a new symptom: its own signature (MIT-1043)
+            drop_observed(conn, entry_id)
         store_derived(conn, entry_id, redacted.symptom, redacted.fix, redacted.environment)
     return revision
 
